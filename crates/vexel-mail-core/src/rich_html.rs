@@ -834,7 +834,8 @@ pub fn parse_plain_blocks(raw_text: &str) -> Vec<RichBlock> {
             }
         };
 
-    for raw_line in text.lines() {
+    let all_lines: Vec<&str> = text.lines().collect();
+    for (line_idx, raw_line) in all_lines.iter().copied().enumerate() {
         if out.len() >= MAX_BLOCKS {
             break;
         }
@@ -847,11 +848,28 @@ pub fn parse_plain_blocks(raw_text: &str) -> Vec<RichBlock> {
             continue;
         }
 
-        // Outlook plain-text horizontal underline separator (`________________________________`)
+        // Horizontal rule line (`______`, `------`). Only Outlook's separator in front of a
+        // quoted "Von:/From:" header starts a quote; any other rule (signature/newsletter
+        // dividers) used to turn the whole rest of the mail into a quote.
         if ltrim.len() >= 12 && ltrim.chars().all(|c| c == '_' || c == '-') {
             flush_quote_buf(&mut out, &mut quote_buf, &mut quote_buf_depth);
             flush_plain_buf(&mut out, &mut plain_buf, &mut tail_quote_depth);
-            tail_quote_depth = tail_quote_depth.saturating_add(1).min(3);
+            let header_follows = all_lines
+                .iter()
+                .skip(line_idx + 1)
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .take(2)
+                .any(|l| {
+                    let lower = l.to_lowercase();
+                    lower.starts_with("von:")
+                        || lower.starts_with("from:")
+                        || lower.starts_with("gesendet:")
+                        || lower.starts_with("sent:")
+                });
+            if header_follows {
+                tail_quote_depth = tail_quote_depth.saturating_add(1).min(3);
+            }
             push_block(&mut out, RichBlock::Divider);
             continue;
         }
@@ -2029,6 +2047,21 @@ mod tests {
             text.contains("Innen A") && text.contains("Innen B"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn plain_rule_lines_only_quote_before_reply_headers() {
+        let sig = "Hallo\n\n--------------------\nFirma GmbH\nTel 123\n";
+        assert!(
+            !parse_plain_blocks(sig)
+                .iter()
+                .any(|b| matches!(b, RichBlock::Quote { .. })),
+            "a signature divider must not quote the rest"
+        );
+        let reply = "Danke!\n\n________________________________\nVon: Max <m@x.de>\nGesendet: Montag\nBetreff: Test\n\nAlter Text\n";
+        assert!(parse_plain_blocks(reply)
+            .iter()
+            .any(|b| matches!(b, RichBlock::Quote { .. })));
     }
 
     #[test]
