@@ -1271,13 +1271,25 @@ pub fn render_contacts_view(
                     ..TextStyle::default()
                 },
             );
-            text.draw_text_wrapped(
+            // Narrow panel: label above the value instead of a value column a few characters
+            // wide. Rows advance by the wrapped height (multi-line values overlapped before).
+            let stacked = detail_w - dpad * 2.0 - 94.0 * s < 160.0 * s;
+            let (vx, vy, vw) = if stacked {
+                (detail_x + dpad, dy + 20.0 * s, detail_w - dpad * 2.0)
+            } else {
+                (
+                    detail_x + dpad + 94.0 * s,
+                    dy,
+                    detail_w - dpad * 2.0 - 94.0 * s,
+                )
+            };
+            let drawn_h = text.draw_text_wrapped(
                 canvas,
                 val,
-                (detail_x + dpad + 94.0 * s) as i32,
-                dy as i32,
-                (detail_w - dpad * 2.0 - 94.0 * s).max(80.0) as i32,
-                (64.0 * s) as i32,
+                vx as i32,
+                vy as i32,
+                vw.max(60.0 * s) as i32,
+                (96.0 * s) as i32,
                 1.4,
                 TextStyle {
                     font_family: if mono { pal.mono_font } else { pal.ui_font },
@@ -1286,8 +1298,8 @@ pub fn render_contacts_view(
                     color: pal.text,
                     ..TextStyle::default()
                 },
-            );
-            dy += 26.0 * s;
+            ) as f32;
+            dy = vy + drawn_h.max(18.0 * s) + 8.0 * s;
         }
     } else {
         text.draw_text(

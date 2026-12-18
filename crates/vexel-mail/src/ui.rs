@@ -2717,9 +2717,20 @@ impl MailRenderer {
 
         let theme_pill_w = (122.0 * s).round();
         let density_w = (76.0 * s).round();
-        let right_total = theme_pill_w + density_w + 16.0 * s;
+        // Narrow windows: the clamped search box used to be drawn over the right-hand buttons.
+        // Drop the density toggle first, then the theme pill (Alt+T), before squeezing search.
+        let min_search = 120.0 * s;
+        let free = w - cursor_x - pad_x - 10.0 * s;
+        let show_density = free - (theme_pill_w + density_w + 16.0 * s) >= min_search;
+        let show_theme = show_density || free - (theme_pill_w + 8.0 * s) >= min_search;
+        let right_total = match (show_theme, show_density) {
+            (true, true) => theme_pill_w + density_w + 16.0 * s,
+            (true, false) => theme_pill_w + 8.0 * s,
+            _ => 0.0,
+        };
         let search_w = (w - cursor_x - right_total - 10.0 * s)
-            .clamp(120.0 * s, 360.0 * s)
+            .min(360.0 * s)
+            .max(60.0 * s)
             .round();
 
         search_input.focused = input.focus == FocusTarget::Search;
@@ -2747,42 +2758,46 @@ impl MailRenderer {
         let density_rect = UiRect::new(theme_rect.x - 8.0 * s - density_w, btn_y, density_w, btn_h);
 
         let density_lbl = if input.compact { "Kompakt" } else { "Komfort" };
-        draw_subtle_button(
-            canvas,
-            text,
-            density_rect,
-            density_lbl,
-            density_rect.contains(mx, my),
-            c_bg,
-            c_hover,
-            c_border_soft,
-            c_text_sec,
-            ui_font,
-            11.5 * s,
-            s,
-        );
-        self.hits.push((density_rect, UiHit::ToggleDensity));
+        if show_density {
+            draw_subtle_button(
+                canvas,
+                text,
+                density_rect,
+                density_lbl,
+                density_rect.contains(mx, my),
+                c_bg,
+                c_hover,
+                c_border_soft,
+                c_text_sec,
+                ui_font,
+                11.5 * s,
+                s,
+            );
+            self.hits.push((density_rect, UiHit::ToggleDensity));
+        }
 
         let theme_lbl = if input.follow_wm_theme {
             format!("DE · {}", short_theme_name(&theme.meta.name))
         } else {
             short_theme_name(&theme.meta.name).to_string()
         };
-        draw_subtle_button(
-            canvas,
-            text,
-            theme_rect,
-            &theme_lbl,
-            theme_rect.contains(mx, my),
-            c_bg,
-            c_hover,
-            c_border_soft,
-            c_accent,
-            ui_font,
-            11.5 * s,
-            s,
-        );
-        self.hits.push((theme_rect, UiHit::CycleTheme));
+        if show_theme {
+            draw_subtle_button(
+                canvas,
+                text,
+                theme_rect,
+                &theme_lbl,
+                theme_rect.contains(mx, my),
+                c_bg,
+                c_hover,
+                c_border_soft,
+                c_accent,
+                ui_font,
+                11.5 * s,
+                s,
+            );
+            self.hits.push((theme_rect, UiHit::CycleTheme));
+        }
 
         // ===================================================================
         // 6. BOTTOM STATUSBAR
