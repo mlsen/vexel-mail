@@ -630,6 +630,8 @@ struct MailApp {
     compose_discard_armed: bool,
     /// Destructive button waiting for its confirming second click.
     armed_delete: Option<UiHit>,
+    /// Result channel of a running native file picker.
+    attach_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
     events: Vec<CalendarEvent>,
     selected_event_id: Option<String>,
     cal_year: i32,
@@ -1311,36 +1313,65 @@ impl MailApp {
     }
 
     fn pick_or_toggle_attachment(&mut self) {
-        // Try native Linux file picker if present (zenity or kdialog), otherwise open inline path bar
-        let picked = Command::new("zenity")
-            .args(["--file-selection", "--title=Anhang auswählen"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .or_else(|| {
-                Command::new("kdialog")
-                    .args(["--getopenfilename", "."])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-            })
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        if let Some(path) = picked {
-            if !self.compose.attachments.contains(&path) {
-                self.compose.attachments.push(path.clone());
-                self.set_status(format!("Anhang hinzugefügt: {path}"));
-            }
+        if self.compose.attach_path_open {
+            self.compose.attach_path_open = false;
+            self.focus = FocusTarget::ComposeBody;
+            self.dirty = true;
             return;
         }
+        if self.attach_picker.is_some() {
+            self.set_status("Dateiauswahl ist bereits geöffnet");
+            return;
+        }
+        // The native picker (zenity/kdialog) runs on its own thread: `.output()` on the UI thread
+        // froze the window (no redraws, compositor "not responding") while the dialog was open.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_native_file_picker());
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.attach_picker = Some(rx);
+        self.set_status("Dateiauswahl geöffnet…");
+    }
 
-        self.compose.attach_path_open = !self.compose.attach_path_open;
-        if self.compose.attach_path_open {
-            self.focus = FocusTarget::ComposeAttachPath;
-        } else {
-            self.focus = FocusTarget::ComposeBody;
+    fn poll_attachment_picker(&mut self) {
+        let Some(rx) = self.attach_picker.as_ref() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => PickerResult::Unavailable,
+        };
+        self.attach_picker = None;
+        if !self.compose.open {
+            return;
+        }
+        match result {
+            PickerResult::Picked(paths) => {
+                let mut added = 0;
+                for path in paths {
+                    if !self.compose.attachments.contains(&path) {
+                        self.compose.attachments.push(path);
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    self.set_status(format!("{added} Anhang/Anhänge hinzugefügt"));
+                } else {
+                    self.set_status("Datei ist bereits angehängt");
+                }
+            }
+            PickerResult::Cancelled => self.set_status("Keine Datei ausgewählt"),
+            PickerResult::Unavailable => {
+                // No native dialog installed: fall back to the inline path bar.
+                self.compose.attach_path_open = true;
+                self.focus = FocusTarget::ComposeAttachPath;
+                self.set_status("Pfad zur Datei eingeben (kein Dateidialog installiert)");
+            }
         }
         self.dirty = true;
     }
@@ -3274,6 +3305,7 @@ fn main() {
         failed_drafts: Default::default(),
         compose_discard_armed: false,
         armed_delete: None,
+        attach_picker: None,
         events: Vec::new(),
         selected_event_id: None,
         cal_year: today_now.year(),
@@ -3342,6 +3374,7 @@ fn main() {
         }
         app.drain_worker_events();
         app.restore_failed_draft();
+        app.poll_attachment_picker();
         while let Some(rk) = app.key_repeater.poll() {
             app.handle_key_input(rk.keysym, rk.utf8.as_deref());
         }
@@ -3411,6 +3444,66 @@ fn main() {
     }
 
     app.worker.shutdown();
+}
+
+enum PickerResult {
+    Picked(Vec<String>),
+    Cancelled,
+    Unavailable,
+}
+
+/// Runs zenity or kdialog (whichever exists) and returns the chosen files. Blocks: call it off
+/// the UI thread.
+fn run_native_file_picker() -> PickerResult {
+    let attempts: [(&str, &[&str]); 2] = [
+        (
+            "zenity",
+            &[
+                "--file-selection",
+                "--multiple",
+                "--separator=\n",
+                "--title=Anhang auswählen",
+            ],
+        ),
+        (
+            "kdialog",
+            &[
+                "--getopenfilename",
+                ".",
+                "--multiple",
+                "--separate-output",
+                "--title",
+                "Anhang auswählen",
+            ],
+        ),
+    ];
+    for (program, args) in attempts {
+        let out = match Command::new(program)
+            .args(args)
+            .current_dir(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) => out,
+            // Not installed: try the next one.
+            Err(_) => continue,
+        };
+        if !out.status.success() {
+            return PickerResult::Cancelled;
+        }
+        let paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        return if paths.is_empty() {
+            PickerResult::Cancelled
+        } else {
+            PickerResult::Picked(paths)
+        };
+    }
+    PickerResult::Unavailable
 }
 
 /// Writes the browser preview to a fresh, private (0600) file in `$XDG_RUNTIME_DIR` (a 0700
