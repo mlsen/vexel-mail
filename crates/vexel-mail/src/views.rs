@@ -1214,7 +1214,13 @@ pub fn render_contacts_view(
         );
         hits.push((write_r, UiHit::ComposeToContact(ct.email.clone())));
 
-        let del_r = UiRect::new(write_r.x + write_r.w + 8.0 * s, dy, 84.0 * s, 28.0 * s);
+        let del_r = if write_r.x + write_r.w + 8.0 * s + 84.0 * s > detail_x + detail_w - dpad {
+            // No room beside "E-Mail schreiben": next row instead of past the panel edge.
+            dy += 28.0 * s + 8.0 * s;
+            UiRect::new(detail_x + dpad, dy, 84.0 * s, 28.0 * s)
+        } else {
+            UiRect::new(write_r.x + write_r.w + 8.0 * s, dy, 84.0 * s, 28.0 * s)
+        };
         let del_hit = UiHit::DeleteContact(ct.id.clone());
         let armed = armed_delete == Some(&del_hit);
         draw_subtle_button(
