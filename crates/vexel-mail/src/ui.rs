@@ -54,6 +54,7 @@ pub enum UiHit {
     AccountFieldSmtp,
     AccountFieldPassword,
     AccountTogglePasswordReveal,
+    AccountClearField(FocusTarget),
     AccountSave,
     AccountCancel,
 }
@@ -65,6 +66,7 @@ pub struct AccountModalState {
     pub imap_host: TextInput,
     pub smtp_host: TextInput,
     pub password: TextInput,
+    pub error_msg: Option<String>,
 }
 
 impl AccountModalState {
@@ -86,6 +88,7 @@ impl AccountModalState {
             imap_host,
             smtp_host,
             password,
+            error_msg: None,
         }
     }
 
@@ -95,6 +98,7 @@ impl AccountModalState {
         self.imap_host.clear();
         self.smtp_host.clear();
         self.password.clear();
+        self.error_msg = None;
         self.open = true;
     }
 }
@@ -1815,8 +1819,25 @@ impl MailRenderer {
         // 7. ADD IMAP ACCOUNT MODAL OVERLAY
         // ===================================================================
         if account_modal.open {
-            let mw = (470.0 * s).min(w - 32.0 * s);
-            let mh = (324.0 * s).min(h - 48.0 * s);
+            let err_h = if let Some(ref err) = account_modal.error_msg {
+                let measured = text.measure_wrapped_height(
+                    err,
+                    (430.0 * s) as i32,
+                    1.35,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.2 * s,
+                        color: c_err,
+                        ..TextStyle::default()
+                    },
+                ) as f32;
+                (measured + 18.0 * s).clamp(34.0 * s, 96.0 * s)
+            } else {
+                0.0
+            };
+            let mw = (490.0 * s).min(w - 32.0 * s);
+            let mh =
+                (324.0 * s + if err_h > 0.0 { err_h + 10.0 * s } else { 0.0 }).min(h - 36.0 * s);
             let mx0 = ((w - mw) * 0.5).max(16.0 * s);
             let my0 = ((h - mh) * 0.5).max(16.0 * s);
 
@@ -1895,8 +1916,7 @@ impl MailRenderer {
                               field: &mut TextInput,
                               focused: bool,
                               placeholder: &str,
-                              y: f32|
-             -> UiRect {
+                              y: f32| {
                 text.draw_text(
                     canvas,
                     label,
@@ -1912,21 +1932,19 @@ impl MailRenderer {
                     },
                 );
                 field.focused = focused;
-                field
-                    .render(
-                        canvas,
-                        text,
-                        fx,
-                        y,
-                        fw,
-                        fh,
-                        s,
-                        theme,
-                        placeholder,
-                        12.0 * s,
-                        None,
-                    )
-                    .box_rect
+                field.render(
+                    canvas,
+                    text,
+                    fx,
+                    y,
+                    fw,
+                    fh,
+                    s,
+                    theme,
+                    placeholder,
+                    12.0 * s,
+                    None,
+                )
             };
 
             let r_email = draw_field(
@@ -1938,7 +1956,11 @@ impl MailRenderer {
                 "name@mailbox.org",
                 fy,
             );
-            self.hits.push((r_email, UiHit::AccountFieldEmail));
+            self.hits.push((r_email.box_rect, UiHit::AccountFieldEmail));
+            if let Some(act) = r_email.action_rect {
+                self.hits
+                    .push((act, UiHit::AccountClearField(FocusTarget::AccountEmail)));
+            }
             fy += fh + gap;
 
             let r_name = draw_field(
@@ -1950,7 +1972,11 @@ impl MailRenderer {
                 "Anzeigename (optional)",
                 fy,
             );
-            self.hits.push((r_name, UiHit::AccountFieldName));
+            self.hits.push((r_name.box_rect, UiHit::AccountFieldName));
+            if let Some(act) = r_name.action_rect {
+                self.hits
+                    .push((act, UiHit::AccountClearField(FocusTarget::AccountName)));
+            }
             fy += fh + gap;
 
             let r_imap = draw_field(
@@ -1962,7 +1988,11 @@ impl MailRenderer {
                 "Auto (z.B. imap.mailbox.org:993)",
                 fy,
             );
-            self.hits.push((r_imap, UiHit::AccountFieldImap));
+            self.hits.push((r_imap.box_rect, UiHit::AccountFieldImap));
+            if let Some(act) = r_imap.action_rect {
+                self.hits
+                    .push((act, UiHit::AccountClearField(FocusTarget::AccountImapHost)));
+            }
             fy += fh + gap;
 
             let r_smtp = draw_field(
@@ -1974,7 +2004,11 @@ impl MailRenderer {
                 "Auto (z.B. smtp.mailbox.org:587)",
                 fy,
             );
-            self.hits.push((r_smtp, UiHit::AccountFieldSmtp));
+            self.hits.push((r_smtp.box_rect, UiHit::AccountFieldSmtp));
+            if let Some(act) = r_smtp.action_rect {
+                self.hits
+                    .push((act, UiHit::AccountClearField(FocusTarget::AccountSmtpHost)));
+            }
             fy += fh + gap;
 
             let pw_res = {
@@ -2011,6 +2045,39 @@ impl MailRenderer {
                 .push((pw_res.box_rect, UiHit::AccountFieldPassword));
             if let Some(eye_r) = pw_res.action_rect {
                 self.hits.push((eye_r, UiHit::AccountTogglePasswordReveal));
+            }
+            fy += fh + gap;
+
+            if let Some(ref err) = account_modal.error_msg {
+                if err_h > 0.0 {
+                    let ex = mx0 + 14.0 * s;
+                    let ew = mw - 28.0 * s;
+                    canvas.fill_rounded_rect(ex, fy, ew, err_h, 6.0 * s, c_err.with_alpha(32));
+                    canvas.stroke_rounded_rect(
+                        ex,
+                        fy,
+                        ew,
+                        err_h,
+                        6.0 * s,
+                        1.0,
+                        c_err.with_alpha(120),
+                    );
+                    text.draw_text_wrapped(
+                        canvas,
+                        err,
+                        (ex + 10.0 * s) as i32,
+                        (fy + 8.0 * s) as i32,
+                        (ew - 20.0 * s) as i32,
+                        (err_h - 14.0 * s) as i32,
+                        1.35,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 11.2 * s,
+                            color: c_err,
+                            ..TextStyle::default()
+                        },
+                    );
+                }
             }
 
             let foot_h = 44.0 * s;

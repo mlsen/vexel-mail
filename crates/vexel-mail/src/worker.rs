@@ -414,6 +414,14 @@ fn run_worker_loop(
                         let _ = self_cmd_tx.send(WorkerCmd::SyncAccount(cfg.id));
                     }
                     Err(err) => {
+                        warn!(
+                            account = %cfg.id,
+                            email = %cfg.email,
+                            host = ?cfg.imap_host,
+                            port = cfg.effective_imap_port(),
+                            error = %err,
+                            "IMAP account test failed"
+                        );
                         emit(WorkerEvent::Error(format!(
                             "Verbindung fehlgeschlagen: {err}"
                         )));

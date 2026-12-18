@@ -444,6 +444,9 @@ impl MailApp {
                 }
                 WorkerEvent::Error(err) => {
                     self.syncing = false;
+                    if self.account_modal.open {
+                        self.account_modal.error_msg = Some(err.clone());
+                    }
                     self.set_status(err);
                 }
                 WorkerEvent::StoreChanged => {
@@ -566,14 +569,19 @@ impl MailApp {
     }
 
     fn submit_account_modal(&mut self) {
+        self.account_modal.error_msg = None;
         let email = self.account_modal.email.text().trim().to_string();
         let password = self.account_modal.password.text().to_string();
         if email.is_empty() || !email.contains('@') {
+            self.account_modal.error_msg =
+                Some("Bitte eine gültige E-Mail-Adresse eingeben.".into());
             self.set_status("Bitte eine gültige E-Mail-Adresse eingeben");
             self.focus = FocusTarget::AccountEmail;
             return;
         }
         if password.is_empty() {
+            self.account_modal.error_msg =
+                Some("Bitte Passwort oder App-Passwort eingeben.".into());
             self.set_status("Bitte Passwort oder App-Passwort eingeben");
             self.focus = FocusTarget::AccountPassword;
             return;
@@ -835,6 +843,17 @@ impl MailApp {
             UiHit::AccountTogglePasswordReveal => {
                 self.account_modal.password.toggle_reveal();
                 self.focus = FocusTarget::AccountPassword;
+                self.dirty = true;
+            }
+            UiHit::AccountClearField(target) => {
+                match target {
+                    FocusTarget::AccountEmail => self.account_modal.email.clear(),
+                    FocusTarget::AccountName => self.account_modal.name.clear(),
+                    FocusTarget::AccountImapHost => self.account_modal.imap_host.clear(),
+                    FocusTarget::AccountSmtpHost => self.account_modal.smtp_host.clear(),
+                    _ => {}
+                }
+                self.focus = target;
                 self.dirty = true;
             }
             UiHit::AccountSave => self.submit_account_modal(),
