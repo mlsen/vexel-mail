@@ -40,8 +40,8 @@ use vexel_mail_core::{
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
-    send_desktop_notification, AppearanceWatcher, Canvas, FractionalScaleHandler,
-    FractionalScaling, InputKey, SurfaceScale, TextEngine, TextInput, TextInputEvent,
+    send_desktop_notification, ui_layout_scale, AppearanceWatcher, Canvas, FractionalScaleHandler,
+    FractionalScaling, InputKey, KeyRepeater, SurfaceScale, TextEngine, TextInput, TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -321,6 +321,12 @@ fn run_account_cli(action: AccountCommand) -> i32 {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RepeatKey {
+    keysym: Keysym,
+    utf8: Option<String>,
+}
+
 struct MailApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -380,6 +386,7 @@ struct MailApp {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
+    key_repeater: KeyRepeater<RepeatKey>,
     pointer_pos: (f32, f32),
     hovered_hit: Option<UiHit>,
 }
@@ -531,6 +538,22 @@ impl MailApp {
         let next = (cur as isize + delta).clamp(0, (self.messages.len() - 1) as isize) as usize;
         let id = self.messages[next].0.id.clone();
         self.select_message_by_id(id);
+        self.ensure_list_index_visible(next);
+    }
+
+    fn ensure_list_index_visible(&mut self, idx: usize) {
+        let s = ui_layout_scale(self.scale.factor() as f32);
+        let card_h = if self.compact { 68.0 * s } else { 82.0 * s };
+        let stride = card_h + 4.0 * s;
+        let top = 6.0 * s + (idx as f32) * stride;
+        let bottom = top + card_h;
+        let view_h = self.renderer.list_viewport.h.max(card_h);
+        if top < self.list_scroll {
+            self.list_scroll = (top - 6.0 * s).max(0.0);
+        } else if bottom > self.list_scroll + view_h {
+            self.list_scroll =
+                (bottom - view_h + 6.0 * s).clamp(0.0, self.renderer.list_max_scroll);
+        }
     }
 
     fn send_quick_reply(&mut self) {
@@ -1028,8 +1051,207 @@ impl MailApp {
             let rem = until.saturating_duration_since(Instant::now()).as_millis() as i32;
             timeout = timeout.min(rem.max(16));
         }
-        timeout
+        self.key_repeater.poll_timeout_ms(timeout)
     }
+
+    fn handle_key_input(&mut self, keysym: Keysym, utf8: Option<&str>) {
+        let ctrl = self.modifiers.ctrl;
+        let shift = self.modifiers.shift;
+        let alt = self.modifiers.alt;
+
+        if ctrl && matches!(keysym, Keysym::q | Keysym::Q) {
+            self.exit = true;
+            return;
+        }
+
+        // Account modal keyboard handling
+        if self.account_modal.open {
+            if keysym == Keysym::Escape {
+                self.account_modal.open = false;
+                self.focus = FocusTarget::None;
+                self.dirty = true;
+                return;
+            }
+            if keysym == Keysym::Tab || keysym == Keysym::ISO_Left_Tab {
+                let backwards = shift || keysym == Keysym::ISO_Left_Tab;
+                self.focus = if backwards {
+                    match self.focus {
+                        FocusTarget::AccountEmail => FocusTarget::AccountPassword,
+                        FocusTarget::AccountName => FocusTarget::AccountEmail,
+                        FocusTarget::AccountImapHost => FocusTarget::AccountName,
+                        FocusTarget::AccountSmtpHost => FocusTarget::AccountImapHost,
+                        _ => FocusTarget::AccountSmtpHost,
+                    }
+                } else {
+                    match self.focus {
+                        FocusTarget::AccountEmail => FocusTarget::AccountName,
+                        FocusTarget::AccountName => FocusTarget::AccountImapHost,
+                        FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
+                        FocusTarget::AccountSmtpHost => FocusTarget::AccountPassword,
+                        _ => FocusTarget::AccountEmail,
+                    }
+                };
+                self.dirty = true;
+                return;
+            }
+            let key = keysym_to_input_key(keysym, utf8);
+            let target = match self.focus {
+                FocusTarget::AccountName => &mut self.account_modal.name,
+                FocusTarget::AccountImapHost => &mut self.account_modal.imap_host,
+                FocusTarget::AccountSmtpHost => &mut self.account_modal.smtp_host,
+                FocusTarget::AccountPassword => &mut self.account_modal.password,
+                _ => &mut self.account_modal.email,
+            };
+            match target.handle_key(key, utf8, ctrl, shift, alt) {
+                TextInputEvent::Submitted => {
+                    if self.focus == FocusTarget::AccountPassword {
+                        self.submit_account_modal();
+                    } else {
+                        self.focus = match self.focus {
+                            FocusTarget::AccountEmail => FocusTarget::AccountName,
+                            FocusTarget::AccountName => FocusTarget::AccountImapHost,
+                            FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
+                            _ => FocusTarget::AccountPassword,
+                        };
+                    }
+                }
+                TextInputEvent::Cancelled => {
+                    self.account_modal.open = false;
+                    self.focus = FocusTarget::None;
+                }
+                TextInputEvent::Changed | TextInputEvent::Moved | TextInputEvent::Ignored => {}
+            }
+            self.dirty = true;
+            return;
+        }
+
+        // Compose modal keyboard handling
+        if self.compose.open {
+            if keysym == Keysym::Escape {
+                self.compose.open = false;
+                self.focus = FocusTarget::None;
+                self.dirty = true;
+                return;
+            }
+            if keysym == Keysym::Tab {
+                self.focus = match self.focus {
+                    FocusTarget::ComposeTo => FocusTarget::ComposeSubject,
+                    FocusTarget::ComposeSubject => FocusTarget::ComposeBody,
+                    _ => FocusTarget::ComposeTo,
+                };
+                self.dirty = true;
+                return;
+            }
+            let key = keysym_to_input_key(keysym, utf8);
+            let target = match self.focus {
+                FocusTarget::ComposeSubject => &mut self.compose.subject,
+                FocusTarget::ComposeBody => &mut self.compose.body,
+                _ => &mut self.compose.to,
+            };
+            match target.handle_key(key, utf8, ctrl, shift, alt) {
+                TextInputEvent::Submitted => {
+                    if self.focus == FocusTarget::ComposeBody || ctrl {
+                        self.send_compose();
+                    } else if self.focus == FocusTarget::ComposeTo {
+                        self.focus = FocusTarget::ComposeSubject;
+                    } else {
+                        self.focus = FocusTarget::ComposeBody;
+                    }
+                }
+                TextInputEvent::Cancelled => {
+                    self.compose.open = false;
+                    self.focus = FocusTarget::None;
+                }
+                TextInputEvent::Changed | TextInputEvent::Moved | TextInputEvent::Ignored => {}
+            }
+            self.dirty = true;
+            return;
+        }
+
+        // Search input focus
+        if self.focus == FocusTarget::Search {
+            let key = keysym_to_input_key(keysym, utf8);
+            match self.search_input.handle_key(key, utf8, ctrl, shift, alt) {
+                TextInputEvent::Changed => {
+                    self.list_scroll = 0.0;
+                    self.reload_from_store();
+                }
+                TextInputEvent::Cancelled => {
+                    self.search_input.clear();
+                    self.focus = FocusTarget::None;
+                    self.reload_from_store();
+                }
+                TextInputEvent::Submitted => {
+                    self.focus = FocusTarget::None;
+                    self.dirty = true;
+                }
+                TextInputEvent::Moved => {
+                    self.dirty = true;
+                }
+                TextInputEvent::Ignored => {}
+            }
+            return;
+        }
+
+        // Quick Reply input focus
+        if self.focus == FocusTarget::QuickReply {
+            let key = keysym_to_input_key(keysym, utf8);
+            match self
+                .quick_reply_input
+                .handle_key(key, utf8, ctrl, shift, alt)
+            {
+                TextInputEvent::Submitted => self.send_quick_reply(),
+                TextInputEvent::Cancelled => {
+                    self.focus = FocusTarget::None;
+                    self.dirty = true;
+                }
+                TextInputEvent::Changed | TextInputEvent::Moved => {
+                    self.dirty = true;
+                }
+                TextInputEvent::Ignored => {}
+            }
+            return;
+        }
+
+        // Global power-user shortcuts when no text input is focused
+        match keysym {
+            Keysym::j | Keysym::Down => self.step_selection(1),
+            Keysym::k | Keysym::Up => self.step_selection(-1),
+            Keysym::slash => {
+                self.focus = FocusTarget::Search;
+                self.dirty = true;
+            }
+            Keysym::c => self.open_compose_new(),
+            Keysym::r => self.open_compose_reply(),
+            Keysym::s => self.handle_hit(UiHit::FlagBtn),
+            Keysym::u => self.handle_hit(UiHit::ToggleUnreadBtn),
+            Keysym::e => self.handle_hit(UiHit::ArchiveBtn),
+            Keysym::t if alt => self.handle_hit(UiHit::CycleTheme),
+            Keysym::F5 => self.handle_hit(UiHit::SyncBtn),
+            _ => {}
+        }
+    }
+}
+
+fn is_repeatable_keysym(keysym: Keysym) -> bool {
+    !matches!(
+        keysym,
+        Keysym::Escape
+            | Keysym::Return
+            | Keysym::KP_Enter
+            | Keysym::Tab
+            | Keysym::ISO_Left_Tab
+            | Keysym::Shift_L
+            | Keysym::Shift_R
+            | Keysym::Control_L
+            | Keysym::Control_R
+            | Keysym::Alt_L
+            | Keysym::Alt_R
+            | Keysym::Super_L
+            | Keysym::Super_R
+            | Keysym::Caps_Lock
+            | Keysym::F5
+    )
 }
 
 fn keysym_to_input_key(keysym: Keysym, utf8: Option<&str>) -> InputKey {
@@ -1214,6 +1436,7 @@ impl KeyboardHandler for MailApp {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        self.key_repeater.clear();
     }
 
     fn press_key(
@@ -1224,183 +1447,14 @@ impl KeyboardHandler for MailApp {
         _: u32,
         event: KeyEvent,
     ) {
-        let ctrl = self.modifiers.ctrl;
-        let shift = self.modifiers.shift;
-        let alt = self.modifiers.alt;
-
-        if ctrl && matches!(event.keysym, Keysym::q | Keysym::Q) {
-            self.exit = true;
-            return;
-        }
-
-        // Account modal keyboard handling
-        if self.account_modal.open {
-            if event.keysym == Keysym::Escape {
-                self.account_modal.open = false;
-                self.focus = FocusTarget::None;
-                self.dirty = true;
-                return;
-            }
-            if event.keysym == Keysym::Tab || event.keysym == Keysym::ISO_Left_Tab {
-                let backwards = shift || event.keysym == Keysym::ISO_Left_Tab;
-                self.focus = if backwards {
-                    match self.focus {
-                        FocusTarget::AccountEmail => FocusTarget::AccountPassword,
-                        FocusTarget::AccountName => FocusTarget::AccountEmail,
-                        FocusTarget::AccountImapHost => FocusTarget::AccountName,
-                        FocusTarget::AccountSmtpHost => FocusTarget::AccountImapHost,
-                        _ => FocusTarget::AccountSmtpHost,
-                    }
-                } else {
-                    match self.focus {
-                        FocusTarget::AccountEmail => FocusTarget::AccountName,
-                        FocusTarget::AccountName => FocusTarget::AccountImapHost,
-                        FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
-                        FocusTarget::AccountSmtpHost => FocusTarget::AccountPassword,
-                        _ => FocusTarget::AccountEmail,
-                    }
-                };
-                self.dirty = true;
-                return;
-            }
-            let key = keysym_to_input_key(event.keysym, event.utf8.as_deref());
-            let target = match self.focus {
-                FocusTarget::AccountName => &mut self.account_modal.name,
-                FocusTarget::AccountImapHost => &mut self.account_modal.imap_host,
-                FocusTarget::AccountSmtpHost => &mut self.account_modal.smtp_host,
-                FocusTarget::AccountPassword => &mut self.account_modal.password,
-                _ => &mut self.account_modal.email,
-            };
-            match target.handle_key(key, event.utf8.as_deref(), ctrl, shift, alt) {
-                TextInputEvent::Submitted => {
-                    if self.focus == FocusTarget::AccountPassword {
-                        self.submit_account_modal();
-                    } else {
-                        self.focus = match self.focus {
-                            FocusTarget::AccountEmail => FocusTarget::AccountName,
-                            FocusTarget::AccountName => FocusTarget::AccountImapHost,
-                            FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
-                            _ => FocusTarget::AccountPassword,
-                        };
-                    }
-                }
-                TextInputEvent::Cancelled => {
-                    self.account_modal.open = false;
-                    self.focus = FocusTarget::None;
-                }
-                TextInputEvent::Changed | TextInputEvent::Moved | TextInputEvent::Ignored => {}
-            }
-            self.dirty = true;
-            return;
-        }
-
-        // Compose modal keyboard handling
-        if self.compose.open {
-            if event.keysym == Keysym::Escape {
-                self.compose.open = false;
-                self.focus = FocusTarget::None;
-                self.dirty = true;
-                return;
-            }
-            if event.keysym == Keysym::Tab {
-                self.focus = match self.focus {
-                    FocusTarget::ComposeTo => FocusTarget::ComposeSubject,
-                    FocusTarget::ComposeSubject => FocusTarget::ComposeBody,
-                    _ => FocusTarget::ComposeTo,
-                };
-                self.dirty = true;
-                return;
-            }
-            let key = keysym_to_input_key(event.keysym, event.utf8.as_deref());
-            let target = match self.focus {
-                FocusTarget::ComposeSubject => &mut self.compose.subject,
-                FocusTarget::ComposeBody => &mut self.compose.body,
-                _ => &mut self.compose.to,
-            };
-            match target.handle_key(key, event.utf8.as_deref(), ctrl, shift, alt) {
-                TextInputEvent::Submitted => {
-                    if self.focus == FocusTarget::ComposeBody || ctrl {
-                        self.send_compose();
-                    } else if self.focus == FocusTarget::ComposeTo {
-                        self.focus = FocusTarget::ComposeSubject;
-                    } else {
-                        self.focus = FocusTarget::ComposeBody;
-                    }
-                }
-                TextInputEvent::Cancelled => {
-                    self.compose.open = false;
-                    self.focus = FocusTarget::None;
-                }
-                TextInputEvent::Changed | TextInputEvent::Moved | TextInputEvent::Ignored => {}
-            }
-            self.dirty = true;
-            return;
-        }
-
-        // Search input focus
-        if self.focus == FocusTarget::Search {
-            let key = keysym_to_input_key(event.keysym, event.utf8.as_deref());
-            match self
-                .search_input
-                .handle_key(key, event.utf8.as_deref(), ctrl, shift, alt)
-            {
-                TextInputEvent::Changed => {
-                    self.list_scroll = 0.0;
-                    self.reload_from_store();
-                }
-                TextInputEvent::Cancelled => {
-                    self.search_input.clear();
-                    self.focus = FocusTarget::None;
-                    self.reload_from_store();
-                }
-                TextInputEvent::Submitted => {
-                    self.focus = FocusTarget::None;
-                    self.dirty = true;
-                }
-                TextInputEvent::Moved => {
-                    self.dirty = true;
-                }
-                TextInputEvent::Ignored => {}
-            }
-            return;
-        }
-
-        // Quick Reply input focus
-        if self.focus == FocusTarget::QuickReply {
-            let key = keysym_to_input_key(event.keysym, event.utf8.as_deref());
-            match self
-                .quick_reply_input
-                .handle_key(key, event.utf8.as_deref(), ctrl, shift, alt)
-            {
-                TextInputEvent::Submitted => self.send_quick_reply(),
-                TextInputEvent::Cancelled => {
-                    self.focus = FocusTarget::None;
-                    self.dirty = true;
-                }
-                TextInputEvent::Changed | TextInputEvent::Moved => {
-                    self.dirty = true;
-                }
-                TextInputEvent::Ignored => {}
-            }
-            return;
-        }
-
-        // Global power-user shortcuts when no text input is focused
-        match event.keysym {
-            Keysym::j | Keysym::Down => self.step_selection(1),
-            Keysym::k | Keysym::Up => self.step_selection(-1),
-            Keysym::slash => {
-                self.focus = FocusTarget::Search;
-                self.dirty = true;
-            }
-            Keysym::c => self.open_compose_new(),
-            Keysym::r => self.open_compose_reply(),
-            Keysym::s => self.handle_hit(UiHit::FlagBtn),
-            Keysym::u => self.handle_hit(UiHit::ToggleUnreadBtn),
-            Keysym::e => self.handle_hit(UiHit::ArchiveBtn),
-            Keysym::t if alt => self.handle_hit(UiHit::CycleTheme),
-            Keysym::F5 => self.handle_hit(UiHit::SyncBtn),
-            _ => {}
+        self.handle_key_input(event.keysym, event.utf8.as_deref());
+        if !self.modifiers.ctrl && !self.modifiers.alt && is_repeatable_keysym(event.keysym) {
+            self.key_repeater.on_press(RepeatKey {
+                keysym: event.keysym,
+                utf8: event.utf8,
+            });
+        } else {
+            self.key_repeater.clear();
         }
     }
 
@@ -1410,8 +1464,10 @@ impl KeyboardHandler for MailApp {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: KeyEvent,
+        event: KeyEvent,
     ) {
+        self.key_repeater
+            .on_release_if(|held| held.keysym == event.keysym);
     }
 
     fn update_modifiers(
@@ -1656,6 +1712,7 @@ fn main() {
         pointer: None,
         keyboard: None,
         modifiers: Modifiers::default(),
+        key_repeater: KeyRepeater::desktop_default(),
         pointer_pos: (-1.0, -1.0),
         hovered_hit: None,
     };
@@ -1688,6 +1745,9 @@ fn main() {
             w.drain();
         }
         app.drain_worker_events();
+        while let Some(rk) = app.key_repeater.poll() {
+            app.handle_key_input(rk.keysym, rk.utf8.as_deref());
+        }
 
         if let Some(until) = app.status_until {
             if Instant::now() >= until {
