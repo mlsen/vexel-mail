@@ -628,6 +628,8 @@ struct MailApp {
     failed_drafts: std::collections::VecDeque<Box<OutgoingDraft>>,
     /// First Esc in a non-empty compose arms discarding, the second one discards.
     compose_discard_armed: bool,
+    /// Destructive button waiting for its confirming second click.
+    armed_delete: Option<UiHit>,
     events: Vec<CalendarEvent>,
     selected_event_id: Option<String>,
     cal_year: i32,
@@ -780,6 +782,19 @@ impl MailApp {
             .iter()
             .find(|a| a.id == account_id)
             .and_then(|a| a.signature.clone())
+    }
+
+    /// First click on a destructive button arms it ("Wirklich?"), the second one confirms.
+    fn confirm_destructive(&mut self, hit: UiHit) -> bool {
+        self.dirty = true;
+        if self.armed_delete.as_ref() == Some(&hit) {
+            self.armed_delete = None;
+            true
+        } else {
+            self.armed_delete = Some(hit);
+            self.set_status("Zum Bestätigen erneut klicken");
+            false
+        }
     }
 
     fn close_compose(&mut self) {
@@ -1556,6 +1571,12 @@ impl MailApp {
     }
 
     fn handle_hit(&mut self, hit: UiHit) {
+        if self.armed_delete.is_some()
+            && !matches!(hit, UiHit::AccountRemove(_) | UiHit::DeleteContact(_))
+        {
+            self.armed_delete = None;
+            self.dirty = true;
+        }
         match hit {
             UiHit::ModalBackdrop => {}
             UiHit::SetMode(m) => {
@@ -2018,7 +2039,10 @@ impl MailApp {
                 }
             }
             UiHit::AccountRemove(id) => {
-                self.worker.send(WorkerCmd::RemoveAccount(id));
+                // Removing an account wipes its whole local cache: require a second click.
+                if self.confirm_destructive(UiHit::AccountRemove(id.clone())) {
+                    self.worker.send(WorkerCmd::RemoveAccount(id));
+                }
             }
             UiHit::CalendarPrevMonth => {
                 if self.cal_month == 1 {
@@ -2109,7 +2133,9 @@ impl MailApp {
             }
             UiHit::ComposeToContact(email) => self.open_compose_to_email(&email),
             UiHit::DeleteContact(id) => {
-                self.worker.send(WorkerCmd::DeleteContact(id));
+                if self.confirm_destructive(UiHit::DeleteContact(id.clone())) {
+                    self.worker.send(WorkerCmd::DeleteContact(id));
+                }
             }
             UiHit::NewContactClose => {
                 self.contact_modal.open = false;
@@ -2239,6 +2265,7 @@ impl MailApp {
                 contacts: &self.contacts,
                 contact_filter: self.contact_filter,
                 selected_contact_id: self.selected_contact_id.as_deref(),
+                armed_delete: self.armed_delete.as_ref(),
                 contacts_scroll: self.contacts_scroll,
                 compact: self.compact,
                 follow_wm_theme: self.follow_wm_theme,
@@ -3246,6 +3273,7 @@ fn main() {
         selected_idx: 0,
         failed_drafts: Default::default(),
         compose_discard_armed: false,
+        armed_delete: None,
         events: Vec::new(),
         selected_event_id: None,
         cal_year: today_now.year(),

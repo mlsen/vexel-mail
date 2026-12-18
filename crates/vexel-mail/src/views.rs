@@ -853,6 +853,7 @@ pub fn render_contacts_view(
     all_contacts: &[Contact],
     filter: ContactFilter,
     selected_contact_id: Option<&str>,
+    armed_delete: Option<&UiHit>,
     scroll: f32,
     pointer: (f32, f32),
     body_y: f32,
@@ -1217,16 +1218,18 @@ pub fn render_contacts_view(
         hits.push((write_r, UiHit::ComposeToContact(ct.email.clone())));
 
         let del_r = UiRect::new(write_r.x + write_r.w + 8.0 * s, dy, 84.0 * s, 28.0 * s);
+        let del_hit = UiHit::DeleteContact(ct.id.clone());
+        let armed = armed_delete == Some(&del_hit);
         draw_subtle_button(
             canvas,
             text,
             del_r,
-            "Entfernen",
-            del_r.contains(mx, my),
+            if armed { "Wirklich?" } else { "Entfernen" },
+            armed || del_r.contains(mx, my),
             pal.surface,
             pal.err.with_alpha(36),
             pal.border_soft,
-            if del_r.contains(mx, my) {
+            if armed || del_r.contains(mx, my) {
                 pal.err
             } else {
                 pal.text_sec
@@ -1235,7 +1238,7 @@ pub fn render_contacts_view(
             11.4 * s,
             s,
         );
-        hits.push((del_r, UiHit::DeleteContact(ct.id.clone())));
+        hits.push((del_r, del_hit));
         dy += 42.0 * s;
 
         canvas.fill_rect(
@@ -1991,6 +1994,7 @@ pub fn render_account_manage_tab(
     pal: &ViewPalette<'_>,
     accounts: &[Account],
     selected_id: Option<&str>,
+    armed_delete: Option<&UiHit>,
     name_input: &mut TextInput,
     sig_input: &mut TextInput,
     focus: FocusTarget,
@@ -2071,16 +2075,18 @@ pub fn render_account_manage_tab(
             },
         );
         let del_r = UiRect::new(r.x + r.w - del_w - 4.0 * s, r.y + 4.0 * s, del_w, 22.0 * s);
+        let del_hit = UiHit::AccountRemove(acc.id.clone());
+        let armed = armed_delete == Some(&del_hit);
         draw_subtle_button(
             canvas,
             text,
             del_r,
-            "Entfernen",
-            del_r.contains(mx, my),
+            if armed { "Wirklich?" } else { "Entfernen" },
+            armed || del_r.contains(mx, my),
             pal.surface,
             pal.err.with_alpha(38),
             pal.border_soft,
-            if del_r.contains(mx, my) {
+            if armed || del_r.contains(mx, my) {
                 pal.err
             } else {
                 pal.text_sec
@@ -2090,7 +2096,7 @@ pub fn render_account_manage_tab(
             s,
         );
         hits.push((r, UiHit::AccountManageSelect(acc.id.clone())));
-        hits.push((del_r, UiHit::AccountRemove(acc.id.clone())));
+        hits.push((del_r, del_hit));
         fy += 34.0 * s;
     }
 
