@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -16,6 +17,23 @@ use crate::error::{CoreError, Result};
 use crate::secrets::{CredentialStore, SecretStorageKind};
 
 pub const GRAPH_SCOPES: &str = "offline_access User.Read Mail.ReadWrite Mail.Send";
+
+/// Shared HTTPS-capable `ureq::Agent` backed by `native-tls` (system CA store + connection pooling).
+pub(crate) fn https_agent() -> Result<&'static ureq::Agent> {
+    static AGENT: OnceLock<std::result::Result<ureq::Agent, String>> = OnceLock::new();
+    let res = AGENT.get_or_init(|| {
+        let connector = native_tls::TlsConnector::new()
+            .map_err(|e| format!("TLS-Initialisierung fehlgeschlagen: {e}"))?;
+        Ok(ureq::AgentBuilder::new()
+            .tls_connector(Arc::new(connector))
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(45))
+            .timeout_write(Duration::from_secs(30))
+            .user_agent("vexel-mail/0.1")
+            .build())
+    });
+    res.as_ref().map_err(|e| CoreError::Backend(e.clone()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthTokenBundle {
@@ -229,7 +247,7 @@ fn exchange_auth_code(
     verifier: &str,
 ) -> Result<OAuthTokenBundle> {
     let url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
-    let resp = ureq::post(&url).send_form(&[
+    let resp = https_agent()?.post(&url).send_form(&[
         ("client_id", client_id),
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -244,8 +262,9 @@ fn exchange_auth_code(
 pub fn start_device_code(tenant_id: &str, client_id: &str) -> Result<DeviceCodePrompt> {
     let tenant = normalize_tenant(tenant_id);
     let url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/devicecode");
-    let resp =
-        ureq::post(&url).send_form(&[("client_id", client_id.trim()), ("scope", GRAPH_SCOPES)]);
+    let resp = https_agent()?
+        .post(&url)
+        .send_form(&[("client_id", client_id.trim()), ("scope", GRAPH_SCOPES)]);
     match resp {
         Ok(ok) => {
             let parsed: DeviceCodeResponse = ok
@@ -295,7 +314,7 @@ pub fn poll_device_code(
             return Err(CoreError::Backend("Device-Code Login abgebrochen.".into()));
         }
 
-        let resp = ureq::post(&url).send_form(&[
+        let resp = https_agent()?.post(&url).send_form(&[
             ("client_id", client_id.trim()),
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ("device_code", prompt.device_code.as_str()),
@@ -367,7 +386,7 @@ pub fn ensure_valid_access_token(cfg: &AccountConfig, secrets: &CredentialStore)
 
     debug!(account = %cfg.id, "refreshing Microsoft Graph OAuth2 token");
     let url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
-    let resp = ureq::post(&url).send_form(&[
+    let resp = https_agent()?.post(&url).send_form(&[
         ("client_id", client_id),
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_tok),
@@ -495,6 +514,11 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(pkce_s256_challenge(verifier), expected);
+    }
+
+    #[test]
+    fn https_agent_initializes_with_native_tls() {
+        assert!(https_agent().is_ok());
     }
 
     #[test]

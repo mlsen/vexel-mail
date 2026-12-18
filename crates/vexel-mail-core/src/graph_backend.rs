@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 use crate::backend::SyncSummary;
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
-use crate::graph_auth::ensure_valid_access_token;
+use crate::graph_auth::{ensure_valid_access_token, https_agent};
 use crate::mime::{html_to_reader_text, sanitize_filename};
 use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, ProtocolKind};
 use crate::rich_html::{has_markdown_formatting, markdown_to_email_html};
@@ -608,7 +608,8 @@ impl GraphBackend {
 }
 
 fn graph_get_json<T: for<'de> Deserialize<'de>>(url: &str, token: &str) -> Result<T> {
-    let resp = ureq::get(url)
+    let resp = https_agent()?
+        .get(url)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Accept", "application/json")
         .call();
@@ -628,7 +629,8 @@ fn graph_get_json<T: for<'de> Deserialize<'de>>(url: &str, token: &str) -> Resul
 }
 
 fn graph_patch_json(url: &str, token: &str, body: &serde_json::Value) -> Result<()> {
-    let resp = ureq::request("PATCH", url)
+    let resp = https_agent()?
+        .request("PATCH", url)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
         .send_json(body);
@@ -646,7 +648,8 @@ fn graph_patch_json(url: &str, token: &str, body: &serde_json::Value) -> Result<
 }
 
 fn graph_post_json(url: &str, token: &str, body: &serde_json::Value) -> Result<()> {
-    let resp = ureq::post(url)
+    let resp = https_agent()?
+        .post(url)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
         .send_json(body);
