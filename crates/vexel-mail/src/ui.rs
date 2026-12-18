@@ -1019,9 +1019,13 @@ pub struct MailRenderer {
     pub reader_max_scroll: f32,
     reader_cache: Option<ReaderLayoutCache>,
     compose_body_rect: UiRect,
+    /// First visible *visual* (wrapped) row of the compose body.
     compose_first_line: usize,
     compose_line_h: f32,
     compose_pad: f32,
+    /// Soft-wrapped visual rows of the compose body: `(logical row, byte start, byte end)`.
+    compose_vrows: Vec<(usize, usize, usize)>,
+    compose_wrap_key: Option<(u64, i32)>,
 }
 
 impl MailRenderer {
@@ -1037,6 +1041,8 @@ impl MailRenderer {
             compose_first_line: 0,
             compose_line_h: 18.0,
             compose_pad: 10.0,
+            compose_vrows: Vec::new(),
+            compose_wrap_key: None,
         }
     }
 
@@ -1056,14 +1062,33 @@ impl MailRenderer {
         let s = ui_layout_scale(buf_scale);
         let rel_y = (py - (self.compose_body_rect.y + self.compose_pad)).max(0.0);
         let vis_row = (rel_y / self.compose_line_h.max(1.0)).floor() as usize;
-        let row = (self.compose_first_line + vis_row).min(body.lines.len() - 1);
         let rel_x = (px - (self.compose_body_rect.x + self.compose_pad)).max(0.0);
         let style = TextStyle {
             font_family: Some(theme.typography.ui_font.as_str()),
             size: 12.2 * s,
             ..TextStyle::default()
         };
-        let col = text.byte_offset_for_x(&body.lines[row], rel_x, style);
+        let Some(&(row, a, b)) = self
+            .compose_vrows
+            .get(self.compose_first_line + vis_row)
+            .or(self.compose_vrows.last())
+        else {
+            let row = (self.compose_first_line + vis_row).min(body.lines.len() - 1);
+            return Some((row, text.byte_offset_for_x(&body.lines[row], rel_x, style)));
+        };
+        let Some(line) = body.lines.get(row) else {
+            return Some((body.lines.len() - 1, 0));
+        };
+        let (a, b) = (a.min(line.len()), b.min(line.len()));
+        if !line.is_char_boundary(a) || !line.is_char_boundary(b) {
+            return Some((row, 0));
+        }
+        let mut col = a + text.byte_offset_for_x(&line[a..b], rel_x, style);
+        // Clicking right of a wrapped segment that ends in a space puts the caret before the
+        // space, not at the start of the next visual row.
+        if col == b && b < line.len() && line[..b].ends_with(' ') {
+            col = b - 1;
+        }
         Some((row, col))
     }
 
@@ -3268,10 +3293,38 @@ impl MailRenderer {
             let pad_in = 10.0 * s;
             let line_h = 18.0 * s;
             let max_vis_lines = ((body_rect.h - pad_in * 2.0) / line_h).floor().max(1.0) as usize;
-            let first_line = compose
-                .body
-                .row
-                .saturating_sub(max_vis_lines.saturating_sub(1));
+            let text_style = TextStyle {
+                font_family: ui_font,
+                size: 12.2 * s,
+                color: c_text,
+                ..TextStyle::default()
+            };
+            let inner_w = (body_rect.w - pad_in * 2.0).max(20.0);
+
+            // Soft wrap: long lines (e.g. quoted paragraphs) used to be cut off with "…" and the
+            // caret ran out of the box. Rows are re-wrapped only when text or width change.
+            let wrap_key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                compose.body.lines.hash(&mut h);
+                (h.finish(), inner_w as i32)
+            };
+            if self.compose_wrap_key != Some(wrap_key) {
+                self.compose_vrows.clear();
+                for (row, line) in compose.body.lines.iter().enumerate() {
+                    for (a, b) in wrap_line_segments(text, line, inner_w, text_style) {
+                        self.compose_vrows.push((row, a, b));
+                    }
+                }
+                self.compose_wrap_key = Some(wrap_key);
+            }
+            let (caret_row, caret_col) = (compose.body.row, compose.body.col);
+            let caret_vis = self
+                .compose_vrows
+                .iter()
+                .rposition(|&(r, a, _)| r == caret_row && a <= caret_col)
+                .unwrap_or(0);
+            let first_line = caret_vis.saturating_sub(max_vis_lines.saturating_sub(1));
 
             self.compose_body_rect = body_rect;
             self.compose_first_line = first_line;
@@ -3303,48 +3356,34 @@ impl MailRenderer {
                     );
                 }
             } else {
-                let text_style = TextStyle {
-                    font_family: ui_font,
-                    size: 12.2 * s,
-                    color: c_text,
-                    ..TextStyle::default()
-                };
-                let inner_w = (body_rect.w - pad_in * 2.0).max(20.0);
                 let sel_range = compose.body.selection_range();
                 let sel_color = c_accent.with_alpha(82);
+                let visible_end = (first_line + max_vis_lines).min(self.compose_vrows.len());
 
-                for (vis_idx, line_idx) in (first_line
-                    ..(first_line + max_vis_lines).min(compose.body.lines.len()))
-                    .enumerate()
-                {
-                    let ly = body_rect.y + pad_in + (vis_idx as f32) * line_h;
+                for vis_idx in first_line..visible_end {
+                    let (line_idx, a, b) = self.compose_vrows[vis_idx];
+                    let ly = body_rect.y + pad_in + ((vis_idx - first_line) as f32) * line_h;
                     let line_str = &compose.body.lines[line_idx];
+                    let seg = &line_str[a..b];
 
-                    // Selection highlight on this line
+                    // Selection highlight on this visual row
                     if let Some(((r0, c0), (r1, c1))) = sel_range {
                         if line_idx >= r0 && line_idx <= r1 {
-                            let s0 = if line_idx == r0 {
-                                c0.min(line_str.len())
-                            } else {
-                                0
-                            };
-                            let s1 = if line_idx == r1 {
-                                c1.min(line_str.len())
-                            } else {
-                                line_str.len()
-                            };
-                            let x0 = text.measure_width(&line_str[..s0], text_style);
-                            let x1 = if line_idx < r1 && s1 == line_str.len() {
-                                (text.measure_width(&line_str[..s1], text_style) + 6.0 * s)
-                                    .min(inner_w)
-                            } else {
-                                text.measure_width(&line_str[..s1], text_style).min(inner_w)
-                            };
+                            let s0 = if line_idx == r0 { c0 } else { 0 };
+                            let s1 = if line_idx == r1 { c1 } else { line_str.len() };
+                            let (h0, h1) = (s0.clamp(a, b), s1.clamp(a, b));
+                            let x0 = text.measure_width(&line_str[a..h0], text_style);
+                            let mut x1 = text.measure_width(&line_str[a..h1], text_style);
+                            // Selection continues onto the next logical line: show the newline.
+                            if line_idx < r1 && b == line_str.len() {
+                                x1 += 6.0 * s;
+                            }
+                            let x1 = x1.min(inner_w);
                             if x1 > x0 {
                                 canvas.fill_rounded_rect(
                                     body_rect.x + pad_in + x0,
                                     ly + 1.0 * s,
-                                    (x1 - x0).min(inner_w - x0).max(2.0),
+                                    (x1 - x0).max(2.0),
                                     line_h - 2.0 * s,
                                     3.0 * s,
                                     sel_color,
@@ -3353,20 +3392,21 @@ impl MailRenderer {
                         }
                     }
 
-                    if !line_str.is_empty() {
+                    if !seg.is_empty() {
                         text.draw_text_ellipsized(
                             canvas,
-                            line_str,
+                            seg,
                             (body_rect.x + pad_in) as i32,
                             ly as i32,
-                            inner_w as i32,
+                            (inner_w + 2.0 * s) as i32,
                             line_h as i32,
                             text_style,
                         );
                     }
-                    if body_focused && line_idx == compose.body.row {
-                        let prefix = &line_str[..compose.body.col.min(line_str.len())];
-                        let caret_dx = text.measure_width(prefix, text_style);
+                    if body_focused && vis_idx == caret_vis {
+                        let c = caret_col.clamp(a, line_str.len());
+                        let c = if line_str.is_char_boundary(c) { c } else { a };
+                        let caret_dx = text.measure_width(&line_str[a..c], text_style);
                         let caret_x = (body_rect.x + pad_in + caret_dx)
                             .min(body_rect.x + body_rect.w - pad_in);
                         canvas.fill_rect(caret_x, ly + 2.0 * s, 1.5 * s, 14.0 * s, c_accent);
@@ -3584,7 +3624,11 @@ impl MailRenderer {
 
             text.draw_text(
                 canvas,
-                "E-Mail-Konto hinzufügen",
+                if account_modal.tab == AccountModalTab::Manage {
+                    "Konten verwalten"
+                } else {
+                    "E-Mail-Konto hinzufügen"
+                },
                 (mx0 + 14.0 * s) as i32,
                 my0 as i32,
                 (mw - 54.0 * s) as i32,
@@ -4283,6 +4327,43 @@ impl MailRenderer {
 
 /// Intersects every hit rect pushed since `start` with `viewport`, dropping the invisible ones.
 pub(crate) const MAX_MANAGED_ACCOUNTS_SHOWN: usize = 10;
+
+/// Splits `line` into byte ranges that each fit `max_w`, breaking after the last space where
+/// possible (else mid-word). An empty line yields one empty range.
+pub(crate) fn wrap_line_segments(
+    text: &mut TextEngine,
+    line: &str,
+    max_w: f32,
+    style: TextStyle<'_>,
+) -> Vec<(usize, usize)> {
+    if line.is_empty() {
+        return vec![(0, 0)];
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < line.len() {
+        let rest = &line[start..];
+        let mut fit = text.byte_offset_for_x(rest, max_w, style).min(rest.len());
+        while fit > 0 && !rest.is_char_boundary(fit) {
+            fit -= 1;
+        }
+        if fit >= rest.len() {
+            out.push((start, line.len()));
+            break;
+        }
+        let cut = if fit == 0 {
+            rest.chars().next().map_or(rest.len(), char::len_utf8)
+        } else {
+            match rest[..fit].rfind(' ') {
+                Some(sp) if sp > 0 => sp + 1,
+                _ => fit,
+            }
+        };
+        out.push((start, start + cut));
+        start += cut;
+    }
+    out
+}
 
 /// Unread badge text; four digits don't fit a sidebar pill.
 pub(crate) fn badge_label(n: u64) -> String {
