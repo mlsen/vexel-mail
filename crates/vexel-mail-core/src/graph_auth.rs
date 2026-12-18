@@ -200,6 +200,14 @@ where
                     .next()
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
+                // Stray requests (favicon, prefetch, port scanners, a forged state) must not
+                // abort the login: answer them and keep waiting for the real redirect.
+                if !callback_matches_state(path, &state) {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
                 match parse_oauth_callback(path, &state) {
                     Ok(code) => {
                         let html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>VEXEL Mail</title><style>body{font-family:Inter,system-ui,sans-serif;background:#303446;color:#c6d0f5;display:grid;place-items:center;height:100vh;margin:0}.card{background:#292c3c;border:1px solid #ca9ee6;border-radius:10px;padding:28px 34px;text-align:center}h2{color:#a6d189;margin:0 0 8px}</style></head><body><div class=\"card\"><h2>✓ VEXEL Mail verbunden</h2><p>Exchange 365 Anmeldung erfolgreich. Du kannst diesen Tab schließen.</p></div></body></html>";
@@ -212,8 +220,15 @@ where
                         break code;
                     }
                     Err(err) => {
+                        // The error text comes from the query string: escape it.
+                        let msg = err
+                            .to_string()
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;")
+                            .replace('"', "&quot;");
                         let html = format!(
-                            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>VEXEL Mail</title></head><body style=\"font-family:sans-serif;background:#303446;color:#f28f91;padding:40px\"><h2>Anmeldung fehlgeschlagen</h2><p>{err}</p></body></html>"
+                            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>VEXEL Mail</title></head><body style=\"font-family:sans-serif;background:#303446;color:#f28f91;padding:40px\"><h2>Anmeldung fehlgeschlagen</h2><p>{msg}</p></body></html>"
                         );
                         let resp = format!(
                             "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -329,7 +344,8 @@ pub fn poll_device_code(
                     match err_obj.error.as_str() {
                         "authorization_pending" => continue,
                         "slow_down" => {
-                            interval += Duration::from_secs(3);
+                            // RFC 8628 §3.5: increase the polling interval by 5 seconds.
+                            interval += Duration::from_secs(5);
                             continue;
                         }
                         "expired_token" => {
@@ -428,6 +444,14 @@ fn parse_token_response(
     }
 }
 
+/// Whether a loopback request carries our OAuth `state` (i.e. is the real redirect).
+fn callback_matches_state(request_target: &str, expected_state: &str) -> bool {
+    Url::parse(&format!("http://localhost{request_target}")).is_ok_and(|u| {
+        u.query_pairs()
+            .any(|(k, v)| k == "state" && v == expected_state)
+    })
+}
+
 pub fn parse_oauth_callback(request_target: &str, expected_state: &str) -> Result<String> {
     let full = format!("http://localhost{request_target}");
     let parsed = Url::parse(&full)
@@ -524,6 +548,9 @@ mod tests {
 
     #[test]
     fn parses_valid_and_error_oauth_callbacks() {
+        assert!(callback_matches_state("/?code=abc123&state=xyz", "xyz"));
+        assert!(!callback_matches_state("/favicon.ico", "xyz"));
+        assert!(!callback_matches_state("/?code=evil&state=nope", "xyz"));
         let code = parse_oauth_callback("/?code=abc123&state=xyz", "xyz").unwrap();
         assert_eq!(code, "abc123");
 
