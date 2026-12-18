@@ -88,6 +88,10 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 id: format!("{}-{suffix}", acc.id),
                 account_id: acc.id.clone(),
                 name: name.into(),
+                remote_name: match role {
+                    FolderRole::Inbox => "INBOX".into(),
+                    _ => name.into(),
+                },
                 role,
                 unread_count: 0,
             })?;
@@ -99,6 +103,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
         id: "acc-imap-invoices".into(),
         account_id: "acc-imap".into(),
         name: "Rechnungen".into(),
+        remote_name: "Rechnungen".into(),
         role: FolderRole::Custom,
         unread_count: 0,
     })?;
@@ -106,6 +111,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
         id: "acc-imap-github".into(),
         account_id: "acc-imap".into(),
         name: "GitHub / CI".into(),
+        remote_name: "GitHub".into(),
         role: FolderRole::Custom,
         unread_count: 0,
     })?;
@@ -139,12 +145,14 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                     filename: "Q1-Roadmap-2027.pdf".into(),
                     mime_type: "application/pdf".into(),
                     size_bytes: 1_468_006,
+                    local_path: None,
                 },
                 Attachment {
                     id: "att-2".into(),
                     filename: "Migration-Checklist.md".into(),
                     mime_type: "text/markdown".into(),
                     size_bytes: 18_432,
+                    local_path: None,
                 },
             ],
             invite: Some(MeetingInvite {
@@ -229,6 +237,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 filename: "Wartungsplan_KW51.pdf".into(),
                 mime_type: "application/pdf".into(),
                 size_bytes: 319_488,
+                local_path: None,
             }],
             invite: None,
         },
@@ -258,6 +267,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 filename: "Hetzner_2026-12-88412.pdf".into(),
                 mime_type: "application/pdf".into(),
                 size_bytes: 96_256,
+                local_path: None,
             }],
             invite: None,
         },

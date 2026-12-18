@@ -15,12 +15,18 @@ pub enum FocusTarget {
     ComposeTo,
     ComposeSubject,
     ComposeBody,
+    AccountName,
+    AccountEmail,
+    AccountImapHost,
+    AccountSmtpHost,
+    AccountPassword,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiHit {
     ComposeBtn,
     SyncBtn,
+    AddAccountBtn,
     SearchBox,
     ToggleDensity,
     CycleTheme,
@@ -32,6 +38,7 @@ pub enum UiHit {
     ToggleUnreadBtn,
     ArchiveBtn,
     DeleteBtn,
+    OpenAttachment(String),
     QuickReplyBox,
     QuickReplySend,
     ComposeClose,
@@ -40,6 +47,55 @@ pub enum UiHit {
     ComposeFieldBody,
     ComposeSend,
     ComposeDiscard,
+    AccountClose,
+    AccountFieldName,
+    AccountFieldEmail,
+    AccountFieldImap,
+    AccountFieldSmtp,
+    AccountFieldPassword,
+    AccountSave,
+    AccountCancel,
+}
+
+pub struct AccountModalState {
+    pub open: bool,
+    pub name: TextInput,
+    pub email: TextInput,
+    pub imap_host: TextInput,
+    pub smtp_host: TextInput,
+    pub password: TextInput,
+}
+
+impl AccountModalState {
+    pub fn new() -> Self {
+        let mut name = TextInput::new();
+        name.focused = false;
+        let mut email = TextInput::new();
+        email.focused = false;
+        let mut imap_host = TextInput::new();
+        imap_host.focused = false;
+        let mut smtp_host = TextInput::new();
+        smtp_host.focused = false;
+        let mut password = TextInput::new_password();
+        password.focused = false;
+        Self {
+            open: false,
+            name,
+            email,
+            imap_host,
+            smtp_host,
+            password,
+        }
+    }
+
+    pub fn open_fresh(&mut self) {
+        self.name.clear();
+        self.email.clear();
+        self.imap_host.clear();
+        self.smtp_host.clear();
+        self.password.clear();
+        self.open = true;
+    }
 }
 
 pub struct ComposeState {
@@ -110,6 +166,7 @@ pub struct MailRenderInput<'a> {
     pub selected_id: Option<&'a str>,
     pub compact: bool,
     pub follow_wm_theme: bool,
+    pub syncing: bool,
     pub status_msg: &'a str,
     pub list_scroll: f32,
     pub reader_scroll: f32,
@@ -154,6 +211,7 @@ impl MailRenderer {
         search_input: &mut TextInput,
         quick_reply_input: &mut TextInput,
         compose: &mut ComposeState,
+        account_modal: &mut AccountModalState,
         buf_scale: f32,
     ) {
         self.hits.clear();
@@ -255,24 +313,44 @@ impl MailRenderer {
         cursor_x += compose_w + 8.0 * s;
 
         // "Sync" subtle button
-        let sync_w = (62.0 * s).round();
+        let sync_w = (70.0 * s).round();
         let sync_rect = UiRect::new(cursor_x, btn_y, sync_w, btn_h);
         draw_subtle_button(
             canvas,
             text,
             sync_rect,
-            "Sync",
+            if input.syncing { "Sync…" } else { "Sync" },
             sync_rect.contains(mx, my),
             c_bg,
             c_hover,
             c_border_soft,
-            c_text,
+            if input.syncing { c_accent } else { c_text },
             ui_font,
             12.0 * s,
             s,
         );
         self.hits.push((sync_rect, UiHit::SyncBtn));
-        cursor_x += sync_w + 10.0 * s;
+        cursor_x += sync_w + 8.0 * s;
+
+        // "+ Konto" subtle button
+        let add_acc_w = (72.0 * s).round();
+        let add_acc_rect = UiRect::new(cursor_x, btn_y, add_acc_w, btn_h);
+        draw_subtle_button(
+            canvas,
+            text,
+            add_acc_rect,
+            "+ Konto",
+            add_acc_rect.contains(mx, my),
+            c_bg,
+            c_hover,
+            c_border_soft,
+            c_text_sec,
+            ui_font,
+            11.8 * s,
+            s,
+        );
+        self.hits.push((add_acc_rect, UiHit::AddAccountBtn));
+        cursor_x += add_acc_w + 10.0 * s;
 
         // Right toolbar controls (Density + Theme pill)
         let theme_pill_w = (128.0 * s).round();
@@ -1293,7 +1371,16 @@ impl MailRenderer {
                         ry += 30.0 * s;
                     }
                     if ry + 26.0 * s <= clip_bottom {
-                        canvas.fill_rounded_rect(ax, ry, aw, 25.0 * s, 6.0 * s, c_surface);
+                        let chip_r = UiRect::new(ax, ry, aw, 25.0 * s);
+                        let hovered = chip_r.contains(mx, my);
+                        canvas.fill_rounded_rect(
+                            ax,
+                            ry,
+                            aw,
+                            25.0 * s,
+                            6.0 * s,
+                            if hovered { c_hover } else { c_surface },
+                        );
                         canvas.stroke_rounded_rect(
                             ax,
                             ry,
@@ -1301,7 +1388,7 @@ impl MailRenderer {
                             25.0 * s,
                             6.0 * s,
                             1.0,
-                            c_border_soft,
+                            if hovered { c_accent } else { c_border_soft },
                         );
                         text.draw_text_ellipsized(
                             canvas,
@@ -1317,6 +1404,9 @@ impl MailRenderer {
                                 ..TextStyle::default()
                             },
                         );
+                        if let Some(ref lp) = att.local_path {
+                            self.hits.push((chip_r, UiHit::OpenAttachment(lp.clone())));
+                        }
                     }
                     ax += aw + 8.0 * s;
                 }
@@ -1719,6 +1809,254 @@ impl MailRenderer {
             self.hits.push((disc_r, UiHit::ComposeDiscard));
             self.hits.push((send_r, UiHit::ComposeSend));
         }
+
+        // ===================================================================
+        // 7. ADD IMAP ACCOUNT MODAL OVERLAY
+        // ===================================================================
+        if account_modal.open {
+            let mw = (470.0 * s).min(w - 32.0 * s);
+            let mh = (324.0 * s).min(h - 48.0 * s);
+            let mx0 = ((w - mw) * 0.5).max(16.0 * s);
+            let my0 = ((h - mh) * 0.5).max(16.0 * s);
+
+            canvas.fill_rect(0.0, 0.0, w, h, Color::rgba(10, 12, 20, 130));
+            canvas.fill_rounded_rect(mx0, my0, mw, mh, 8.0 * s, c_titlebar);
+            canvas.stroke_rounded_rect(mx0, my0, mw, mh, 8.0 * s, 1.0, c_accent_border);
+
+            let head_h = 36.0 * s;
+            canvas.fill_rounded_rect_corners(
+                mx0 + 1.0,
+                my0 + 1.0,
+                mw - 2.0,
+                head_h,
+                7.0 * s,
+                7.0 * s,
+                0.0,
+                0.0,
+                c_surface,
+            );
+            canvas.fill_rect(mx0, my0 + head_h, mw, 1.0, c_border_soft);
+
+            text.draw_text(
+                canvas,
+                "IMAP / SMTP-Konto hinzufügen",
+                (mx0 + 14.0 * s) as i32,
+                my0 as i32,
+                (mw - 54.0 * s) as i32,
+                head_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.5 * s,
+                    bold: true,
+                    color: c_text,
+                    ..TextStyle::default()
+                },
+            );
+
+            let close_r = UiRect::new(mx0 + mw - 30.0 * s, my0 + 6.0 * s, 24.0 * s, 24.0 * s);
+            if close_r.contains(mx, my) {
+                canvas.fill_rounded_rect(
+                    close_r.x,
+                    close_r.y,
+                    close_r.w,
+                    close_r.h,
+                    4.0 * s,
+                    c_hover,
+                );
+            }
+            text.draw_text(
+                canvas,
+                "✕",
+                close_r.x as i32,
+                close_r.y as i32,
+                close_r.w as i32,
+                close_r.h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.0 * s,
+                    color: c_text_sec,
+                    align: TextAlign::Center,
+                    ..TextStyle::default()
+                },
+            );
+            self.hits.push((close_r, UiHit::AccountClose));
+
+            let mut fy = my0 + head_h + 14.0 * s;
+            let lbl_w = 88.0 * s;
+            let fx = mx0 + 14.0 * s + lbl_w;
+            let fw = mw - 28.0 * s - lbl_w;
+            let fh = 28.0 * s;
+            let gap = 10.0 * s;
+
+            let draw_field = |canvas: &mut Canvas,
+                              text: &mut TextEngine,
+                              label: &str,
+                              field: &mut TextInput,
+                              focused: bool,
+                              placeholder: &str,
+                              y: f32|
+             -> UiRect {
+                text.draw_text(
+                    canvas,
+                    label,
+                    (mx0 + 14.0 * s) as i32,
+                    y as i32,
+                    lbl_w as i32,
+                    fh as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.8 * s,
+                        color: c_text_muted,
+                        ..TextStyle::default()
+                    },
+                );
+                field.focused = focused;
+                field
+                    .render(
+                        canvas,
+                        text,
+                        fx,
+                        y,
+                        fw,
+                        fh,
+                        s,
+                        theme,
+                        placeholder,
+                        12.0 * s,
+                        None,
+                    )
+                    .box_rect
+            };
+
+            let r_email = draw_field(
+                canvas,
+                text,
+                "E-Mail",
+                &mut account_modal.email,
+                input.focus == FocusTarget::AccountEmail,
+                "name@mailbox.org",
+                fy,
+            );
+            self.hits.push((r_email, UiHit::AccountFieldEmail));
+            fy += fh + gap;
+
+            let r_name = draw_field(
+                canvas,
+                text,
+                "Name",
+                &mut account_modal.name,
+                input.focus == FocusTarget::AccountName,
+                "Anzeigename (optional)",
+                fy,
+            );
+            self.hits.push((r_name, UiHit::AccountFieldName));
+            fy += fh + gap;
+
+            let r_imap = draw_field(
+                canvas,
+                text,
+                "IMAP-Host",
+                &mut account_modal.imap_host,
+                input.focus == FocusTarget::AccountImapHost,
+                "Auto (z.B. imap.mailbox.org:993)",
+                fy,
+            );
+            self.hits.push((r_imap, UiHit::AccountFieldImap));
+            fy += fh + gap;
+
+            let r_smtp = draw_field(
+                canvas,
+                text,
+                "SMTP-Host",
+                &mut account_modal.smtp_host,
+                input.focus == FocusTarget::AccountSmtpHost,
+                "Auto (z.B. smtp.mailbox.org:587)",
+                fy,
+            );
+            self.hits.push((r_smtp, UiHit::AccountFieldSmtp));
+            fy += fh + gap;
+
+            let r_pw = draw_field(
+                canvas,
+                text,
+                "Passwort",
+                &mut account_modal.password,
+                input.focus == FocusTarget::AccountPassword,
+                "App-Passwort / IMAP-Passwort",
+                fy,
+            );
+            self.hits.push((r_pw, UiHit::AccountFieldPassword));
+
+            let foot_h = 44.0 * s;
+            let foot_y = my0 + mh - foot_h;
+            canvas.fill_rounded_rect_corners(
+                mx0 + 1.0,
+                foot_y,
+                mw - 2.0,
+                foot_h - 1.0,
+                0.0,
+                0.0,
+                7.0 * s,
+                7.0 * s,
+                c_surface,
+            );
+            canvas.fill_rect(mx0, foot_y, mw, 1.0, c_border_soft);
+
+            text.draw_text(
+                canvas,
+                "Tab wechselt Felder · Verbindung wird getestet",
+                (mx0 + 14.0 * s) as i32,
+                foot_y as i32,
+                (mw - 210.0 * s) as i32,
+                foot_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 10.5 * s,
+                    color: c_text_muted,
+                    ..TextStyle::default()
+                },
+            );
+
+            let save_w = 104.0 * s;
+            let cancel_w = 82.0 * s;
+            let by = foot_y + (foot_h - 26.0 * s) * 0.5;
+            let save_r = UiRect::new(mx0 + mw - 14.0 * s - save_w, by, save_w, 26.0 * s);
+            let cancel_r = UiRect::new(save_r.x - 8.0 * s - cancel_w, by, cancel_w, 26.0 * s);
+
+            draw_subtle_button(
+                canvas,
+                text,
+                cancel_r,
+                "Abbrechen",
+                cancel_r.contains(mx, my),
+                c_bg,
+                c_hover,
+                c_border_soft,
+                c_text_sec,
+                ui_font,
+                11.8 * s,
+                s,
+            );
+            canvas.fill_rounded_rect(save_r.x, save_r.y, save_r.w, save_r.h, 5.0 * s, c_accent);
+            text.draw_text(
+                canvas,
+                "Verbinden",
+                save_r.x as i32,
+                save_r.y as i32,
+                save_r.w as i32,
+                save_r.h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.0 * s,
+                    bold: true,
+                    color: c_accent_text,
+                    align: TextAlign::Center,
+                    ..TextStyle::default()
+                },
+            );
+            self.hits.push((cancel_r, UiHit::AccountCancel));
+            self.hits.push((save_r, UiHit::AccountSave));
+        }
     }
 }
 
@@ -1867,6 +2205,7 @@ mod tests {
         let mut search = TextInput::new();
         let mut quick_reply = TextInput::new();
         let mut compose = ComposeState::new();
+        let mut account_modal = AccountModalState::new();
 
         let input = MailRenderInput {
             theme: &theme,
@@ -1879,6 +2218,7 @@ mod tests {
             selected_id: Some(&messages[0].id),
             compact: false,
             follow_wm_theme: false,
+            syncing: false,
             status_msg: "",
             list_scroll: 0.0,
             reader_scroll: 0.0,
@@ -1893,6 +2233,7 @@ mod tests {
             &mut search,
             &mut quick_reply,
             &mut compose,
+            &mut account_modal,
             1.0,
         );
 

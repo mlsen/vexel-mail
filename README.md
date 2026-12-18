@@ -30,4 +30,11 @@ cargo run -p vexel-mail
 
 # Mit speziellem Theme außerhalb von VEXEL DE
 cargo run -p vexel-mail -- --theme mocha
+
+# Echtes IMAP/SMTP-Konto direkt per CLI anlegen & testen
+cargo run -p vexel-mail -- account add --email name@mailbox.org
+# Oder mit externem Passwort-Manager (pass, rbw, secret-tool, ...):
+cargo run -p vexel-mail -- account add --email name@mailbox.org --password-cmd "pass show mail/mailbox"
+cargo run -p vexel-mail -- account list
+cargo run -p vexel-mail -- account test imap-name-mailbox-org
 ```

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -10,6 +11,8 @@ use crate::model::{
     Account, Attachment, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,
     MeetingInvite, Message, OutgoingDraft, ProtocolKind,
 };
+
+pub const DEMO_ACCOUNT_IDS: &[&str] = &["acc-m365", "acc-imap", "acc-ews"];
 
 pub struct MailStore {
     conn: Connection,
@@ -38,6 +41,7 @@ impl MailStore {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY,
@@ -52,6 +56,7 @@ impl MailStore {
                 id TEXT PRIMARY KEY,
                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
                 name TEXT NOT NULL,
+                remote_name TEXT NOT NULL DEFAULT '',
                 role TEXT NOT NULL
             );
 
@@ -78,12 +83,16 @@ impl MailStore {
             CREATE INDEX IF NOT EXISTS idx_messages_account_time
                 ON messages(account_id, received_at DESC);
 
+            CREATE INDEX IF NOT EXISTS idx_messages_remote_uid
+                ON messages(account_id, folder_id, remote_uid);
+
             CREATE TABLE IF NOT EXISTS attachments (
                 id TEXT PRIMARY KEY,
                 message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
                 filename TEXT NOT NULL,
                 mime_type TEXT NOT NULL,
-                size_bytes INTEGER NOT NULL
+                size_bytes INTEGER NOT NULL,
+                local_path TEXT
             );
 
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
@@ -95,6 +104,16 @@ impl MailStore {
             );
             "#,
         )?;
+
+        // Idempotent column migrations for existing M1 databases
+        let _ = self.conn.execute(
+            "ALTER TABLE folders ADD COLUMN remote_name TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = self
+            .conn
+            .execute("ALTER TABLE attachments ADD COLUMN local_path TEXT", []);
+
         Ok(())
     }
 
@@ -122,6 +141,23 @@ impl MailStore {
         Ok(())
     }
 
+    pub fn remove_account(&self, account_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
+            params![account_id],
+        )?;
+        self.conn
+            .execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        Ok(())
+    }
+
+    pub fn remove_demo_accounts(&self) -> Result<()> {
+        for id in DEMO_ACCOUNT_IDS {
+            self.remove_account(id)?;
+        }
+        Ok(())
+    }
+
     pub fn list_accounts(&self) -> Result<Vec<Account>> {
         let mut stmt = self
             .conn
@@ -145,18 +181,25 @@ impl MailStore {
     }
 
     pub fn upsert_folder(&self, folder: &Folder) -> Result<()> {
+        let remote = if folder.remote_name.is_empty() {
+            &folder.name
+        } else {
+            &folder.remote_name
+        };
         self.conn.execute(
             r#"
-            INSERT INTO folders (id, account_id, name, role)
-            VALUES (?1, ?2, ?3, ?4)
+            INSERT INTO folders (id, account_id, name, remote_name, role)
+            VALUES (?1, ?2, ?3, ?4, ?5)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
+                remote_name = excluded.remote_name,
                 role = excluded.role
             "#,
             params![
                 folder.id,
                 folder.account_id,
                 folder.name,
+                remote,
                 folder.role.as_db_str(),
             ],
         )?;
@@ -166,19 +209,20 @@ impl MailStore {
     pub fn list_folders(&self) -> Result<Vec<Folder>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT f.id, f.account_id, f.name, f.role,
+            SELECT f.id, f.account_id, f.name, f.remote_name, f.role,
                    (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id AND m.unread = 1)
             FROM folders f
             ORDER BY f.account_id, f.name
             "#,
         )?;
         let rows = stmt.query_map([], |row| {
-            let role_s: String = row.get(3)?;
-            let unread: i64 = row.get(4)?;
+            let role_s: String = row.get(4)?;
+            let unread: i64 = row.get(5)?;
             Ok(Folder {
                 id: row.get(0)?,
                 account_id: row.get(1)?,
                 name: row.get(2)?,
+                remote_name: row.get(3)?,
                 role: FolderRole::from_db_str(&role_s),
                 unread_count: unread.max(0) as usize,
             })
@@ -188,6 +232,82 @@ impl MailStore {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn folder_by_id(&self, folder_id: &str) -> Result<Option<Folder>> {
+        self.conn
+            .query_row(
+                "SELECT id, account_id, name, remote_name, role FROM folders WHERE id = ?1",
+                params![folder_id],
+                |row| {
+                    let role_s: String = row.get(4)?;
+                    Ok(Folder {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        name: row.get(2)?,
+                        remote_name: row.get(3)?,
+                        role: FolderRole::from_db_str(&role_s),
+                        unread_count: 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn folder_by_role(&self, account_id: &str, role: FolderRole) -> Result<Option<Folder>> {
+        self.conn
+            .query_row(
+                "SELECT id, account_id, name, remote_name, role FROM folders WHERE account_id = ?1 AND role = ?2 LIMIT 1",
+                params![account_id, role.as_db_str()],
+                |row| {
+                    let role_s: String = row.get(4)?;
+                    Ok(Folder {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        name: row.get(2)?,
+                        remote_name: row.get(3)?,
+                        role: FolderRole::from_db_str(&role_s),
+                        unread_count: 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Returns `remote_uid -> (message_id, unread, flagged)` for a folder so incremental sync
+    /// skips already-cached bodies and only refreshes changed flags.
+    pub fn existing_remote_uids(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+    ) -> Result<HashMap<String, (String, bool, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT remote_uid, id, unread, flagged FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![account_id, folder_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i32>(2)? != 0,
+                row.get::<_, i32>(3)? != 0,
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (uid, id, unread, flagged) = r?;
+            map.insert(uid, (id, unread, flagged));
+        }
+        Ok(map)
+    }
+
+    pub fn update_flags(&self, message_id: &str, unread: bool, flagged: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET unread = ?1, flagged = ?2 WHERE id = ?3",
+            params![i32::from(unread), i32::from(flagged), message_id],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_message(&self, msg: &Message) -> Result<()> {
@@ -232,19 +352,24 @@ impl MailStore {
             ],
         )?;
 
-        // Replace attachments for this message
         self.conn.execute(
             "DELETE FROM attachments WHERE message_id = ?1",
             params![msg.id],
         )?;
         for att in &msg.attachments {
             self.conn.execute(
-                "INSERT INTO attachments (id, message_id, filename, mime_type, size_bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![att.id, msg.id, att.filename, att.mime_type, att.size_bytes as i64],
+                "INSERT INTO attachments (id, message_id, filename, mime_type, size_bytes, local_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    att.id,
+                    msg.id,
+                    att.filename,
+                    att.mime_type,
+                    att.size_bytes as i64,
+                    att.local_path,
+                ],
             )?;
         }
 
-        // Refresh FTS5 row
         self.conn.execute(
             "DELETE FROM messages_fts WHERE message_id = ?1",
             params![msg.id],
@@ -412,7 +537,7 @@ impl MailStore {
 
     fn list_attachments(&self, message_id: &str) -> Result<Vec<Attachment>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, filename, mime_type, size_bytes FROM attachments WHERE message_id = ?1 ORDER BY filename",
+            "SELECT id, filename, mime_type, size_bytes, local_path FROM attachments WHERE message_id = ?1 ORDER BY filename",
         )?;
         let rows = stmt.query_map(params![message_id], |row| {
             Ok(Attachment {
@@ -420,6 +545,7 @@ impl MailStore {
                 filename: row.get(1)?,
                 mime_type: row.get(2)?,
                 size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
+                local_path: row.get(4)?,
             })
         })?;
         let mut out = Vec::new();
@@ -502,15 +628,21 @@ impl MailStore {
             .find(|a| a.id == draft.account_id)
             .ok_or_else(|| CoreError::NotFound(draft.account_id.clone()))?;
 
-        let sent_folder: String = self
-            .conn
-            .query_row(
-                "SELECT id FROM folders WHERE account_id = ?1 AND role = 'sent' LIMIT 1",
-                params![account.id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| CoreError::NotFound("sent folder".into()))?;
+        let sent_folder = match self.folder_by_role(&account.id, FolderRole::Sent)? {
+            Some(f) => f.id,
+            None => {
+                let id = format!("{}-sent", account.id);
+                self.upsert_folder(&Folder {
+                    id: id.clone(),
+                    account_id: account.id.clone(),
+                    name: "Gesendet".into(),
+                    remote_name: "Sent".into(),
+                    role: FolderRole::Sent,
+                    unread_count: 0,
+                })?;
+                id
+            }
+        };
 
         let snippet: String = draft
             .body_text
@@ -579,7 +711,7 @@ impl MailStore {
     }
 }
 
-/// Converts user search text into a safe FTS5 prefix query (e.g. `anna roadmap` -> `"anna"* "roadmap"*`).
+/// Converts user search text into a safe FTS5 prefix query (e.g. `anna roadmap` -> `"anna"* AND "roadmap"*`).
 fn build_fts_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
         .split_whitespace()

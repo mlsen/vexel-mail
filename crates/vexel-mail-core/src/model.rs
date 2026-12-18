@@ -88,6 +88,9 @@ pub struct Folder {
     pub id: String,
     pub account_id: String,
     pub name: String,
+    /// Exact protocol-level mailbox name (e.g. `INBOX`, `INBOX.Sent`, `[Gmail]/All Mail`).
+    #[serde(default)]
+    pub remote_name: String,
     pub role: FolderRole,
     pub unread_count: usize,
 }
@@ -98,6 +101,8 @@ pub struct Attachment {
     pub filename: String,
     pub mime_type: String,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub local_path: Option<String>,
 }
 
 impl Attachment {

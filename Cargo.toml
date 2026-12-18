@@ -22,6 +22,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+imap = "2.4"
+native-tls = "0.2"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "native-tls"] }
+mail-parser = "0.9"
 
 # Local path dependencies into the sibling vexel-de repo (can be switched to git/flake input for standalone releases).
 vexel-protocol = { path = "../vexel-de/crates/vexel-protocol" }

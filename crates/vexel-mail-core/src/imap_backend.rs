@@ -1,0 +1,608 @@
+use std::fs;
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use imap::extensions::idle::WaitOutcome;
+use imap::types::{Flag, NameAttribute};
+use lettre::message::Mailbox;
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{Message as LettreMessage, SmtpTransport, Transport};
+use native_tls::{TlsConnector, TlsStream};
+use tracing::{debug, info, warn};
+
+use crate::backend::SyncSummary;
+use crate::config::{AccountConfig, TlsMode};
+use crate::error::{CoreError, Result};
+use crate::mime::{parse_rfc822, sanitize_filename};
+use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, ProtocolKind};
+use crate::secrets::CredentialStore;
+use crate::store::MailStore;
+
+type ImapSession = imap::Session<TlsStream<TcpStream>>;
+
+pub struct ImapBackend {
+    cfg: AccountConfig,
+    password: String,
+}
+
+impl ImapBackend {
+    pub fn from_config(cfg: &AccountConfig, secrets: &CredentialStore) -> Result<Self> {
+        if cfg.protocol != ProtocolKind::Imap {
+            return Err(CoreError::Backend(format!(
+                "Konto '{}' ist kein IMAP-Konto",
+                cfg.id
+            )));
+        }
+        let password = secrets.resolve_password(&cfg.id, cfg.password_cmd.as_deref())?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            password,
+        })
+    }
+
+    pub fn with_password(cfg: AccountConfig, password: String) -> Self {
+        Self { cfg, password }
+    }
+
+    fn imap_host(&self) -> Result<&str> {
+        self.cfg
+            .imap_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::Backend(format!("Kein IMAP-Host für '{}'", self.cfg.id)))
+    }
+
+    fn smtp_host(&self) -> Result<&str> {
+        self.cfg
+            .smtp_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::Backend(format!("Kein SMTP-Host für '{}'", self.cfg.id)))
+    }
+
+    fn connect(&self) -> Result<ImapSession> {
+        let host = self.imap_host()?;
+        let port = self.cfg.effective_imap_port();
+        let tls = TlsConnector::builder()
+            .build()
+            .map_err(|e| CoreError::Backend(format!("TLS init failed: {e}")))?;
+
+        let client = match self.cfg.effective_imap_tls() {
+            TlsMode::ImplicitTls => imap::connect((host, port), host, &tls),
+            TlsMode::StartTls => imap::connect_starttls((host, port), host, &tls),
+        }
+        .map_err(|e| CoreError::Backend(format!("IMAP connect {host}:{port} failed: {e}")))?;
+
+        let session = client
+            .login(self.cfg.effective_username(), &self.password)
+            .map_err(|(e, _)| CoreError::Backend(format!("IMAP login failed: {e}")))?;
+        Ok(session)
+    }
+
+    /// Tests IMAP authentication and returns a short human-readable summary.
+    pub fn test_connection(&self) -> Result<String> {
+        let mut session = self.connect()?;
+        let names = session
+            .list(None, Some("*"))
+            .map_err(|e| CoreError::Backend(format!("IMAP LIST failed: {e}")))?;
+        let count = names.len();
+        let _ = session.logout();
+        Ok(format!(
+            "Verbindung zu {}:{} erfolgreich ({count} Ordner)",
+            self.imap_host()?,
+            self.cfg.effective_imap_port()
+        ))
+    }
+
+    /// Synchronizes folders and recent messages into the local SQLite cache.
+    pub fn sync_account(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        max_per_folder: usize,
+    ) -> Result<SyncSummary> {
+        store.upsert_account(&self.cfg.to_account())?;
+
+        let mut session = self.connect()?;
+        let mailboxes = session
+            .list(None, Some("*"))
+            .map_err(|e| CoreError::Backend(format!("IMAP LIST failed: {e}")))?;
+
+        let mut folders = Vec::new();
+        for mb in mailboxes.iter() {
+            if mb
+                .attributes()
+                .iter()
+                .any(|a| matches!(a, NameAttribute::NoSelect))
+            {
+                continue;
+            }
+            let remote_name = mb.name().to_string();
+            let role = classify_imap_folder(&remote_name, mb.attributes());
+            let display_name = display_name_for_folder(&remote_name, role);
+            let folder = Folder {
+                id: folder_id_for(&self.cfg.id, &remote_name),
+                account_id: self.cfg.id.clone(),
+                name: display_name,
+                remote_name,
+                role,
+                unread_count: 0,
+            };
+            store.upsert_folder(&folder)?;
+            folders.push(folder);
+        }
+
+        // Sync primary folders first (Inbox, Sent, Drafts, Archive, Trash)
+        let mut total = SyncSummary::default();
+        for folder in &folders {
+            let limit = match folder.role {
+                FolderRole::Inbox => max_per_folder.max(10),
+                FolderRole::Sent | FolderRole::Drafts => (max_per_folder / 2).clamp(10, 30),
+                FolderRole::Archive | FolderRole::Trash => 15,
+                FolderRole::Spam | FolderRole::Custom => 0,
+            };
+            if limit == 0 {
+                continue;
+            }
+            match self.sync_folder_with_session(&mut session, store, attachments_dir, folder, limit)
+            {
+                Ok(s) => {
+                    total.fetched += s.fetched;
+                    total.updated += s.updated;
+                }
+                Err(err) => {
+                    warn!(
+                        account = %self.cfg.id,
+                        folder = %folder.remote_name,
+                        error = %err,
+                        "failed to sync IMAP folder"
+                    );
+                }
+            }
+        }
+
+        let _ = session.logout();
+        info!(
+            account = %self.cfg.id,
+            fetched = total.fetched,
+            updated = total.updated,
+            "IMAP sync complete"
+        );
+        Ok(total)
+    }
+
+    pub fn sync_single_folder(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        folder: &Folder,
+        max_messages: usize,
+    ) -> Result<SyncSummary> {
+        let mut session = self.connect()?;
+        let res = self.sync_folder_with_session(
+            &mut session,
+            store,
+            attachments_dir,
+            folder,
+            max_messages,
+        );
+        let _ = session.logout();
+        res
+    }
+
+    fn sync_folder_with_session(
+        &self,
+        session: &mut ImapSession,
+        store: &MailStore,
+        attachments_dir: &Path,
+        folder: &Folder,
+        max_messages: usize,
+    ) -> Result<SyncSummary> {
+        let mailbox = session
+            .select(&folder.remote_name)
+            .map_err(|e| CoreError::Backend(format!("IMAP SELECT {}: {e}", folder.remote_name)))?;
+        let exists = mailbox.exists;
+        if exists == 0 {
+            return Ok(SyncSummary::default());
+        }
+
+        let start = exists
+            .saturating_sub(max_messages.saturating_sub(1) as u32)
+            .max(1);
+        let seq_range = format!("{start}:{exists}");
+        let headers = session
+            .fetch(&seq_range, "(UID FLAGS)")
+            .map_err(|e| CoreError::Backend(format!("IMAP FETCH flags failed: {e}")))?;
+
+        let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
+        let mut missing_uids: Vec<u32> = Vec::new();
+        let mut summary = SyncSummary::default();
+
+        for item in headers.iter() {
+            let Some(uid) = item.uid else {
+                continue;
+            };
+            let uid_s = uid.to_string();
+            let (unread, flagged) = parse_imap_flags(item.flags());
+            if let Some((msg_id, old_unread, old_flagged)) = existing.get(&uid_s) {
+                if *old_unread != unread || *old_flagged != flagged {
+                    store.update_flags(msg_id, unread, flagged)?;
+                    summary.updated += 1;
+                }
+            } else {
+                missing_uids.push(uid);
+            }
+        }
+
+        // Fetch missing full RFC822 bodies in small batches
+        for chunk in missing_uids.chunks(12) {
+            let uid_set = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches = session
+                .uid_fetch(&uid_set, "(UID FLAGS RFC822)")
+                .map_err(|e| CoreError::Backend(format!("IMAP UID FETCH failed: {e}")))?;
+
+            for fetch in fetches.iter() {
+                let Some(uid) = fetch.uid else {
+                    continue;
+                };
+                let Some(raw_body) = fetch.body() else {
+                    continue;
+                };
+                let (unread, flagged) = parse_imap_flags(fetch.flags());
+                let parsed = parse_rfc822(raw_body);
+                let msg_id = format!("{}:{}:{}", self.cfg.id, folder.id, uid);
+
+                let mut saved_attachments = Vec::new();
+                if !parsed.attachments.is_empty() {
+                    let msg_att_dir = attachments_dir.join(sanitize_filename(&msg_id));
+                    let _ = fs::create_dir_all(&msg_att_dir);
+                    for (idx, att) in parsed.attachments.into_iter().enumerate() {
+                        let target = msg_att_dir.join(&att.filename);
+                        let local_path = if fs::write(&target, &att.data).is_ok() {
+                            Some(target.to_string_lossy().into_owned())
+                        } else {
+                            None
+                        };
+                        saved_attachments.push(Attachment {
+                            id: format!("{msg_id}:att:{idx}"),
+                            filename: att.filename,
+                            mime_type: att.mime_type,
+                            size_bytes: att.data.len() as u64,
+                            local_path,
+                        });
+                    }
+                }
+
+                let msg = Message {
+                    id: msg_id,
+                    account_id: self.cfg.id.clone(),
+                    account_protocol: ProtocolKind::Imap,
+                    folder_id: folder.id.clone(),
+                    folder_role: folder.role,
+                    remote_uid: uid.to_string(),
+                    sender_name: parsed.sender_name,
+                    sender_email: parsed.sender_email,
+                    recipients: if parsed.recipients.is_empty() {
+                        vec![self.cfg.email.clone()]
+                    } else {
+                        parsed.recipients
+                    },
+                    subject: parsed.subject,
+                    snippet: parsed.snippet,
+                    body_text: parsed.body_text,
+                    received_at: parsed.received_at,
+                    unread,
+                    flagged,
+                    attachments: saved_attachments,
+                    invite: None,
+                };
+                store.upsert_message(&msg)?;
+                summary.fetched += 1;
+            }
+        }
+
+        debug!(
+            account = %self.cfg.id,
+            folder = %folder.remote_name,
+            fetched = summary.fetched,
+            updated = summary.updated,
+            "synced IMAP folder"
+        );
+        Ok(summary)
+    }
+
+    pub fn set_read_remote(&self, folder_remote: &str, remote_uid: &str, read: bool) -> Result<()> {
+        let mut session = self.connect()?;
+        session
+            .select(folder_remote)
+            .map_err(|e| CoreError::Backend(format!("IMAP SELECT {folder_remote}: {e}")))?;
+        let op = if read {
+            "+FLAGS.SILENT (\\Seen)"
+        } else {
+            "-FLAGS.SILENT (\\Seen)"
+        };
+        session
+            .uid_store(remote_uid, op)
+            .map_err(|e| CoreError::Backend(format!("IMAP UID STORE failed: {e}")))?;
+        let _ = session.logout();
+        Ok(())
+    }
+
+    pub fn set_flagged_remote(
+        &self,
+        folder_remote: &str,
+        remote_uid: &str,
+        flagged: bool,
+    ) -> Result<()> {
+        let mut session = self.connect()?;
+        session
+            .select(folder_remote)
+            .map_err(|e| CoreError::Backend(format!("IMAP SELECT {folder_remote}: {e}")))?;
+        let op = if flagged {
+            "+FLAGS.SILENT (\\Flagged)"
+        } else {
+            "-FLAGS.SILENT (\\Flagged)"
+        };
+        session
+            .uid_store(remote_uid, op)
+            .map_err(|e| CoreError::Backend(format!("IMAP UID STORE failed: {e}")))?;
+        let _ = session.logout();
+        Ok(())
+    }
+
+    pub fn move_remote(&self, from_folder: &str, to_folder: &str, remote_uid: &str) -> Result<()> {
+        let mut session = self.connect()?;
+        session
+            .select(from_folder)
+            .map_err(|e| CoreError::Backend(format!("IMAP SELECT {from_folder}: {e}")))?;
+
+        if session.uid_mv(remote_uid, to_folder).is_err() {
+            session
+                .uid_copy(remote_uid, to_folder)
+                .map_err(|e| CoreError::Backend(format!("IMAP UID COPY failed: {e}")))?;
+            session
+                .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
+                .map_err(|e| CoreError::Backend(format!("IMAP UID STORE Deleted failed: {e}")))?;
+            session
+                .expunge()
+                .map_err(|e| CoreError::Backend(format!("IMAP EXPUNGE failed: {e}")))?;
+        }
+        let _ = session.logout();
+        Ok(())
+    }
+
+    /// Sends an outgoing draft via SMTP (TLS on 465 or STARTTLS on 587).
+    pub fn send_smtp(&self, draft: &OutgoingDraft) -> Result<()> {
+        let smtp_host = self.smtp_host()?;
+        let smtp_port = self.cfg.effective_smtp_port();
+        let from_mb: Mailbox = format!("{} <{}>", self.cfg.name, self.cfg.email)
+            .parse()
+            .or_else(|_| self.cfg.email.parse())
+            .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
+
+        let mut builder = LettreMessage::builder()
+            .from(from_mb)
+            .subject(draft.subject.trim());
+
+        if draft.to.is_empty() {
+            return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
+        }
+        for rcpt in &draft.to {
+            let mb: Mailbox = rcpt.parse().map_err(|e| {
+                CoreError::Backend(format!("Ungültige Empfängeradresse '{rcpt}': {e}"))
+            })?;
+            builder = builder.to(mb);
+        }
+        for cc in &draft.cc {
+            if let Ok(mb) = cc.parse::<Mailbox>() {
+                builder = builder.cc(mb);
+            }
+        }
+
+        let email = builder
+            .body(draft.body_text.clone())
+            .map_err(|e| CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}")))?;
+
+        let creds = Credentials::new(
+            self.cfg.effective_username().to_string(),
+            self.password.clone(),
+        );
+
+        let transport = match self.cfg.effective_smtp_tls() {
+            TlsMode::ImplicitTls => SmtpTransport::relay(smtp_host)
+                .map_err(|e| CoreError::Backend(format!("SMTP relay init failed: {e}")))?
+                .port(smtp_port)
+                .credentials(creds)
+                .build(),
+            TlsMode::StartTls => SmtpTransport::starttls_relay(smtp_host)
+                .map_err(|e| CoreError::Backend(format!("SMTP STARTTLS init failed: {e}")))?
+                .port(smtp_port)
+                .credentials(creds)
+                .build(),
+        };
+
+        transport
+            .send(&email)
+            .map_err(|e| CoreError::Backend(format!("SMTP Versand fehlgeschlagen: {e}")))?;
+
+        info!(account = %self.cfg.id, to = ?draft.to, "SMTP mail sent");
+        Ok(())
+    }
+
+    /// Blocking IMAP IDLE loop on `INBOX` with reconnect backoff. Intended to run on a dedicated thread.
+    pub fn run_idle_loop<F>(
+        cfg: AccountConfig,
+        secrets: CredentialStore,
+        stop: Arc<AtomicBool>,
+        on_mailbox_event: F,
+    ) where
+        F: Fn(&str) + Send + 'static,
+    {
+        let mut backoff_secs = 5u64;
+        while !stop.load(Ordering::Relaxed) {
+            let backend = match Self::from_config(&cfg, &secrets) {
+                Ok(b) => b,
+                Err(err) => {
+                    warn!(account = %cfg.id, error = %err, "IDLE paused: missing credentials");
+                    sleep_interruptible(&stop, Duration::from_secs(30));
+                    continue;
+                }
+            };
+
+            match backend.connect() {
+                Ok(mut session) => {
+                    backoff_secs = 5;
+                    if let Err(err) = session.select("INBOX") {
+                        warn!(account = %cfg.id, error = %err, "IDLE SELECT INBOX failed");
+                        sleep_interruptible(&stop, Duration::from_secs(15));
+                        continue;
+                    }
+                    info!(account = %cfg.id, "IMAP IDLE active on INBOX");
+
+                    while !stop.load(Ordering::Relaxed) {
+                        match session.idle() {
+                            Ok(handle) => {
+                                match handle.wait_with_timeout(Duration::from_secs(45)) {
+                                    Ok(WaitOutcome::MailboxChanged) => {
+                                        debug!(account = %cfg.id, "IMAP IDLE received server update");
+                                        on_mailbox_event(&cfg.id);
+                                    }
+                                    Ok(WaitOutcome::TimedOut) => {
+                                        // Timeout tick so we can re-check stop flag & refresh IDLE cleanly
+                                    }
+                                    Err(err) => {
+                                        warn!(account = %cfg.id, error = %err, "IMAP IDLE interrupted");
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!(account = %cfg.id, error = %err, "IMAP IDLE unsupported or failed");
+                                sleep_interruptible(&stop, Duration::from_secs(60));
+                                break;
+                            }
+                        }
+                    }
+                    let _ = session.logout();
+                }
+                Err(err) => {
+                    warn!(account = %cfg.id, error = %err, backoff_secs, "IMAP IDLE connect failed");
+                    sleep_interruptible(&stop, Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(120);
+                }
+            }
+        }
+    }
+}
+
+fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
+    let steps = (dur.as_millis() / 250).max(1);
+    for _ in 0..steps {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn parse_imap_flags(flags: &[Flag<'_>]) -> (bool, bool) {
+    let mut seen = false;
+    let mut flagged = false;
+    for f in flags {
+        match f {
+            Flag::Seen => seen = true,
+            Flag::Flagged => flagged = true,
+            _ => {}
+        }
+    }
+    (!seen, flagged)
+}
+
+pub fn folder_id_for(account_id: &str, remote_name: &str) -> String {
+    let slug: String = remote_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("{account_id}:{slug}")
+}
+
+pub fn classify_imap_folder(remote_name: &str, attrs: &[NameAttribute<'_>]) -> FolderRole {
+    for attr in attrs {
+        if let NameAttribute::Custom(tag) = attr {
+            match tag.to_ascii_lowercase().as_str() {
+                "\\sent" => return FolderRole::Sent,
+                "\\drafts" => return FolderRole::Drafts,
+                "\\trash" => return FolderRole::Trash,
+                "\\junk" => return FolderRole::Spam,
+                "\\archive" | "\\all" => return FolderRole::Archive,
+                _ => {}
+            }
+        }
+    }
+
+    let lower = remote_name.to_ascii_lowercase();
+    let leaf = lower.rsplit(['/', '.']).next().unwrap_or(&lower);
+    match leaf {
+        "inbox" => FolderRole::Inbox,
+        "sent" | "sent items" | "sent messages" | "gesendet" | "gesendete elemente"
+        | "gesendete objekte" => FolderRole::Sent,
+        "drafts" | "entwürfe" | "entwuerfe" => FolderRole::Drafts,
+        "archive" | "archiv" | "all mail" | "alle nachrichten" => FolderRole::Archive,
+        "trash" | "deleted" | "deleted items" | "papierkorb" | "gelöschte elemente" => {
+            FolderRole::Trash
+        }
+        "junk" | "spam" | "junk-e-mail" => FolderRole::Spam,
+        _ => FolderRole::Custom,
+    }
+}
+
+fn display_name_for_folder(remote_name: &str, role: FolderRole) -> String {
+    match role {
+        FolderRole::Inbox => "Posteingang".into(),
+        FolderRole::Sent => "Gesendet".into(),
+        FolderRole::Drafts => "Entwürfe".into(),
+        FolderRole::Archive => "Archiv".into(),
+        FolderRole::Trash => "Papierkorb".into(),
+        FolderRole::Spam => "Spam".into(),
+        FolderRole::Custom => remote_name
+            .rsplit(['/', '.'])
+            .next()
+            .unwrap_or(remote_name)
+            .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_common_german_and_english_imap_folders() {
+        assert_eq!(classify_imap_folder("INBOX", &[]), FolderRole::Inbox);
+        assert_eq!(classify_imap_folder("INBOX.Sent", &[]), FolderRole::Sent);
+        assert_eq!(classify_imap_folder("Gesendet", &[]), FolderRole::Sent);
+        assert_eq!(classify_imap_folder("Entwürfe", &[]), FolderRole::Drafts);
+        assert_eq!(classify_imap_folder("Papierkorb", &[]), FolderRole::Trash);
+        assert_eq!(classify_imap_folder("Archiv", &[]), FolderRole::Archive);
+        assert_eq!(classify_imap_folder("Rechnungen", &[]), FolderRole::Custom);
+        assert_eq!(
+            classify_imap_folder("CustomOutbox", &[NameAttribute::Custom("\\Sent".into())]),
+            FolderRole::Sent
+        );
+    }
+}
