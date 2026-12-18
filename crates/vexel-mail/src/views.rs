@@ -1332,8 +1332,17 @@ pub fn render_move_folder_modal(
         .filter(|f| f.account_id == modal.account_id)
         .collect();
     let row_h = 28.0 * s;
-    let mw = (340.0 * s).min(w - 32.0 * s);
-    let mh = (82.0 * s + (acc_folders.len().min(12) as f32) * (row_h + 4.0 * s)).min(h - 48.0 * s);
+    let row_step = row_h + 4.0 * s;
+    // All folders must be reachable (the old `take(12)` silently hid the rest): when they don't
+    // fit below each other, lay them out in columns.
+    let rows_fit = (((h - 48.0 * s - 56.0 * s) / row_step).floor() as usize).max(1);
+    let col_w = 300.0 * s;
+    let max_cols = (((w - 32.0 * s) / col_w).floor() as usize).max(1);
+    let cols = acc_folders.len().div_ceil(rows_fit).clamp(1, max_cols);
+    let rows = acc_folders.len().div_ceil(cols).max(1);
+    let mw = (col_w * cols as f32 + 40.0 * s).min(w - 32.0 * s);
+    let col_inner_w = (mw - 24.0 * s - (cols as f32 - 1.0) * 8.0 * s) / cols as f32;
+    let mh = (56.0 * s + rows as f32 * row_step).min(h - 32.0 * s);
     let mx0 = ((w - mw) * 0.5).max(16.0 * s);
     let my0 = ((h - mh) * 0.5).max(16.0 * s);
 
@@ -1386,9 +1395,18 @@ pub fn render_move_folder_modal(
     );
     hits.push((close_r, UiHit::MoveModalClose));
 
-    let mut fy = my0 + head_h + 10.0 * s;
-    for f in acc_folders.into_iter().take(12) {
-        let r = UiRect::new(mx0 + 12.0 * s, fy, mw - 24.0 * s, row_h);
+    let top = my0 + head_h + 10.0 * s;
+    for (i, f) in acc_folders.into_iter().enumerate() {
+        let (col, row) = (i / rows, i % rows);
+        let r = UiRect::new(
+            mx0 + 12.0 * s + col as f32 * (col_inner_w + 8.0 * s),
+            top + row as f32 * row_step,
+            col_inner_w,
+            row_h,
+        );
+        if r.y + r.h > my0 + mh {
+            break;
+        }
         if r.contains(mx, my) {
             canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0 * s, pal.accent_soft);
         } else {
@@ -1413,7 +1431,6 @@ pub fn render_move_folder_modal(
             },
         );
         hits.push((r, UiHit::MoveToFolder(f.id.clone())));
-        fy += row_h + 4.0 * s;
     }
 }
 
@@ -2024,7 +2041,7 @@ pub fn render_account_manage_tab(
         return fy + 28.0 * s;
     }
 
-    for acc in accounts.iter().take(4) {
+    for acc in accounts.iter().take(crate::ui::MAX_MANAGED_ACCOUNTS_SHOWN) {
         let r = UiRect::new(mx0 + 14.0 * s, fy, mw - 28.0 * s, 30.0 * s);
         let active = selected_id == Some(acc.id.as_str());
         canvas.fill_rounded_rect(

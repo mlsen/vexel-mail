@@ -1281,7 +1281,9 @@ impl MailRenderer {
                 } else if hovered {
                     canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.0 * s, c_hover);
                 }
-                let badge_w = if badge.is_some() { 26.0 * s } else { 0.0 };
+                let badge_w = badge.map_or(0.0, |n| {
+                    badge_width(&badge_label(n as u64), 22.0, s) + 4.0 * s
+                });
                 text.draw_text_ellipsized(
                     canvas,
                     label,
@@ -1299,7 +1301,8 @@ impl MailRenderer {
                 );
                 if let Some(count) = badge {
                     let bh = 16.0 * s;
-                    let bw = 22.0 * s;
+                    let label = badge_label(*count as u64);
+                    let bw = badge_width(&label, 22.0, s);
                     let bx = rect.x + rect.w - bw - 6.0 * s;
                     let by = rect.y + (rect.h - bh) * 0.5;
                     canvas.fill_rounded_rect(
@@ -1316,7 +1319,7 @@ impl MailRenderer {
                     );
                     text.draw_text(
                         canvas,
-                        &count.to_string(),
+                        &label,
                         bx as i32,
                         by as i32,
                         bw as i32,
@@ -1369,7 +1372,13 @@ impl MailRenderer {
 
                 let chip_w = 34.0 * s;
                 let acc_unread = input.account_unread.get(&acc.id).copied().unwrap_or(0);
-                let unread_w = if acc_unread > 0 { 22.0 * s } else { 0.0 };
+                let acc_label = badge_label(acc_unread as u64);
+                let acc_badge_w = badge_width(&acc_label, 20.0, s);
+                let unread_w = if acc_unread > 0 {
+                    acc_badge_w + 2.0 * s
+                } else {
+                    0.0
+                };
                 text.draw_text_ellipsized(
                     canvas,
                     &acc.email,
@@ -1395,13 +1404,13 @@ impl MailRenderer {
                 if acc_unread > 0 {
                     let bx = rect.x + rect.w - chip_w - unread_w - 6.0 * s;
                     let by = rect.y + (rect.h - 15.0 * s) * 0.5;
-                    canvas.fill_rounded_rect(bx, by, 20.0 * s, 15.0 * s, 7.5 * s, c_accent_soft);
+                    canvas.fill_rounded_rect(bx, by, acc_badge_w, 15.0 * s, 7.5 * s, c_accent_soft);
                     text.draw_text(
                         canvas,
-                        &acc_unread.to_string(),
+                        &acc_label,
                         bx as i32,
                         by as i32,
-                        (20.0 * s) as i32,
+                        acc_badge_w as i32,
                         (15.0 * s) as i32,
                         TextStyle {
                             font_family: mono_font,
@@ -1474,8 +1483,10 @@ impl MailRenderer {
                     } else if rect.contains(mx, my) {
                         canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.0 * s, c_hover);
                     }
+                    let f_label = badge_label(folder.unread_count as u64);
+                    let f_badge_inner = badge_width(&f_label, 20.0, s);
                     let f_badge_w = if folder.unread_count > 0 {
-                        24.0 * s
+                        f_badge_inner + 4.0 * s
                     } else {
                         0.0
                     };
@@ -1501,15 +1512,22 @@ impl MailRenderer {
                         },
                     );
                     if folder.unread_count > 0 {
-                        let bx = rect.x + rect.w - 26.0 * s;
+                        let bx = rect.x + rect.w - f_badge_inner - 6.0 * s;
                         let by = rect.y + (rect.h - 15.0 * s) * 0.5;
-                        canvas.fill_rounded_rect(bx, by, 20.0 * s, 15.0 * s, 7.5 * s, c_surface);
+                        canvas.fill_rounded_rect(
+                            bx,
+                            by,
+                            f_badge_inner,
+                            15.0 * s,
+                            7.5 * s,
+                            c_surface,
+                        );
                         text.draw_text(
                             canvas,
-                            &folder.unread_count.to_string(),
+                            &f_label,
                             bx as i32,
                             by as i32,
-                            (20.0 * s) as i32,
+                            f_badge_inner as i32,
                             (15.0 * s) as i32,
                             TextStyle {
                                 font_family: mono_font,
@@ -3533,7 +3551,13 @@ impl MailRenderer {
             let base_h = match account_modal.tab {
                 AccountModalTab::Imap => 362.0 * s,
                 AccountModalTab::Exchange365 => 278.0 * s + prompt_h,
-                AccountModalTab::Manage => 348.0 * s,
+                // Grows with the account list (it used to show only the first four accounts).
+                AccountModalTab::Manage => {
+                    348.0 * s
+                        + (input.accounts.len().clamp(4, MAX_MANAGED_ACCOUNTS_SHOWN) - 4) as f32
+                            * 34.0
+                            * s
+                }
             };
             let mw = (510.0 * s).min(w - 32.0 * s);
             let mh = (base_h + if err_h > 0.0 { err_h + 10.0 * s } else { 0.0 }).min(h - 32.0 * s);
@@ -4258,6 +4282,22 @@ impl MailRenderer {
 }
 
 /// Intersects every hit rect pushed since `start` with `viewport`, dropping the invisible ones.
+pub(crate) const MAX_MANAGED_ACCOUNTS_SHOWN: usize = 10;
+
+/// Unread badge text; four digits don't fit a sidebar pill.
+pub(crate) fn badge_label(n: u64) -> String {
+    if n > 999 {
+        "999+".into()
+    } else {
+        n.to_string()
+    }
+}
+
+/// Pill width for a badge label (monospace digits), never narrower than `min` (unscaled px).
+pub(crate) fn badge_width(label: &str, min: f32, s: f32) -> f32 {
+    ((label.chars().count() as f32 * 7.0 + 8.0).max(min) * s).round()
+}
+
 pub(crate) fn clip_hits_to(hits: &mut Vec<(UiRect, UiHit)>, start: usize, viewport: UiRect) {
     let tail = hits.split_off(start.min(hits.len()));
     hits.extend(tail.into_iter().filter_map(|(r, hit)| {
