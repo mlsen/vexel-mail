@@ -77,6 +77,8 @@ struct GraphMessage {
     from: Option<GraphRecipient>,
     #[serde(rename = "toRecipients", default)]
     to_recipients: Vec<GraphRecipient>,
+    #[serde(rename = "ccRecipients", default)]
+    cc_recipients: Vec<GraphRecipient>,
     #[serde(rename = "receivedDateTime", default)]
     received_date_time: Option<String>,
     #[serde(rename = "isRead", default)]
@@ -361,7 +363,7 @@ impl GraphBackend {
         max_messages: usize,
     ) -> Result<SyncSummary> {
         let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
-        let select = "id,subject,bodyPreview,body,from,toRecipients,receivedDateTime,isRead,flag,hasAttachments";
+        let select = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments";
 
         // Prime a `@odata.deltaLink` via `$deltatoken=latest` BEFORE the full fetch so mail
         // arriving while we download is replayed by the first delta round instead of being lost.
@@ -452,9 +454,11 @@ impl GraphBackend {
             })
             .unwrap_or_else(|| ("Unbekannt".into(), "unknown@invalid".into()));
 
+        // To + Cc: "Allen antworten" needs both.
         let recipients: Vec<String> = gm
             .to_recipients
             .into_iter()
+            .chain(gm.cc_recipients)
             .filter_map(|r| r.email_address.and_then(|a| a.address))
             .collect();
 

@@ -1058,11 +1058,7 @@ impl MailApp {
         let Some(msg) = self.selected_message().cloned() else {
             return;
         };
-        let subject = if msg.subject.starts_with("Re:") {
-            msg.subject.clone()
-        } else {
-            format!("Re: {}", msg.subject)
-        };
+        let subject = vexel_mail_core::model::reply_subject(&msg.subject);
         let draft = OutgoingDraft {
             account_id: msg.account_id.clone(),
             to: vec![msg.sender_email.clone()],

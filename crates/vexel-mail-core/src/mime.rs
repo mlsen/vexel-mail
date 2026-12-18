@@ -57,15 +57,14 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         })
         .unwrap_or_else(|| ("Unbekannt".into(), "unknown@invalid".into()));
 
+    // To + Cc: "Allen antworten" needs both.
     let recipients: Vec<String> = parsed
         .to()
-        .map(|addrs| {
-            addrs
-                .iter()
-                .filter_map(|a| a.address().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .chain(parsed.cc())
+        .flat_map(|addrs| addrs.iter())
+        .filter_map(|a| a.address().map(String::from))
+        .collect();
 
     let subject = parsed
         .subject()

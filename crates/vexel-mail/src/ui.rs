@@ -805,14 +805,8 @@ impl ComposeState {
     ) {
         self.open_new(account, None);
         self.to.set_text(&msg.sender_email);
-        let subj = if msg.subject.to_ascii_lowercase().starts_with("re:")
-            || msg.subject.to_ascii_lowercase().starts_with("aw:")
-        {
-            msg.subject.clone()
-        } else {
-            format!("Re: {}", msg.subject)
-        };
-        self.subject.set_text(subj);
+        self.subject
+            .set_text(vexel_mail_core::model::reply_subject(&msg.subject));
         self.in_reply_to = Some(msg.id.clone());
         self.prefill_reply_quote(msg, signature);
     }
@@ -826,14 +820,16 @@ impl ComposeState {
         self.open_reply(msg, account, signature);
         let self_email = self.account_email.to_ascii_lowercase();
         let sender_email = msg.sender_email.to_ascii_lowercase();
+        let mut seen = std::collections::HashSet::new();
         let cc_list: Vec<String> = msg
             .recipients
             .iter()
+            .map(|r| r.trim())
             .filter(|r| {
-                let low = r.trim().to_ascii_lowercase();
-                !low.is_empty() && low != self_email && low != sender_email
+                let low = r.to_ascii_lowercase();
+                !low.is_empty() && low != self_email && low != sender_email && seen.insert(low)
             })
-            .cloned()
+            .map(str::to_string)
             .collect();
         if !cc_list.is_empty() {
             self.cc.set_text(cc_list.join(", "));
@@ -847,27 +843,31 @@ impl ComposeState {
         signature: Option<&str>,
     ) {
         self.open_new(account, None);
-        let subj = if msg.subject.to_ascii_lowercase().starts_with("fwd:")
-            || msg.subject.to_ascii_lowercase().starts_with("wg:")
-        {
-            msg.subject.clone()
-        } else {
-            format!("Fwd: {}", msg.subject)
-        };
-        self.subject.set_text(subj);
+        self.subject
+            .set_text(vexel_mail_core::model::forward_subject(&msg.subject));
         let mut text = String::new();
         if let Some(sig) = signature.map(str::trim).filter(|s| !s.is_empty()) {
             text.push_str("\n\n-- \n");
             text.push_str(&sig.replace("\\n", "\n"));
         }
+        // The whole body: forwarding a silently truncated mail (old cap: 1600 chars) is worse
+        // than a long compose buffer.
         text.push_str(&format!(
-            "\n\n-----Weitergeleitete Nachricht-----\nVon: {} <{}>\nBetreff: {}\n\n{}",
-            msg.sender_name,
-            msg.sender_email,
+            "\n\n-------- Weitergeleitete Nachricht --------\nVon: {}\nDatum: {}\nAn: {}\nBetreff: {}\n\n{}",
+            msg.sender_display(),
+            msg.formatted_datetime(),
+            msg.recipients.join(", "),
             msg.subject,
-            msg.body_text.chars().take(1600).collect::<String>()
+            msg.body_text.trim_end()
         ));
         self.body.insert_str(&text);
+        // Forward the attachments that are available locally.
+        self.attachments = msg
+            .attachments
+            .iter()
+            .filter_map(|a| a.local_path.clone())
+            .filter(|p| std::path::Path::new(p).is_file())
+            .collect();
         self.body.row = 0;
         self.body.col = 0;
         self.body.anchor = None;
@@ -911,18 +911,38 @@ impl ComposeState {
             tail.push_str("\n\n-- \n");
             tail.push_str(&sig.replace("\\n", "\n"));
         }
-        let excerpt: String = msg
+        // Quote the whole mail (bounded, for multi-thousand-line newsletters). The old version
+        // quoted 14 lines and produced "Am Gestern schrieb …".
+        const MAX_QUOTED_LINES: usize = 500;
+        let total_lines = msg.body_text.trim_end().lines().count();
+        let mut excerpt: String = msg
             .body_text
+            .trim_end()
             .lines()
-            .take(14)
-            .map(|l| format!("> {}", l.trim_end()))
+            .take(MAX_QUOTED_LINES)
+            .map(|l| {
+                let l = l.trim_end();
+                if l.starts_with('>') {
+                    format!(">{l}")
+                } else if l.is_empty() {
+                    ">".to_string()
+                } else {
+                    format!("> {l}")
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
-        if !excerpt.trim().is_empty() {
+        if total_lines > MAX_QUOTED_LINES {
+            excerpt.push_str("\n> […]");
+        }
+        if !excerpt
+            .trim_matches(|c: char| c == '>' || c.is_whitespace())
+            .is_empty()
+        {
             tail.push_str(&format!(
                 "\n\nAm {} schrieb {}:\n{}",
-                msg.formatted_time(),
-                msg.sender_name,
+                msg.formatted_datetime(),
+                msg.sender_display(),
                 excerpt
             ));
         }

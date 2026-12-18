@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Datelike, Local, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -232,9 +232,57 @@ impl Message {
             local.format("%H:%M").to_string()
         } else if today.signed_duration_since(d).num_days() == 1 {
             "Gestern".to_string()
-        } else {
+        } else if d.year() == today.year() {
             local.format("%d.%m.").to_string()
+        } else {
+            // "03.01." for a mail from last January would read as this January.
+            local.format("%d.%m.%y").to_string()
         }
+    }
+
+    /// Full local date and time, e.g. for "Am 18.12.2026 um 09:41 schrieb …".
+    pub fn formatted_datetime(&self) -> String {
+        self.received_at
+            .with_timezone(&Local)
+            .format("%d.%m.%Y um %H:%M")
+            .to_string()
+    }
+
+    /// "Name <mail>" or just the address if there is no display name.
+    pub fn sender_display(&self) -> String {
+        let name = self.sender_name.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case(self.sender_email.trim()) {
+            self.sender_email.clone()
+        } else {
+            format!("{name} <{}>", self.sender_email)
+        }
+    }
+}
+
+fn has_prefix_ci(subject: &str, prefixes: &[&str]) -> bool {
+    let trimmed = subject.trim_start();
+    prefixes.iter().any(|p| {
+        trimmed
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    })
+}
+
+/// Subject for a reply: no "Re: AW: Re:" chains; German/Nordic clients use AW:/SV:.
+pub fn reply_subject(subject: &str) -> String {
+    if has_prefix_ci(subject, &["re:", "aw:", "antw:", "sv:"]) {
+        subject.trim().to_string()
+    } else {
+        format!("Re: {}", subject.trim())
+    }
+}
+
+/// Subject for a forward (Outlook-DE uses "WG:", others "Fw:"/"Fwd:").
+pub fn forward_subject(subject: &str) -> String {
+    if has_prefix_ci(subject, &["fwd:", "fw:", "wg:"]) {
+        subject.trim().to_string()
+    } else {
+        format!("Fwd: {}", subject.trim())
     }
 }
 
@@ -525,4 +573,22 @@ pub struct MailboxCounts {
     pub flagged_total: usize,
     pub drafts_total: usize,
     pub sent_total: usize,
+}
+
+#[cfg(test)]
+mod subject_tests {
+    use super::*;
+
+    #[test]
+    fn reply_and_forward_prefixes_are_not_stacked() {
+        assert_eq!(reply_subject("Hallo"), "Re: Hallo");
+        assert_eq!(reply_subject("AW: Hallo"), "AW: Hallo");
+        assert_eq!(reply_subject("re: Hallo"), "re: Hallo");
+        assert_eq!(reply_subject("RE: Hallo"), "RE: Hallo");
+        assert_eq!(reply_subject("Rechnung"), "Re: Rechnung");
+        assert_eq!(forward_subject("WG: Hallo"), "WG: Hallo");
+        assert_eq!(forward_subject("Fw: Hallo"), "Fw: Hallo");
+        assert_eq!(forward_subject("AW: Hallo"), "Fwd: AW: Hallo");
+        assert_eq!(reply_subject("Ä"), "Re: Ä");
+    }
 }
