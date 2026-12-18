@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use vexel_mail_core::{
     count_external_images, parse_message_blocks, Account, CalendarEvent, Contact,
     EventResponseStatus, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,
-    MailtoIntent, Message, ProtocolKind, RichBlock,
+    MailtoIntent, Message, OutgoingDraft, ProtocolKind, RichBlock,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
@@ -779,6 +779,22 @@ impl ComposeState {
             self.body.anchor = None;
         }
         self.open = true;
+    }
+
+    /// Reopens compose with a draft whose sending failed, so nothing typed is lost.
+    pub fn restore_draft(&mut self, draft: &OutgoingDraft, account: Option<&Account>) {
+        self.open_new(account, None);
+        if account.is_none() {
+            self.account_id = draft.account_id.clone();
+        }
+        self.to.set_text(draft.to.join(", "));
+        self.cc.set_text(draft.cc.join(", "));
+        self.subject.set_text(draft.subject.clone());
+        self.body.insert_str(&draft.body_text);
+        self.body.row = 0;
+        self.body.col = 0;
+        self.attachments = draft.attachments.clone();
+        self.in_reply_to = draft.in_reply_to.clone();
     }
 
     pub fn open_reply(

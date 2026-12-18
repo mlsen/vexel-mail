@@ -1192,18 +1192,50 @@ pub fn sanitize_html_for_browser(subject: &str, raw_html: &str) -> String {
         }
     }
 
+    let cleaned = neutralize_meta_refresh(&cleaned);
+
     let safe_title = subject
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
 
+    // The tag stripping above is best effort only. The real protection is this prologue,
+    // which comes before any mail content:
+    // - The BOM forces UTF-8. The body was already decoded to UTF-8, so a leftover
+    //   `<meta charset="iso-8859-1">` would otherwise garble umlauts.
+    // - The CSP forbids every script: inline, `on*=` handlers, `javascript:` URLs, plus frames,
+    //   forms, plugins and `<base>`. Images stay allowed, because loading them is what the user
+    //   asked for by opening the mail in the browser.
+    let prologue = "\u{FEFF}<!DOCTYPE html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src * data: cid:; style-src * 'unsafe-inline'; font-src * data:; base-uri 'none'; form-action 'none'\"><meta name=\"referrer\" content=\"no-referrer\">";
     if lower.contains("<html") {
-        format!("<!DOCTYPE html>\n<!-- VEXEL Mail Preview: {safe_title} -->\n{cleaned}")
+        format!("{prologue}\n<!-- VEXEL Mail Preview: {safe_title} -->\n{cleaned}")
     } else {
         format!(
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{safe_title}</title><style>body{{font-family:Inter,system-ui,sans-serif;max-width:780px;margin:24px auto;padding:0 18px;line-height:1.55;color:#1e1e2e;background:#eff1f5;}}</style></head><body>{cleaned}</body></html>"
+            "{prologue}<html><head><title>{safe_title}</title><style>body{{font-family:Inter,system-ui,sans-serif;max-width:780px;margin:24px auto;padding:0 18px;line-height:1.55;color:#1e1e2e;background:#eff1f5;}}</style></head><body>{cleaned}</body></html>"
         )
     }
+}
+
+/// Disables `<meta http-equiv="refresh">` redirects (CSP does not cover them).
+fn neutralize_meta_refresh(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while let Some(pos) = lower[i..].find("http-equiv") {
+        let at = i + pos;
+        let tail = lower[at + "http-equiv".len()..].trim_start();
+        let tail = tail.strip_prefix('=').unwrap_or(tail).trim_start();
+        let tail = tail.trim_start_matches(['"', '\'']);
+        out.push_str(&html[i..at]);
+        if tail.starts_with("refresh") {
+            out.push_str("data-blocked");
+        } else {
+            out.push_str(&html[at..at + "http-equiv".len()]);
+        }
+        i = at + "http-equiv".len();
+    }
+    out.push_str(&html[i..]);
+    out
 }
 
 fn push_block(out: &mut Vec<RichBlock>, block: RichBlock) {
@@ -1577,6 +1609,18 @@ fn split_chunks(text: &str, max_bytes: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_preview_forces_utf8_csp_and_blocks_refresh() {
+        let html = r#"<html><head><meta charset="iso-8859-1"><meta http-equiv="Refresh" content="0;url=https://evil.example"></head><body><img src=x onerror=alert(1)>Grüße</body></html>"#;
+        let out = sanitize_html_for_browser("Test", html);
+        assert!(out.starts_with('\u{FEFF}'));
+        let csp = out.find("Content-Security-Policy").unwrap();
+        assert!(csp < out.find("<img").unwrap());
+        assert!(out.contains("default-src 'none'"));
+        assert!(!out.to_ascii_lowercase().contains("http-equiv=\"refresh\""));
+        assert!(out.contains("Grüße"));
+    }
 
     #[test]
     fn parses_headings_quotes_lists_tables_links_and_strips_hidden_preheader() {

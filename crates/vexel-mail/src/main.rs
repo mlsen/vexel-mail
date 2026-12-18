@@ -66,7 +66,7 @@ use crate::views::{
     AppMode, ContactFilter, MoveFolderModalState, NewContactModalState, NewEventModalState,
 };
 use crate::waker::Waker;
-use crate::worker::{SyncWorker, WorkerCmd, WorkerEvent};
+use crate::worker::{spawn_detached, SyncWorker, WorkerCmd, WorkerEvent};
 
 const BTN_LEFT: u32 = 0x110;
 
@@ -624,6 +624,8 @@ struct MailApp {
     /// List index of the selection when it was last seen in `messages`; used to pick the
     /// neighbour after the selected mail left the list (deleted, archived, filtered out).
     selected_idx: usize,
+    /// Drafts whose sending failed, waiting to be reopened in compose.
+    failed_drafts: std::collections::VecDeque<Box<OutgoingDraft>>,
     events: Vec<CalendarEvent>,
     selected_event_id: Option<String>,
     cal_year: i32,
@@ -778,6 +780,38 @@ impl MailApp {
             .and_then(|a| a.signature.clone())
     }
 
+    fn open_mailto_intent(&mut self, intent: &vexel_mail_core::MailtoIntent) {
+        let acc = self.default_compose_account();
+        let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
+        self.compose
+            .open_mailto(intent, acc.as_ref(), sig.as_deref());
+        self.focus = if intent.to.is_empty() {
+            FocusTarget::ComposeTo
+        } else if intent.subject.is_empty() {
+            FocusTarget::ComposeSubject
+        } else {
+            FocusTarget::ComposeBody
+        };
+        self.dirty = true;
+    }
+
+    fn restore_failed_draft(&mut self) {
+        if self.compose.open {
+            return;
+        }
+        let Some(draft) = self.failed_drafts.pop_front() else {
+            return;
+        };
+        let account = self
+            .accounts
+            .iter()
+            .find(|a| a.id == draft.account_id)
+            .cloned();
+        self.compose.restore_draft(&draft, account.as_ref());
+        self.focus = FocusTarget::ComposeBody;
+        self.dirty = true;
+    }
+
     fn drain_worker_events(&mut self) {
         for ev in self.worker.poll_events() {
             match ev {
@@ -802,6 +836,13 @@ impl MailApp {
                     self.syncing = false;
                     self.reload_from_store();
                     self.set_status(msg);
+                }
+                WorkerEvent::SendFailed { draft, error } => {
+                    self.syncing = false;
+                    // Reopened by `restore_failed_draft` as soon as compose is free (the user
+                    // may already be writing another mail, which must not be clobbered).
+                    self.failed_drafts.push_back(draft);
+                    self.set_status(format!("{error} – Entwurf wird wieder geöffnet"));
                 }
                 WorkerEvent::Info(msg) => {
                     self.syncing = false;
@@ -1141,12 +1182,18 @@ impl MailApp {
         }
     }
 
-    fn open_compose_new(&mut self) {
-        let acc = match &self.selection {
+    /// The account a new mail is sent from: the one whose inbox is open, else the first.
+    fn default_compose_account(&self) -> Option<Account> {
+        match &self.selection {
             FolderSelection::AccountInbox(id) => self.accounts.iter().find(|a| &a.id == id),
-            _ => self.accounts.first(),
+            _ => None,
         }
-        .cloned();
+        .or_else(|| self.accounts.first())
+        .cloned()
+    }
+
+    fn open_compose_new(&mut self) {
+        let acc = self.default_compose_account();
         let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
         self.mode = AppMode::Mail;
         self.compose.open_new(acc.as_ref(), sig.as_deref());
@@ -1694,36 +1741,34 @@ impl MailApp {
             UiHit::OpenHtmlInBrowser => {
                 if let Some(msg) = self.selected_message().cloned() {
                     if let Some(ref html) = msg.body_html {
-                        let preview_path = std::env::temp_dir().join("vexel-mail-preview.html");
                         let safe = sanitize_html_for_browser(&msg.subject, html);
-                        if std::fs::write(&preview_path, safe).is_ok() {
-                            let _ = Command::new("xdg-open")
-                                .arg(&preview_path)
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn();
-                            self.set_status("Öffne HTML-Ansicht im Browser...");
+                        match write_private_preview(&safe) {
+                            Ok(preview_path) => {
+                                spawn_detached(Command::new("xdg-open").arg(&preview_path));
+                                self.set_status("Öffne HTML-Ansicht im Browser...");
+                            }
+                            Err(err) => {
+                                self.set_status(format!("HTML-Ansicht fehlgeschlagen: {err}"))
+                            }
                         }
                     }
                 }
             }
+            UiHit::OpenUrl(url) if url.to_ascii_lowercase().starts_with("mailto:") => {
+                // We are the mail client: handle mailto links in mails ourselves instead of
+                // letting xdg-open start a second vexel-mail instance.
+                match parse_mailto_uri(&url) {
+                    Some(intent) if !self.compose.open => self.open_mailto_intent(&intent),
+                    Some(_) => self.set_status("Bitte zuerst die offene Nachricht schließen"),
+                    None => self.set_status(format!("Ungültiger mailto-Link: {url}")),
+                }
+            }
             UiHit::OpenUrl(url) => {
-                let _ = Command::new("xdg-open")
-                    .arg(&url)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                spawn_detached(Command::new("xdg-open").arg(&url));
                 self.set_status(format!("Öffne Link: {url}"));
             }
             UiHit::OpenAttachment(path) => {
-                let _ = Command::new("xdg-open")
-                    .arg(&path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                spawn_detached(Command::new("xdg-open").arg(&path));
                 self.set_status(format!("Öffne Anhang: {path}"));
             }
             UiHit::QuickReplyBox => {
@@ -1919,12 +1964,7 @@ impl MailApp {
                     .as_ref()
                     .map(|p| p.url.clone())
                 {
-                    let _ = Command::new("xdg-open")
-                        .arg(&url)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+                    spawn_detached(Command::new("xdg-open").arg(&url));
                     self.set_status(format!("Öffne {url} im Browser..."));
                 }
             }
@@ -3190,6 +3230,7 @@ fn main() {
         selected_id: None,
         selected_message: None,
         selected_idx: 0,
+        failed_drafts: Default::default(),
         events: Vec::new(),
         selected_event_id: None,
         cal_year: today_now.year(),
@@ -3228,17 +3269,7 @@ fn main() {
 
     app.reload_from_store();
     if let Some(intent) = mailto_intent {
-        let acc = app.accounts.first().cloned();
-        let sig = acc.as_ref().and_then(|a| app.signature_for(&a.id));
-        app.compose
-            .open_mailto(&intent, acc.as_ref(), sig.as_deref());
-        app.focus = if intent.to.is_empty() {
-            FocusTarget::ComposeTo
-        } else if intent.subject.is_empty() {
-            FocusTarget::ComposeSubject
-        } else {
-            FocusTarget::ComposeBody
-        };
+        app.open_mailto_intent(&intent);
     }
 
     if let Err(err) = event_queue.roundtrip(&mut app) {
@@ -3267,6 +3298,7 @@ fn main() {
             w.drain();
         }
         app.drain_worker_events();
+        app.restore_failed_draft();
         while let Some(rk) = app.key_repeater.poll() {
             app.handle_key_input(rk.keysym, rk.utf8.as_deref());
         }
@@ -3336,6 +3368,34 @@ fn main() {
     }
 
     app.worker.shutdown();
+}
+
+/// Writes the browser preview to a fresh, private (0600) file in `$XDG_RUNTIME_DIR` (a 0700
+/// tmpfs) instead of a fixed name in the world-writable /tmp, where other local users could
+/// read it or pre-create it as a symlink.
+fn write_private_preview(html: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("vexel-mail");
+    std::fs::create_dir_all(&dir)?;
+    // Previews are one-shot: remove the earlier ones.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let path = dir.join(format!("preview-{}.html", uuid::Uuid::new_v4().simple()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    f.write_all(html.as_bytes())?;
+    Ok(path)
 }
 
 #[cfg(test)]

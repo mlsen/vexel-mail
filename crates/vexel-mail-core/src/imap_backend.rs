@@ -480,8 +480,10 @@ impl ImapBackend {
     }
 
     /// Sends an outgoing draft via SMTP (TLS on 465 or STARTTLS on 587) and optionally
-    /// appends a copy to the IMAP `Sent` folder (`sent_remote_name`).
-    pub fn send_smtp(&self, draft: &OutgoingDraft, sent_remote_name: Option<&str>) -> Result<()> {
+    /// appends a copy to the IMAP `Sent` folder (`sent_remote_name`). Returns whether the
+    /// server now holds a copy in its Sent folder (APPEND succeeded or Gmail saves it itself),
+    /// so the caller knows whether a local copy is needed.
+    pub fn send_smtp(&self, draft: &OutgoingDraft, sent_remote_name: Option<&str>) -> Result<bool> {
         let smtp_host = self.smtp_host()?;
         let smtp_port = self.cfg.effective_smtp_port();
         let from_addr = self
@@ -619,7 +621,11 @@ impl ImapBackend {
             .imap_host
             .as_deref()
             .is_some_and(|h| h.to_ascii_lowercase().contains("gmail.com"));
-        if !is_gmail {
+        if is_gmail {
+            return Ok(true);
+        }
+        let mut stored = false;
+        {
             if let Some(sent_box) = sent_remote_name.filter(|s| !s.trim().is_empty()) {
                 match self.connect().and_then(|mut sess| {
                     let res = sess
@@ -629,6 +635,7 @@ impl ImapBackend {
                     res
                 }) {
                     Ok(()) => {
+                        stored = true;
                         debug!(account = %self.cfg.id, folder = sent_box, "appended sent copy to IMAP")
                     }
                     Err(err) => {
@@ -638,7 +645,7 @@ impl ImapBackend {
             }
         }
 
-        Ok(())
+        Ok(stored)
     }
 
     /// Blocking IMAP IDLE loop on `INBOX` with reconnect backoff. Intended to run on a dedicated thread.
