@@ -4837,7 +4837,8 @@ fn draw_rich_block(
                     t,
                     (qx + 12.0 * s) as i32,
                     (ry + pad_top) as i32,
-                    (qw - 20.0 * s).max(60.0) as i32,
+                    // Same width as measure_rich_block, or wrapping (and thus height) differs.
+                    (max_w - indent - 22.0 * s).max(80.0) as i32,
                     avail_h,
                     1.42,
                     TextStyle {
