@@ -1100,6 +1100,10 @@ impl MailApp {
     }
 
     fn send_compose(&mut self) {
+        if self.compose.account_id.is_empty() {
+            self.set_status("Kein Absenderkonto – bitte zuerst unter „Konten“ eines hinzufügen");
+            return;
+        }
         let to_raw = self.compose.to.text().trim().to_string();
         if to_raw.is_empty() {
             self.set_status("Bitte mindestens einen Empfänger angeben");
