@@ -20,8 +20,8 @@ pub use model::{
     MeetingInvite, Message, OutgoingDraft, ProtocolKind,
 };
 pub use rich_html::{
-    parse_html_blocks, parse_message_blocks, parse_plain_blocks, sanitize_html_for_browser,
-    RichBlock,
+    has_markdown_formatting, markdown_to_email_html, parse_html_blocks, parse_message_blocks,
+    parse_plain_blocks, sanitize_html_for_browser, RichBlock,
 };
 pub use secrets::{CredentialStore, SecretStorageKind};
 pub use store::MailStore;

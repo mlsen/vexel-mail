@@ -910,6 +910,32 @@ impl MailApp {
             }
             UiHit::ComposeFieldBody => {
                 self.focus = FocusTarget::ComposeBody;
+                let (px, py) = self.pointer_pos;
+                let bs = self.scale.factor() as f32;
+                if let Some((row, col)) = self.renderer.compose_click_to_caret(
+                    px,
+                    py,
+                    &self.compose.body,
+                    &mut self.text_engine,
+                    &self.theme,
+                    bs,
+                ) {
+                    if self.modifiers.shift {
+                        if self.compose.body.anchor.is_none() {
+                            self.compose.body.anchor =
+                                Some((self.compose.body.row, self.compose.body.col));
+                        }
+                    } else {
+                        self.compose.body.anchor = None;
+                    }
+                    self.compose.body.row = row;
+                    self.compose.body.col = col;
+                }
+                self.dirty = true;
+            }
+            UiHit::ComposeFormatBtn(fmt) => {
+                self.focus = FocusTarget::ComposeBody;
+                self.compose.body.apply_format(fmt);
                 self.dirty = true;
             }
             UiHit::ComposeClearField(target) => {
@@ -1200,18 +1226,18 @@ impl MailApp {
             if self.focus == FocusTarget::ComposeBody {
                 match keysym {
                     Keysym::Up => {
-                        self.compose.body.move_up();
+                        self.compose.body.move_up(shift);
                         self.dirty = true;
                         return;
                     }
                     Keysym::Down => {
-                        self.compose.body.move_down();
+                        self.compose.body.move_down(shift);
                         self.dirty = true;
                         return;
                     }
                     _ => {
                         let key = keysym_to_input_key(keysym, utf8);
-                        if self.compose.body.handle_key(key, utf8, ctrl, alt) {
+                        if self.compose.body.handle_key(key, utf8, ctrl, shift, alt) {
                             self.dirty = true;
                         }
                         return;
@@ -1529,10 +1555,22 @@ impl KeyboardHandler for MailApp {
                 event.keysym,
                 Keysym::j | Keysym::k | Keysym::Down | Keysym::Up
             );
+        let ctrl_nav_repeatable = self.modifiers.ctrl
+            && !self.modifiers.alt
+            && matches!(
+                event.keysym,
+                Keysym::Left
+                    | Keysym::Right
+                    | Keysym::Up
+                    | Keysym::Down
+                    | Keysym::BackSpace
+                    | Keysym::Delete
+            );
         if is_list_nav && !self.modifiers.ctrl && !self.modifiers.alt {
             self.key_repeater.clear();
             self.nav_repeater.on_press(event.keysym);
-        } else if !self.modifiers.ctrl && !self.modifiers.alt && is_repeatable_keysym(event.keysym)
+        } else if ((!self.modifiers.ctrl && !self.modifiers.alt) || ctrl_nav_repeatable)
+            && is_repeatable_keysym(event.keysym)
         {
             self.nav_repeater.clear();
             self.key_repeater.on_press(RepeatKey {

@@ -641,6 +641,213 @@ pub fn parse_plain_blocks(raw_text: &str) -> Vec<RichBlock> {
     out
 }
 
+/// Returns `true` if the composed body uses Markdown-style rich formatting
+/// (`**bold**`, `*italic*`, `` `code` ``, `> quote`, `- list`, `[label](url)`).
+pub fn has_markdown_formatting(text: &str) -> bool {
+    text.contains("**")
+        || text.contains('`')
+        || text.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("> ") || t.starts_with("- ") || t.starts_with("* ")
+        })
+        || has_inline_italic(text)
+}
+
+fn has_inline_italic(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'*'
+            && (i == 0 || bytes[i - 1] != b'*')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] != b'*'
+            && !bytes[i + 1].is_ascii_whitespace()
+        {
+            if let Some(rel) = text[i + 1..].find('*') {
+                if rel > 0 {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Converts simple Markdown composed in `vexel-mail` (`**bold**`, `*italic*`, `` `code` ``,
+/// `> quote`, `- list`, `[label](https://...)`) into clean, email-client-safe HTML.
+pub fn markdown_to_email_html(text: &str) -> String {
+    let mut html = String::with_capacity(text.len() * 2 + 128);
+    html.push_str(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"font-family:Inter,-apple-system,Segoe UI,sans-serif;font-size:14px;line-height:1.55;color:#1e1e2e;\">",
+    );
+
+    let mut in_list = false;
+    let mut in_quote = false;
+    let mut para_buf: Vec<String> = Vec::new();
+
+    let flush_para = |html: &mut String, para_buf: &mut Vec<String>| {
+        if !para_buf.is_empty() {
+            html.push_str("<p style=\"margin:0 0 10px 0;\">");
+            html.push_str(&para_buf.join("<br/>"));
+            html.push_str("</p>");
+            para_buf.clear();
+        }
+    };
+
+    for raw_line in text.replace("\r\n", "\n").lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            flush_para(&mut html, &mut para_buf);
+            if in_list {
+                html.push_str("</ul>");
+                in_list = false;
+            }
+            if in_quote {
+                html.push_str("</blockquote>");
+                in_quote = false;
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("> ") {
+            flush_para(&mut html, &mut para_buf);
+            if in_list {
+                html.push_str("</ul>");
+                in_list = false;
+            }
+            if !in_quote {
+                html.push_str("<blockquote style=\"margin:0 0 10px 0;padding:6px 12px;border-left:3px solid #8839ef;color:#5c5f77;background:#f5f7fb;\">");
+                in_quote = true;
+            } else {
+                html.push_str("<br/>");
+            }
+            html.push_str(&render_inline_md(rest));
+            continue;
+        }
+        if in_quote {
+            html.push_str("</blockquote>");
+            in_quote = false;
+        }
+
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            flush_para(&mut html, &mut para_buf);
+            if !in_list {
+                html.push_str("<ul style=\"margin:0 0 10px 0;padding-left:20px;\">");
+                in_list = true;
+            }
+            html.push_str("<li>");
+            html.push_str(&render_inline_md(item));
+            html.push_str("</li>");
+            continue;
+        }
+        if in_list {
+            html.push_str("</ul>");
+            in_list = false;
+        }
+
+        para_buf.push(render_inline_md(raw_line));
+    }
+
+    flush_para(&mut html, &mut para_buf);
+    if in_list {
+        html.push_str("</ul>");
+    }
+    if in_quote {
+        html.push_str("</blockquote>");
+    }
+    html.push_str("</body></html>");
+    html
+}
+
+fn render_inline_md(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 32);
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Inline code: `...`
+        if bytes[i] == b'`' {
+            if let Some(rel) = input[i + 1..].find('`') {
+                if rel > 0 {
+                    out.push_str("<code style=\"font-family:JetBrains Mono,monospace;font-size:12.5px;background:#e6e9ef;padding:1px 4px;border-radius:3px;\">");
+                    push_html_escaped(&mut out, &input[i + 1..i + 1 + rel]);
+                    out.push_str("</code>");
+                    i += rel + 2;
+                    continue;
+                }
+            }
+        }
+        // Bold: **...**
+        if input[i..].starts_with("**") {
+            if let Some(rel) = input[i + 2..].find("**") {
+                if rel > 0 {
+                    out.push_str("<strong>");
+                    out.push_str(&render_inline_md(&input[i + 2..i + 2 + rel]));
+                    out.push_str("</strong>");
+                    i += rel + 4;
+                    continue;
+                }
+            }
+        }
+        // Italic: *...*
+        if bytes[i] == b'*' && (i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace()) {
+            if let Some(rel) = input[i + 1..].find('*') {
+                if rel > 0 {
+                    out.push_str("<em>");
+                    push_html_escaped(&mut out, &input[i + 1..i + 1 + rel]);
+                    out.push_str("</em>");
+                    i += rel + 2;
+                    continue;
+                }
+            }
+        }
+        // Markdown link: [label](https://...)
+        if bytes[i] == b'[' {
+            if let Some(close_b) = input[i + 1..].find("](") {
+                let after_open = i + 1 + close_b + 2;
+                if let Some(close_p) = input[after_open..].find(')') {
+                    let label = &input[i + 1..i + 1 + close_b];
+                    let url = &input[after_open..after_open + close_p];
+                    if url.starts_with("https://") || url.starts_with("http://") {
+                        out.push_str("<a href=\"");
+                        push_html_escaped(&mut out, url);
+                        out.push_str("\">");
+                        push_html_escaped(&mut out, label);
+                        out.push_str("</a>");
+                        i = after_open + close_p + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        push_html_escaped_char(&mut out, ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn push_html_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        push_html_escaped_char(out, ch);
+    }
+}
+
+fn push_html_escaped_char(out: &mut String, ch: char) {
+    match ch {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        _ => out.push(ch),
+    }
+}
+
 /// Produces a standalone UTF-8 HTML document with `<script>` stripped for safe viewing via "Browser".
 pub fn sanitize_html_for_browser(subject: &str, raw_html: &str) -> String {
     let mut cleaned = String::with_capacity(raw_html.len() + 256);
@@ -958,5 +1165,17 @@ mod tests {
             b,
             RichBlock::Link { url, .. } if url == "https://vexel-os.org/docs"
         )));
+    }
+
+    #[test]
+    fn converts_composed_markdown_to_email_html() {
+        let md = "Hallo **Marius**,\n\nhier ist *kursiv* und `cargo test`.\n\n> Ein Zitat\n\n- Punkt 1\n- Punkt 2";
+        assert!(has_markdown_formatting(md));
+        let html = markdown_to_email_html(md);
+        assert!(html.contains("<strong>Marius</strong>"));
+        assert!(html.contains("<em>kursiv</em>"));
+        assert!(html.contains("cargo test</code>"));
+        assert!(html.contains("<blockquote"));
+        assert!(html.contains("<li>Punkt 1</li>"));
     }
 }

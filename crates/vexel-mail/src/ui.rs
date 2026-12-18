@@ -23,6 +23,15 @@ pub enum FocusTarget {
     AccountPassword,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeFormat {
+    Bold,
+    Italic,
+    Code,
+    List,
+    Quote,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiHit {
     ComposeBtn,
@@ -49,6 +58,7 @@ pub enum UiHit {
     ComposeFieldSubject,
     ComposeFieldBody,
     ComposeClearField(FocusTarget),
+    ComposeFormatBtn(ComposeFormat),
     ComposeSend,
     ComposeDiscard,
     AccountClose,
@@ -107,11 +117,14 @@ impl AccountModalState {
     }
 }
 
-/// Lightweight multi-line plain-text editor for the Compose message body.
+/// Lightweight multi-line editor for the Compose message body with full selection,
+/// word navigation (`Ctrl+Arrows`), word deletion (`Ctrl+BackSpace/Delete`), clipboard
+/// (`Ctrl+A/C/X/V`), click-to-caret, and Markdown rich formatting (`Ctrl+B/I/E`, lists, quotes).
 pub struct MultiLineBody {
     pub lines: Vec<String>,
     pub row: usize,
     pub col: usize,
+    pub anchor: Option<(usize, usize)>,
 }
 
 impl MultiLineBody {
@@ -120,6 +133,7 @@ impl MultiLineBody {
             lines: vec![String::new()],
             row: 0,
             col: 0,
+            anchor: None,
         }
     }
 
@@ -128,6 +142,7 @@ impl MultiLineBody {
         self.lines.push(String::new());
         self.row = 0;
         self.col = 0;
+        self.anchor = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -138,7 +153,70 @@ impl MultiLineBody {
         self.lines.join("\n")
     }
 
+    pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anc = self.anchor?;
+        let cur = (self.row, self.col);
+        if anc == cur {
+            None
+        } else if anc < cur {
+            Some((anc, cur))
+        } else {
+            Some((cur, anc))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.selection_range()?;
+        if r0 == r1 {
+            return Some(self.lines[r0][c0..c1].to_string());
+        }
+        let mut out = String::new();
+        out.push_str(&self.lines[r0][c0..]);
+        for line in &self.lines[r0 + 1..r1] {
+            out.push('\n');
+            out.push_str(line);
+        }
+        out.push('\n');
+        out.push_str(&self.lines[r1][..c1]);
+        Some(out)
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(((r0, c0), (r1, c1))) = self.selection_range() else {
+            return false;
+        };
+        if r0 == r1 {
+            self.lines[r0].drain(c0..c1);
+        } else {
+            let tail = self.lines[r1][c1..].to_string();
+            self.lines[r0].truncate(c0);
+            self.lines[r0].push_str(&tail);
+            self.lines.drain(r0 + 1..=r1);
+        }
+        self.row = r0;
+        self.col = c0;
+        self.anchor = None;
+        true
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = Some((0, 0));
+        self.row = self.lines.len().saturating_sub(1);
+        self.col = self.lines[self.row].len();
+    }
+
+    fn update_anchor(&mut self, select: bool) {
+        if select {
+            if self.anchor.is_none() {
+                self.anchor = Some((self.row, self.col));
+            }
+        } else {
+            self.anchor = None;
+        }
+    }
+
     pub fn insert_str(&mut self, s: &str) {
+        self.delete_selection();
         for ch in s.chars() {
             if ch == '\r' {
                 continue;
@@ -155,26 +233,210 @@ impl MultiLineBody {
         }
     }
 
+    pub fn apply_format(&mut self, fmt: ComposeFormat) {
+        match fmt {
+            ComposeFormat::Bold => self.wrap_selection("**", "**"),
+            ComposeFormat::Italic => self.wrap_selection("*", "*"),
+            ComposeFormat::Code => self.wrap_selection("`", "`"),
+            ComposeFormat::List => self.toggle_line_prefix("- "),
+            ComposeFormat::Quote => self.toggle_line_prefix("> "),
+        }
+    }
+
+    fn wrap_selection(&mut self, open: &str, close: &str) {
+        if let Some(sel) = self.selected_text() {
+            let unwrapped = sel
+                .strip_prefix(open)
+                .and_then(|s| s.strip_suffix(close))
+                .map(String::from);
+            let replacement = unwrapped.unwrap_or_else(|| format!("{open}{sel}{close}"));
+            let Some(((r0, c0), _)) = self.selection_range() else {
+                return;
+            };
+            self.delete_selection();
+            self.insert_str(&replacement);
+            // Keep wrapped text selected so toggling is instant
+            self.anchor = Some((r0, c0));
+        } else {
+            let start_row = self.row;
+            let start_col = self.col;
+            self.insert_str(&format!("{open}{close}"));
+            self.row = start_row;
+            self.col = start_col + open.len();
+            self.anchor = None;
+        }
+    }
+
+    fn toggle_line_prefix(&mut self, prefix: &str) {
+        let (r0, r1) = match self.selection_range() {
+            Some(((a, _), (b, _))) => (a, b),
+            None => (self.row, self.row),
+        };
+        let all_prefixed = (r0..=r1).all(|r| self.lines[r].starts_with(prefix));
+        for r in r0..=r1 {
+            if all_prefixed {
+                if self.lines[r].starts_with(prefix) {
+                    self.lines[r].drain(..prefix.len());
+                    if r == self.row {
+                        self.col = self.col.saturating_sub(prefix.len());
+                    }
+                }
+            } else {
+                self.lines[r].insert_str(0, prefix);
+                if r == self.row {
+                    self.col += prefix.len();
+                }
+            }
+        }
+        self.anchor = None;
+    }
+
+    fn prev_word_col(line: &str, col: usize) -> usize {
+        let prefix = &line[..col.min(line.len())];
+        let chars: Vec<(usize, char)> = prefix.char_indices().collect();
+        if chars.is_empty() {
+            return 0;
+        }
+        let mut i = chars.len();
+        while i > 0 && chars[i - 1].1.is_whitespace() {
+            i -= 1;
+        }
+        if i == 0 {
+            return 0;
+        }
+        let is_word = is_word_char(chars[i - 1].1);
+        while i > 0 && !chars[i - 1].1.is_whitespace() && is_word_char(chars[i - 1].1) == is_word {
+            i -= 1;
+        }
+        chars[i].0
+    }
+
+    fn next_word_col(line: &str, col: usize) -> usize {
+        let suffix = &line[col.min(line.len())..];
+        let chars: Vec<(usize, char)> = suffix.char_indices().collect();
+        if chars.is_empty() {
+            return line.len();
+        }
+        let mut i = 0;
+        let is_word = is_word_char(chars[0].1);
+        if chars[0].1.is_whitespace() {
+            while i < chars.len() && chars[i].1.is_whitespace() {
+                i += 1;
+            }
+        } else {
+            while i < chars.len()
+                && !chars[i].1.is_whitespace()
+                && is_word_char(chars[i].1) == is_word
+            {
+                i += 1;
+            }
+            while i < chars.len() && chars[i].1.is_whitespace() {
+                i += 1;
+            }
+        }
+        if i >= chars.len() {
+            line.len()
+        } else {
+            col + chars[i].0
+        }
+    }
+
+    pub fn move_left(&mut self, ctrl: bool, select: bool) {
+        if !select && self.selection_range().is_some() {
+            if let Some(((r0, c0), _)) = self.selection_range() {
+                self.row = r0;
+                self.col = c0;
+                self.anchor = None;
+                return;
+            }
+        }
+        self.update_anchor(select);
+        if self.col > 0 {
+            if ctrl {
+                self.col = Self::prev_word_col(&self.lines[self.row], self.col);
+            } else {
+                self.col = self.lines[self.row][..self.col]
+                    .char_indices()
+                    .next_back()
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+            }
+        } else if self.row > 0 {
+            self.row -= 1;
+            self.col = self.lines[self.row].len();
+        }
+    }
+
+    pub fn move_right(&mut self, ctrl: bool, select: bool) {
+        if !select && self.selection_range().is_some() {
+            if let Some((_, (r1, c1))) = self.selection_range() {
+                self.row = r1;
+                self.col = c1;
+                self.anchor = None;
+                return;
+            }
+        }
+        self.update_anchor(select);
+        if self.col < self.lines[self.row].len() {
+            if ctrl {
+                self.col = Self::next_word_col(&self.lines[self.row], self.col);
+            } else if let Some(c) = self.lines[self.row][self.col..].chars().next() {
+                self.col += c.len_utf8();
+            }
+        } else if self.row + 1 < self.lines.len() {
+            self.row += 1;
+            self.col = 0;
+        }
+    }
+
+    pub fn move_up(&mut self, select: bool) {
+        self.update_anchor(select);
+        if self.row > 0 {
+            self.row -= 1;
+            self.col = clamp_char_boundary(&self.lines[self.row], self.col);
+        } else {
+            self.col = 0;
+        }
+    }
+
+    pub fn move_down(&mut self, select: bool) {
+        self.update_anchor(select);
+        if self.row + 1 < self.lines.len() {
+            self.row += 1;
+            self.col = clamp_char_boundary(&self.lines[self.row], self.col);
+        } else {
+            self.col = self.lines[self.row].len();
+        }
+    }
+
     pub fn handle_key(
         &mut self,
         key: vexel_ui::InputKey,
         utf8: Option<&str>,
         ctrl: bool,
+        shift: bool,
         alt: bool,
     ) -> bool {
-        use vexel_ui::{read_clipboard_text, InputKey};
+        use vexel_ui::{read_clipboard_text, write_clipboard_text, InputKey};
         match key {
             InputKey::Return => {
                 self.insert_str("\n");
                 true
             }
             InputKey::BackSpace => {
+                if self.delete_selection() {
+                    return true;
+                }
                 if self.col > 0 {
-                    let prev = self.lines[self.row][..self.col]
-                        .char_indices()
-                        .next_back()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
+                    let prev = if ctrl {
+                        Self::prev_word_col(&self.lines[self.row], self.col)
+                    } else {
+                        self.lines[self.row][..self.col]
+                            .char_indices()
+                            .next_back()
+                            .map(|(i, _)| i)
+                            .unwrap_or(0)
+                    };
                     self.lines[self.row].drain(prev..self.col);
                     self.col = prev;
                     true
@@ -189,12 +451,19 @@ impl MultiLineBody {
                 }
             }
             InputKey::Delete => {
+                if self.delete_selection() {
+                    return true;
+                }
                 if self.col < self.lines[self.row].len() {
-                    let next = self.lines[self.row][self.col..]
-                        .chars()
-                        .next()
-                        .map(|c| self.col + c.len_utf8())
-                        .unwrap_or(self.col);
+                    let next = if ctrl {
+                        Self::next_word_col(&self.lines[self.row], self.col)
+                    } else {
+                        self.lines[self.row][self.col..]
+                            .chars()
+                            .next()
+                            .map(|c| self.col + c.len_utf8())
+                            .unwrap_or(self.col)
+                    };
                     self.lines[self.row].drain(self.col..next);
                     true
                 } else if self.row + 1 < self.lines.len() {
@@ -206,38 +475,47 @@ impl MultiLineBody {
                 }
             }
             InputKey::Left => {
-                if self.col > 0 {
-                    self.col = self.lines[self.row][..self.col]
-                        .char_indices()
-                        .next_back()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                } else if self.row > 0 {
-                    self.row -= 1;
-                    self.col = self.lines[self.row].len();
-                }
+                self.move_left(ctrl, shift);
                 true
             }
             InputKey::Right => {
-                if self.col < self.lines[self.row].len() {
-                    if let Some(c) = self.lines[self.row][self.col..].chars().next() {
-                        self.col += c.len_utf8();
-                    }
-                } else if self.row + 1 < self.lines.len() {
-                    self.row += 1;
-                    self.col = 0;
-                }
+                self.move_right(ctrl, shift);
                 true
             }
             InputKey::Home => {
+                self.update_anchor(shift);
+                if ctrl {
+                    self.row = 0;
+                }
                 self.col = 0;
                 true
             }
             InputKey::End => {
+                self.update_anchor(shift);
+                if ctrl {
+                    self.row = self.lines.len().saturating_sub(1);
+                }
                 self.col = self.lines[self.row].len();
                 true
             }
             InputKey::Char(ch) if ctrl && !alt => match ch.to_ascii_lowercase() {
+                'a' => {
+                    self.select_all();
+                    true
+                }
+                'c' => {
+                    if let Some(sel) = self.selected_text() {
+                        let _ = write_clipboard_text(&sel);
+                    }
+                    true
+                }
+                'x' => {
+                    if let Some(sel) = self.selected_text() {
+                        let _ = write_clipboard_text(&sel);
+                        self.delete_selection();
+                    }
+                    true
+                }
                 'v' => {
                     if let Some(clip) = read_clipboard_text() {
                         self.insert_str(&clip);
@@ -245,7 +523,28 @@ impl MultiLineBody {
                     }
                     false
                 }
+                'b' => {
+                    self.apply_format(ComposeFormat::Bold);
+                    true
+                }
+                'i' => {
+                    self.apply_format(ComposeFormat::Italic);
+                    true
+                }
+                'e' => {
+                    self.apply_format(ComposeFormat::Code);
+                    true
+                }
+                'w' => {
+                    if !self.delete_selection() && self.col > 0 {
+                        let prev = Self::prev_word_col(&self.lines[self.row], self.col);
+                        self.lines[self.row].drain(prev..self.col);
+                        self.col = prev;
+                    }
+                    true
+                }
                 'u' => {
+                    self.anchor = None;
                     self.lines[self.row].drain(..self.col);
                     self.col = 0;
                     true
@@ -267,20 +566,10 @@ impl MultiLineBody {
             _ => false,
         }
     }
+}
 
-    pub fn move_up(&mut self) {
-        if self.row > 0 {
-            self.row -= 1;
-            self.col = clamp_char_boundary(&self.lines[self.row], self.col);
-        }
-    }
-
-    pub fn move_down(&mut self) {
-        if self.row + 1 < self.lines.len() {
-            self.row += 1;
-            self.col = clamp_char_boundary(&self.lines[self.row], self.col);
-        }
-    }
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 fn clamp_char_boundary(s: &str, idx: usize) -> usize {
@@ -390,6 +679,10 @@ pub struct MailRenderer {
     pub list_max_scroll: f32,
     pub reader_max_scroll: f32,
     reader_cache: Option<ReaderLayoutCache>,
+    compose_body_rect: UiRect,
+    compose_first_line: usize,
+    compose_line_h: f32,
+    compose_pad: f32,
 }
 
 impl MailRenderer {
@@ -401,7 +694,38 @@ impl MailRenderer {
             list_max_scroll: 0.0,
             reader_max_scroll: 0.0,
             reader_cache: None,
+            compose_body_rect: UiRect::default(),
+            compose_first_line: 0,
+            compose_line_h: 18.0,
+            compose_pad: 10.0,
         }
+    }
+
+    /// Maps a click inside the Compose body textarea to `(row, byte_col)`.
+    pub fn compose_click_to_caret(
+        &self,
+        px: f32,
+        py: f32,
+        body: &MultiLineBody,
+        text: &mut TextEngine,
+        theme: &Theme,
+        buf_scale: f32,
+    ) -> Option<(usize, usize)> {
+        if !self.compose_body_rect.contains(px, py) || body.lines.is_empty() {
+            return None;
+        }
+        let s = ui_layout_scale(buf_scale);
+        let rel_y = (py - (self.compose_body_rect.y + self.compose_pad)).max(0.0);
+        let vis_row = (rel_y / self.compose_line_h.max(1.0)).floor() as usize;
+        let row = (self.compose_first_line + vis_row).min(body.lines.len() - 1);
+        let rel_x = (px - (self.compose_body_rect.x + self.compose_pad)).max(0.0);
+        let style = TextStyle {
+            font_family: Some(theme.typography.ui_font.as_str()),
+            size: 12.2 * s,
+            ..TextStyle::default()
+        };
+        let col = text.byte_offset_for_x(&body.lines[row], rel_x, style);
+        Some((row, col))
     }
 
     pub fn hit_test(&self, px: f32, py: f32) -> Option<UiHit> {
@@ -1758,8 +2082,8 @@ impl MailRenderer {
         // 6. COMPOSE MODAL OVERLAY
         // ===================================================================
         if compose.open {
-            let mw = (480.0 * s).min(w - 32.0 * s);
-            let mh = (310.0 * s).min(h - 60.0 * s);
+            let mw = (540.0 * s).min(w - 32.0 * s);
+            let mh = (380.0 * s).min(h - 52.0 * s);
             let mx0 = (w - mw - 18.0 * s).max(16.0 * s);
             let my0 = (h - status_h - mh - 12.0 * s).max(toolbar_h + 8.0 * s);
 
@@ -1950,11 +2274,73 @@ impl MailRenderer {
                 self.hits
                     .push((act, UiHit::ComposeClearField(FocusTarget::ComposeSubject)));
             }
-            fy += field_h + 10.0 * s;
+            fy += field_h + 8.0 * s;
 
-            // Multi-line top-aligned Nachricht textarea
+            // Rich formatting bar (Bold, Italic, Code, List, Quote)
+            let fmt_h = 22.0 * s;
+            let mut fbx = mx0 + 12.0 * s;
+            for (lbl, fmt, fw, bold) in [
+                ("B", ComposeFormat::Bold, 24.0 * s, true),
+                ("I", ComposeFormat::Italic, 24.0 * s, false),
+                ("</>", ComposeFormat::Code, 34.0 * s, false),
+                ("• Liste", ComposeFormat::List, 54.0 * s, false),
+                ("> Zitat", ComposeFormat::Quote, 54.0 * s, false),
+            ] {
+                let r = UiRect::new(fbx, fy, fw, fmt_h);
+                let hov = r.contains(mx, my);
+                canvas.fill_rounded_rect(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    4.0 * s,
+                    if hov { c_accent_soft } else { c_surface },
+                );
+                canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 4.0 * s, 1.0, c_border_soft);
+                text.draw_text(
+                    canvas,
+                    lbl,
+                    r.x as i32,
+                    r.y as i32,
+                    r.w as i32,
+                    r.h as i32,
+                    TextStyle {
+                        font_family: if fmt == ComposeFormat::Code {
+                            mono_font
+                        } else {
+                            ui_font
+                        },
+                        monospace: fmt == ComposeFormat::Code,
+                        size: 10.8 * s,
+                        bold,
+                        color: if hov { c_accent } else { c_text_sec },
+                        align: TextAlign::Center,
+                    },
+                );
+                self.hits.push((r, UiHit::ComposeFormatBtn(fmt)));
+                fbx += fw + 5.0 * s;
+            }
+            text.draw_text(
+                canvas,
+                "Ctrl+B/I/E · Markdown → HTML",
+                fbx as i32,
+                fy as i32,
+                (mx0 + mw - 12.0 * s - fbx).max(40.0) as i32,
+                fmt_h as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 9.8 * s,
+                    color: c_text_muted,
+                    align: TextAlign::Right,
+                    ..TextStyle::default()
+                },
+            );
+            fy += fmt_h + 6.0 * s;
+
+            // Multi-line top-aligned Nachricht textarea with selection highlight & click-to-caret
             let foot_h = 40.0 * s;
-            let body_box_h = (my0 + mh - foot_h - fy - 8.0 * s).max(64.0 * s);
+            let body_box_h = (my0 + mh - foot_h - fy - 8.0 * s).max(80.0 * s);
             let body_rect = UiRect::new(mx0 + 12.0 * s, fy, mw - 24.0 * s, body_box_h);
             let body_focused = input.focus == FocusTarget::ComposeBody;
             canvas.fill_rounded_rect(
@@ -1987,6 +2373,11 @@ impl MailRenderer {
                 .row
                 .saturating_sub(max_vis_lines.saturating_sub(1));
 
+            self.compose_body_rect = body_rect;
+            self.compose_first_line = first_line;
+            self.compose_line_h = line_h;
+            self.compose_pad = pad_in;
+
             if compose.body.is_empty() {
                 text.draw_text_ellipsized(
                     canvas,
@@ -2018,19 +2409,57 @@ impl MailRenderer {
                     color: c_text,
                     ..TextStyle::default()
                 };
+                let inner_w = (body_rect.w - pad_in * 2.0).max(20.0);
+                let sel_range = compose.body.selection_range();
+                let sel_color = c_accent.with_alpha(82);
+
                 for (vis_idx, line_idx) in (first_line
                     ..(first_line + max_vis_lines).min(compose.body.lines.len()))
                     .enumerate()
                 {
                     let ly = body_rect.y + pad_in + (vis_idx as f32) * line_h;
                     let line_str = &compose.body.lines[line_idx];
+
+                    // Selection highlight on this line
+                    if let Some(((r0, c0), (r1, c1))) = sel_range {
+                        if line_idx >= r0 && line_idx <= r1 {
+                            let s0 = if line_idx == r0 {
+                                c0.min(line_str.len())
+                            } else {
+                                0
+                            };
+                            let s1 = if line_idx == r1 {
+                                c1.min(line_str.len())
+                            } else {
+                                line_str.len()
+                            };
+                            let x0 = text.measure_width(&line_str[..s0], text_style);
+                            let x1 = if line_idx < r1 && s1 == line_str.len() {
+                                (text.measure_width(&line_str[..s1], text_style) + 6.0 * s)
+                                    .min(inner_w)
+                            } else {
+                                text.measure_width(&line_str[..s1], text_style).min(inner_w)
+                            };
+                            if x1 > x0 {
+                                canvas.fill_rounded_rect(
+                                    body_rect.x + pad_in + x0,
+                                    ly + 1.0 * s,
+                                    (x1 - x0).min(inner_w - x0).max(2.0),
+                                    line_h - 2.0 * s,
+                                    3.0 * s,
+                                    sel_color,
+                                );
+                            }
+                        }
+                    }
+
                     if !line_str.is_empty() {
                         text.draw_text_ellipsized(
                             canvas,
                             line_str,
                             (body_rect.x + pad_in) as i32,
                             ly as i32,
-                            (body_rect.w - pad_in * 2.0) as i32,
+                            inner_w as i32,
                             line_h as i32,
                             text_style,
                         );
@@ -3006,5 +3435,29 @@ mod tests {
             .hits
             .iter()
             .any(|(_, h)| matches!(h, UiHit::SelectMessage(_))));
+    }
+
+    #[test]
+    fn multiline_body_supports_word_jump_selection_and_bold_toggle() {
+        let mut body = MultiLineBody::new();
+        body.insert_str("Hallo Welt\nZweite Zeile");
+        assert_eq!(body.row, 1);
+
+        // Ctrl+Shift+Left selects "Zeile"
+        body.move_left(true, true);
+        assert_eq!(body.selected_text().as_deref(), Some("Zeile"));
+
+        // Bold wrap -> "**Zeile**"
+        body.apply_format(ComposeFormat::Bold);
+        assert_eq!(body.text(), "Hallo Welt\nZweite **Zeile**");
+
+        // Bold toggle again -> unwraps back to "Zeile"
+        body.apply_format(ComposeFormat::Bold);
+        assert_eq!(body.text(), "Hallo Welt\nZweite Zeile");
+
+        // Select all & replace
+        body.select_all();
+        body.insert_str("Neu");
+        assert_eq!(body.text(), "Neu");
     }
 }

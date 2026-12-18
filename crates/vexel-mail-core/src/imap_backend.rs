@@ -8,7 +8,7 @@ use std::time::Duration;
 use imap::extensions::idle::WaitOutcome;
 use imap::types::{Flag, NameAttribute};
 use lettre::message::header::ContentType;
-use lettre::message::Mailbox;
+use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message as LettreMessage, SmtpTransport, Transport};
 use native_tls::{TlsConnector, TlsStream};
@@ -20,6 +20,7 @@ use crate::config::{AccountConfig, TlsMode};
 use crate::error::{CoreError, Result};
 use crate::mime::{parse_rfc822, sanitize_filename};
 use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, ProtocolKind};
+use crate::rich_html::{has_markdown_formatting, markdown_to_email_html};
 use crate::secrets::CredentialStore;
 use crate::store::MailStore;
 
@@ -408,7 +409,6 @@ impl ImapBackend {
             .from(from_mb)
             .message_id(Some(msg_id))
             .user_agent("VEXEL Mail/0.1".into())
-            .header(ContentType::TEXT_PLAIN)
             .subject(draft.subject.trim());
 
         if draft.to.is_empty() {
@@ -426,9 +426,24 @@ impl ImapBackend {
             }
         }
 
-        let email = builder
-            .body(draft.body_text.clone())
-            .map_err(|e| CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}")))?;
+        let email = if has_markdown_formatting(&draft.body_text) {
+            let html = markdown_to_email_html(&draft.body_text);
+            builder
+                .multipart(MultiPart::alternative_plain_html(
+                    draft.body_text.clone(),
+                    html,
+                ))
+                .map_err(|e| {
+                    CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
+                })?
+        } else {
+            builder
+                .header(ContentType::TEXT_PLAIN)
+                .body(draft.body_text.clone())
+                .map_err(|e| {
+                    CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
+                })?
+        };
 
         let raw_rfc822 = email.formatted();
 
