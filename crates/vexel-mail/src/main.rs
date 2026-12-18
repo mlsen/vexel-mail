@@ -1434,18 +1434,14 @@ impl MailApp {
             self.dirty = true;
             return;
         };
-        let start_naive = NaiveDateTime::new(date, st);
-        let end_naive = NaiveDateTime::new(date, et);
-        let start_at = Local
-            .from_local_datetime(&start_naive)
-            .single()
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|| DateTime_from_utc_fallback(start_naive));
-        let end_at = Local
-            .from_local_datetime(&end_naive)
-            .single()
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|| DateTime_from_utc_fallback(end_naive));
+        if et <= st {
+            self.event_modal.error_msg = Some("Das Ende muss nach dem Beginn liegen.".into());
+            self.focus = FocusTarget::EventEnd;
+            self.dirty = true;
+            return;
+        }
+        let start_at = local_to_utc(NaiveDateTime::new(date, st));
+        let end_at = local_to_utc(NaiveDateTime::new(date, et));
 
         let attendees: Vec<String> = self
             .event_modal
@@ -2772,9 +2768,20 @@ impl MailApp {
     }
 }
 
-#[allow(non_snake_case)]
-fn DateTime_from_utc_fallback(ndt: NaiveDateTime) -> chrono::DateTime<Utc> {
-    chrono::DateTime::from_naive_utc_and_offset(ndt, Utc)
+/// Local wall-clock time → UTC, DST-safe. The old fallback treated times that are ambiguous
+/// (autumn: 02:30 exists twice) or skipped (spring: 02:30 doesn't exist) as *UTC*, i.e. one or
+/// two hours off. Ambiguous → the first occurrence; skipped → shifted past the gap.
+fn local_to_utc(ndt: NaiveDateTime) -> chrono::DateTime<Utc> {
+    use chrono::offset::LocalResult;
+    match Local.from_local_datetime(&ndt) {
+        LocalResult::Single(d) => d.with_timezone(&Utc),
+        LocalResult::Ambiguous(first, _) => first.with_timezone(&Utc),
+        LocalResult::None => Local
+            .from_local_datetime(&(ndt + chrono::Duration::hours(1)))
+            .earliest()
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|| chrono::DateTime::from_naive_utc_and_offset(ndt, Utc)),
+    }
 }
 
 fn is_repeatable_keysym(keysym: Keysym) -> bool {

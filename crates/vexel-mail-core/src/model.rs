@@ -341,13 +341,49 @@ impl CalendarEvent {
         }
     }
 
+    /// First and last calendar day (inclusive) the event occupies in local time. All-day events
+    /// are date-based (midnight-to-midnight in UTC), so they are not shifted by the local offset.
+    pub fn day_span(&self) -> (chrono::NaiveDate, chrono::NaiveDate) {
+        let last_instant = if self.end_at > self.start_at {
+            self.end_at - chrono::Duration::seconds(1)
+        } else {
+            self.start_at
+        };
+        let (first, last) = if self.is_all_day {
+            (self.start_at.date_naive(), last_instant.date_naive())
+        } else {
+            (
+                self.start_at.with_timezone(&Local).date_naive(),
+                last_instant.with_timezone(&Local).date_naive(),
+            )
+        };
+        (first, last.max(first))
+    }
+
+    /// Whether the event takes place (at least partly) on `day`: multi-day events count on
+    /// every day they span, not only on their start day.
+    pub fn covers_day(&self, day: chrono::NaiveDate) -> bool {
+        let (first, last) = self.day_span();
+        first <= day && day <= last
+    }
+
     pub fn formatted_time_range(&self) -> String {
+        let (first, last) = self.day_span();
         if self.is_all_day {
-            return "Ganztägig".into();
+            return if first == last {
+                "Ganztägig".into()
+            } else {
+                format!("Ganztägig bis {}", last.format("%d.%m."))
+            };
         }
         let s = self.start_at.with_timezone(&Local);
         let e = self.end_at.with_timezone(&Local);
-        format!("{} – {}", s.format("%H:%M"), e.format("%H:%M"))
+        if first == last {
+            format!("{} – {}", s.format("%H:%M"), e.format("%H:%M"))
+        } else {
+            // "09:00 – 11:00" for a three-day event hid the end date.
+            format!("{} – {}", s.format("%H:%M"), e.format("%d.%m. %H:%M"))
+        }
     }
 }
 
@@ -578,6 +614,32 @@ pub struct MailboxCounts {
 #[cfg(test)]
 mod subject_tests {
     use super::*;
+
+    #[test]
+    fn multi_day_and_all_day_event_spans() {
+        use chrono::{NaiveDate, TimeZone};
+        let mut ev = CalendarEvent {
+            id: "e".into(),
+            account_id: "a".into(),
+            remote_id: String::new(),
+            title: "t".into(),
+            start_at: Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap(),
+            end_at: Utc.with_ymd_and_hms(2026, 12, 22, 0, 0, 0).unwrap(),
+            location: String::new(),
+            organizer_name: String::new(),
+            organizer_email: String::new(),
+            is_all_day: true,
+            response_status: EventResponseStatus::None,
+            body_preview: String::new(),
+            meeting_url: None,
+        };
+        let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        assert_eq!(ev.day_span(), (d(20), d(21)));
+        assert!(ev.covers_day(d(21)));
+        assert!(!ev.covers_day(d(22)), "exclusive end at midnight");
+        ev.end_at = ev.start_at;
+        assert_eq!(ev.day_span(), (d(20), d(20)));
+    }
 
     #[test]
     fn reply_and_forward_prefixes_are_not_stacked() {

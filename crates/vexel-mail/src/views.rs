@@ -304,11 +304,7 @@ pub fn render_calendar_view(
             let cy = sy + (row as f32) * cell_h;
             let this_date = NaiveDate::from_ymd_opt(cal_year, cal_month, d);
             let is_today = this_date == Some(today);
-            let has_event = this_date.is_some_and(|td| {
-                events
-                    .iter()
-                    .any(|e| e.start_at.with_timezone(&Local).date_naive() == td)
-            });
+            let has_event = this_date.is_some_and(|td| events.iter().any(|e| e.covers_day(td)));
 
             if is_today {
                 canvas.fill_rounded_rect(
@@ -368,14 +364,8 @@ pub fn render_calendar_view(
         pal.ui_font,
         s,
     );
-    let today_count = events
-        .iter()
-        .filter(|e| e.start_at.with_timezone(&Local).date_naive() == today)
-        .count();
-    let upcoming_count = events
-        .iter()
-        .filter(|e| e.start_at.with_timezone(&Local).date_naive() >= today)
-        .count();
+    let today_count = events.iter().filter(|e| e.covers_day(today)).count();
+    let upcoming_count = events.iter().filter(|e| e.day_span().1 >= today).count();
     for (label, val, col) in [
         ("Heute", today_count, pal.accent),
         ("Bevorstehend", upcoming_count, pal.info),
