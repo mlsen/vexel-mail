@@ -1871,22 +1871,27 @@ impl MailRenderer {
             }
 
             let count_lbl = format!("{} Mails", input.messages.len());
-            text.draw_text(
-                canvas,
-                &count_lbl,
-                (list_x + list_w - 78.0 * s) as i32,
-                body_y as i32,
-                (70.0 * s) as i32,
-                filter_h as i32,
-                TextStyle {
-                    font_family: mono_font,
-                    monospace: true,
-                    size: 10.5 * s,
-                    color: c_text_muted,
-                    align: TextAlign::Right,
-                    ..TextStyle::default()
-                },
-            );
+            let count_style = TextStyle {
+                font_family: mono_font,
+                monospace: true,
+                size: 10.5 * s,
+                color: c_text_muted,
+                align: TextAlign::Right,
+                ..TextStyle::default()
+            };
+            // Only when it doesn't collide with the filter pills (narrow list column).
+            let count_right = list_x + list_w - 8.0 * s;
+            if count_right - text.measure_width(&count_lbl, count_style) > fx + 4.0 * s {
+                text.draw_text(
+                    canvas,
+                    &count_lbl,
+                    (count_right - 70.0 * s) as i32,
+                    body_y as i32,
+                    (70.0 * s) as i32,
+                    filter_h as i32,
+                    count_style,
+                );
+            }
 
             // ===================================================================
             // 4. RIGHT COLUMN: READER PANE
@@ -2055,13 +2060,28 @@ impl MailRenderer {
                         let mut bx = rx + 12.0 * s;
                         let by = banner_y + 46.0 * s;
                         let bh = 22.0 * s;
+                        // Narrow reader: icon-only RSVP buttons (and join) so the row stays
+                        // inside the card instead of running past its edge.
+                        let avail = body_max_w as f32 - 24.0 * s;
+                        let full_need = if inv.event_id.is_some() {
+                            3.0 * 84.0
+                        } else {
+                            0.0
+                        } + if inv.meeting_url.is_some() { 94.0 } else { 0.0 };
+                        let compact = full_need * s > avail;
+                        let join_w = if compact && (3.0 * 38.0 + 94.0) * s > avail {
+                            32.0 * s
+                        } else {
+                            94.0 * s
+                        };
                         if let Some(ref ev_id) = inv.event_id {
-                            for (lbl, st, col) in [
-                                ("✓ Zusagen", EventResponseStatus::Accepted, c_ok),
-                                ("? Vorbehalt", EventResponseStatus::Tentative, c_warn),
-                                ("✕ Ablehnen", EventResponseStatus::Declined, c_err),
+                            for (lbl, short, st, col) in [
+                                ("✓ Zusagen", "✓", EventResponseStatus::Accepted, c_ok),
+                                ("? Vorbehalt", "?", EventResponseStatus::Tentative, c_warn),
+                                ("✕ Ablehnen", "✕", EventResponseStatus::Declined, c_err),
                             ] {
-                                let bw = 78.0 * s;
+                                let lbl = if compact { short } else { lbl };
+                                let bw = if compact { 32.0 * s } else { 78.0 * s };
                                 let r = UiRect::new(bx, by, bw, bh);
                                 let active = inv.status == st;
                                 draw_subtle_button(
@@ -2083,11 +2103,15 @@ impl MailRenderer {
                             }
                         }
                         if let Some(ref url) = inv.meeting_url {
-                            let jr = UiRect::new(bx, by, 94.0 * s, bh);
+                            let jr = UiRect::new(bx, by, join_w, bh);
                             canvas.fill_rounded_rect(jr.x, jr.y, jr.w, jr.h, 4.0 * s, c_accent);
                             text.draw_text(
                                 canvas,
-                                "Beitreten ↗",
+                                if join_w < 90.0 * s {
+                                    "↗"
+                                } else {
+                                    "Beitreten ↗"
+                                },
                                 jr.x as i32,
                                 jr.y as i32,
                                 jr.w as i32,
