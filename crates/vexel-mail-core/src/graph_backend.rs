@@ -359,6 +359,20 @@ impl GraphBackend {
         let mut summary = SyncSummary::default();
 
         for gm in page.value {
+            let unread = !gm.is_read.unwrap_or(true);
+            let flagged = gm
+                .flag
+                .as_ref()
+                .is_some_and(|f| f.flag_status.eq_ignore_ascii_case("flagged"));
+            if let Some((local_id, prev_unread, prev_flagged, html_synced)) = existing.get(&gm.id) {
+                if *html_synced {
+                    if *prev_unread != unread || *prev_flagged != flagged {
+                        let _ = store.update_flags(local_id, unread, flagged);
+                        summary.updated += 1;
+                    }
+                    continue;
+                }
+            }
             let is_existing = existing.contains_key(&gm.id);
             self.store_graph_message(store, attachments_dir, folder, gm)?;
             if is_existing {
@@ -368,10 +382,14 @@ impl GraphBackend {
             }
         }
 
-        // Prime a lightweight delta link for Inbox so future background ticks use Delta Sync
-        if folder.role == FolderRole::Inbox {
+        // Prime an immediate `@odata.deltaLink` via `$deltatoken=latest` so future background
+        // ticks fetch ONLY newly arrived, modified, or deleted messages!
+        if matches!(
+            folder.role,
+            FolderRole::Inbox | FolderRole::Sent | FolderRole::Drafts | FolderRole::Archive
+        ) {
             let delta_init = format!(
-                "{GRAPH_BASE}/me/mailFolders/{}/messages/delta?$top=50&$select={}",
+                "{GRAPH_BASE}/me/mailFolders/{}/messages/delta?$deltatoken=latest&$select={}",
                 folder.remote_name, select
             );
             if let Ok(resp) =

@@ -159,8 +159,15 @@ pub fn sanitize_filename(name: &str) -> String {
 }
 
 fn make_snippet(body: &str) -> String {
+    let cleaned_storage;
+    let src = if body.trim_start().starts_with('<') && body.contains('>') {
+        cleaned_storage = html_to_reader_text(body);
+        cleaned_storage.as_str()
+    } else {
+        body
+    };
     let mut out = String::new();
-    for word in body.split_whitespace() {
+    for word in src.split_whitespace() {
         if !out.is_empty() {
             out.push(' ');
         }

@@ -2209,21 +2209,21 @@ impl MailRenderer {
                 let act_h = (23.0 * s).round();
                 let act_y = body_y + 40.0 * s;
                 let mut ax = reader_x + pad;
-                let reply_r = UiRect::new(ax, act_y, (72.0 * s).round(), act_h);
+                let reply_r = UiRect::new(ax, act_y, (68.0 * s).round(), act_h);
                 ax += reply_r.w + 4.0 * s;
-                let reply_all_r = UiRect::new(ax, act_y, (46.0 * s).round(), act_h);
+                let reply_all_r = UiRect::new(ax, act_y, (42.0 * s).round(), act_h);
                 ax += reply_all_r.w + 4.0 * s;
-                let fwd_r = UiRect::new(ax, act_y, (58.0 * s).round(), act_h);
+                let fwd_r = UiRect::new(ax, act_y, (54.0 * s).round(), act_h);
                 ax += fwd_r.w + 4.0 * s;
-                let star_r = UiRect::new(ax, act_y, (26.0 * s).round(), act_h);
+                let star_r = UiRect::new(ax, act_y, (24.0 * s).round(), act_h);
                 ax += star_r.w + 4.0 * s;
-                let unread_r = UiRect::new(ax, act_y, (68.0 * s).round(), act_h);
+                let unread_r = UiRect::new(ax, act_y, (64.0 * s).round(), act_h);
                 ax += unread_r.w + 4.0 * s;
-                let arch_r = UiRect::new(ax, act_y, (50.0 * s).round(), act_h);
+                let arch_r = UiRect::new(ax, act_y, (46.0 * s).round(), act_h);
                 ax += arch_r.w + 4.0 * s;
-                let move_r = UiRect::new(ax, act_y, (64.0 * s).round(), act_h);
+                let move_r = UiRect::new(ax, act_y, (60.0 * s).round(), act_h);
                 ax += move_r.w + 4.0 * s;
-                let del_r = UiRect::new(ax, act_y, (56.0 * s).round(), act_h);
+                let del_r = UiRect::new(ax, act_y, (52.0 * s).round(), act_h);
 
                 draw_subtle_button(
                     canvas,
