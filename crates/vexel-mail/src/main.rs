@@ -626,6 +626,8 @@ struct MailApp {
     selected_idx: usize,
     /// Drafts whose sending failed, waiting to be reopened in compose.
     failed_drafts: std::collections::VecDeque<Box<OutgoingDraft>>,
+    /// First Esc in a non-empty compose arms discarding, the second one discards.
+    compose_discard_armed: bool,
     events: Vec<CalendarEvent>,
     selected_event_id: Option<String>,
     cal_year: i32,
@@ -778,6 +780,29 @@ impl MailApp {
             .iter()
             .find(|a| a.id == account_id)
             .and_then(|a| a.signature.clone())
+    }
+
+    fn close_compose(&mut self) {
+        self.compose.open = false;
+        self.compose_discard_armed = false;
+        self.focus = FocusTarget::None;
+        self.dirty = true;
+    }
+
+    /// Esc / ✕: a stray Esc must not throw away a half-written mail, so a compose window with
+    /// content needs a second Esc (the explicit "Verwerfen" button closes immediately).
+    fn request_close_compose(&mut self) {
+        let has_content = !self.compose.to.text().trim().is_empty()
+            || !self.compose.cc.text().trim().is_empty()
+            || !self.compose.subject.text().trim().is_empty()
+            || !self.compose.attachments.is_empty()
+            || !self.compose.body.text().trim().is_empty();
+        if has_content && !self.compose_discard_armed {
+            self.compose_discard_armed = true;
+            self.set_status("Entwurf verwerfen? Esc erneut drücken – oder weiterschreiben");
+            return;
+        }
+        self.close_compose();
     }
 
     fn open_mailto_intent(&mut self, intent: &vexel_mail_core::MailtoIntent) {
@@ -1776,11 +1801,8 @@ impl MailApp {
                 self.dirty = true;
             }
             UiHit::QuickReplySend => self.send_quick_reply(),
-            UiHit::ComposeClose | UiHit::ComposeDiscard => {
-                self.compose.open = false;
-                self.focus = FocusTarget::None;
-                self.dirty = true;
-            }
+            UiHit::ComposeDiscard => self.close_compose(),
+            UiHit::ComposeClose => self.request_close_compose(),
             UiHit::ComposeFieldTo => {
                 self.focus = FocusTarget::ComposeTo;
                 self.dirty = true;
@@ -2525,11 +2547,10 @@ impl MailApp {
         // Compose modal keyboard handling
         if self.compose.open {
             if keysym == Keysym::Escape {
-                self.compose.open = false;
-                self.focus = FocusTarget::None;
-                self.dirty = true;
+                self.request_close_compose();
                 return;
             }
+            self.compose_discard_armed = false;
             if keysym == Keysym::Tab || keysym == Keysym::ISO_Left_Tab {
                 let backwards = shift || keysym == Keysym::ISO_Left_Tab;
                 self.focus = if backwards {
@@ -2606,10 +2627,7 @@ impl MailApp {
                         _ => FocusTarget::ComposeBody,
                     };
                 }
-                TextInputEvent::Cancelled => {
-                    self.compose.open = false;
-                    self.focus = FocusTarget::None;
-                }
+                TextInputEvent::Cancelled => self.request_close_compose(),
                 TextInputEvent::Changed | TextInputEvent::Moved | TextInputEvent::Ignored => {}
             }
             self.dirty = true;
@@ -3231,6 +3249,7 @@ fn main() {
         selected_message: None,
         selected_idx: 0,
         failed_drafts: Default::default(),
+        compose_discard_armed: false,
         events: Vec::new(),
         selected_event_id: None,
         cal_year: today_now.year(),
