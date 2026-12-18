@@ -169,6 +169,31 @@ impl MailStore {
         let _ = self
             .conn
             .execute("ALTER TABLE folders ADD COLUMN uid_validity INTEGER", []);
+        // Without it every list query (attachment count subquery), every upsert and every
+        // cascade delete scanned the whole attachments table.
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id)",
+            [],
+        )?;
+        // `messages_fts.message_id` is UNINDEXED, so deleting FTS rows by it scanned the whole
+        // FTS table on every upsert/delete (quadratic initial sync). Remember each message's FTS
+        // rowid instead; existing databases get their FTS table rebuilt once.
+        if self
+            .conn
+            .execute("ALTER TABLE messages ADD COLUMN fts_rowid INTEGER", [])
+            .is_ok()
+        {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(
+                r#"
+                DELETE FROM messages_fts;
+                INSERT INTO messages_fts (rowid, message_id, sender_name, sender_email, subject, body_text)
+                    SELECT rowid, id, sender_name, sender_email, subject, body_text FROM messages;
+                UPDATE messages SET fts_rowid = rowid;
+                "#,
+            )?;
+            tx.commit()?;
+        }
 
         Ok(())
     }
@@ -198,12 +223,13 @@ impl MailStore {
     }
 
     pub fn remove_account(&self, account_id: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT fts_rowid FROM messages WHERE account_id = ?1)",
             params![account_id],
         )?;
-        self.conn
-            .execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -369,12 +395,13 @@ impl MailStore {
     }
 
     pub fn delete_message(&self, message_id: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM messages_fts WHERE message_id = ?1",
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE rowid = (SELECT fts_rowid FROM messages WHERE id = ?1)",
             params![message_id],
         )?;
-        self.conn
-            .execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -429,7 +456,7 @@ impl MailStore {
     pub fn clear_folder_messages(&self, folder_id: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT fts_rowid FROM messages WHERE folder_id = ?1)",
             params![folder_id],
         )?;
         tx.execute(
@@ -472,7 +499,9 @@ impl MailStore {
         let recipients_json = serde_json::to_string(&msg.recipients)?;
         let invite_json = msg.invite.as_ref().map(serde_json::to_string).transpose()?;
 
-        self.conn.execute(
+        // One transaction: faster, and a crash can't leave FTS/attachments half-updated.
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             r#"
             INSERT INTO messages (
                 id, account_id, folder_id, remote_uid, sender_name, sender_email,
@@ -493,7 +522,8 @@ impl MailStore {
                 received_at = excluded.received_at,
                 unread = excluded.unread,
                 flagged = excluded.flagged,
-                invite_json = excluded.invite_json
+                -- A sync that could not fetch the invite must not erase a known one.
+                invite_json = COALESCE(excluded.invite_json, invite_json)
             "#,
             params![
                 msg.id,
@@ -514,12 +544,12 @@ impl MailStore {
             ],
         )?;
 
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM attachments WHERE message_id = ?1",
             params![msg.id],
         )?;
         for att in &msg.attachments {
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO attachments (id, message_id, filename, mime_type, size_bytes, local_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     att.id,
@@ -532,14 +562,20 @@ impl MailStore {
             )?;
         }
 
-        self.conn.execute(
-            "DELETE FROM messages_fts WHERE message_id = ?1",
+        tx.execute(
+            "DELETE FROM messages_fts WHERE rowid = (SELECT fts_rowid FROM messages WHERE id = ?1)",
             params![msg.id],
         )?;
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO messages_fts (message_id, sender_name, sender_email, subject, body_text) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![msg.id, msg.sender_name, msg.sender_email, msg.subject, msg.body_text],
         )?;
+        let fts_rowid = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE messages SET fts_rowid = ?1 WHERE id = ?2",
+            params![fts_rowid, msg.id],
+        )?;
+        tx.commit()?;
 
         Ok(())
     }
@@ -991,7 +1027,7 @@ impl MailStore {
         };
 
         self.conn.execute(
-            "UPDATE messages SET folder_id = ?1, unread = 0 WHERE id = ?2",
+            "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
             params![target_folder, message_id],
         )?;
         Ok(())
@@ -1131,11 +1167,14 @@ impl MailStore {
                    organizer_name, organizer_email, is_all_day, response_status,
                    body_preview, meeting_url
             FROM events
+            WHERE end_at >= ?1
             ORDER BY start_at ASC
-            LIMIT 300
             "#,
         )?;
-        let rows = stmt.query_map([], |row| {
+        // Recent + upcoming events; the old `LIMIT 300` returned the 300 *oldest* ones, so
+        // upcoming events disappeared once enough history had piled up.
+        let since = (Utc::now() - chrono::Duration::days(31)).to_rfc3339();
+        let rows = stmt.query_map(params![since], |row| {
             let start_s: String = row.get(4)?;
             let end_s: String = row.get(5)?;
             let status_s: String = row.get(10)?;
@@ -1159,17 +1198,20 @@ impl MailStore {
                 meeting_url: row.get(12)?,
             })
         })?;
-        let needle = search.trim().to_ascii_lowercase();
+        let needle = search.trim().to_lowercase();
         let mut out = Vec::new();
         for r in rows {
             let ev = r?;
             if needle.is_empty()
-                || ev.title.to_ascii_lowercase().contains(&needle)
-                || ev.location.to_ascii_lowercase().contains(&needle)
-                || ev.organizer_name.to_ascii_lowercase().contains(&needle)
-                || ev.body_preview.to_ascii_lowercase().contains(&needle)
+                || ev.title.to_lowercase().contains(&needle)
+                || ev.location.to_lowercase().contains(&needle)
+                || ev.organizer_name.to_lowercase().contains(&needle)
+                || ev.body_preview.to_lowercase().contains(&needle)
             {
                 out.push(ev);
+                if out.len() >= 1000 {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -1237,7 +1279,6 @@ impl MailStore {
                 CASE source WHEN 'graph' THEN 0 WHEN 'local' THEN 1 ELSE 2 END,
                 LOWER(display_name),
                 LOWER(email)
-            LIMIT 400
             "#,
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1255,17 +1296,22 @@ impl MailStore {
                 source: ContactSource::from_db_str(&src_s),
             })
         })?;
-        let needle = query.trim().to_ascii_lowercase();
+        // Filter first, then cap: limiting in SQL before filtering made contacts beyond the
+        // first 400 unfindable by search and autocomplete.
+        let needle = query.trim().to_lowercase();
         let mut out = Vec::new();
         for r in rows {
             let ct = r?;
             if needle.is_empty()
-                || ct.display_name.to_ascii_lowercase().contains(&needle)
-                || ct.email.to_ascii_lowercase().contains(&needle)
-                || ct.company.to_ascii_lowercase().contains(&needle)
-                || ct.phone.to_ascii_lowercase().contains(&needle)
+                || ct.display_name.to_lowercase().contains(&needle)
+                || ct.email.to_lowercase().contains(&needle)
+                || ct.company.to_lowercase().contains(&needle)
+                || ct.phone.to_lowercase().contains(&needle)
             {
                 out.push(ct);
+                if out.len() >= 2000 {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -1282,15 +1328,19 @@ impl MailStore {
     pub fn harvest_contacts_from_messages(&self) -> Result<usize> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT DISTINCT account_id, sender_name, sender_email
-            FROM messages
-            WHERE sender_email LIKE '%@%'
-              AND LOWER(sender_email) NOT LIKE 'noreply%'
-              AND LOWER(sender_email) NOT LIKE 'no-reply%'
-              AND LOWER(sender_email) NOT LIKE 'do-not-reply%'
-              AND LOWER(sender_email) NOT LIKE 'donotreply%'
-              AND LOWER(sender_email) NOT LIKE 'mailer-daemon%'
-            ORDER BY received_at DESC
+            SELECT DISTINCT m.account_id, m.sender_name, m.sender_email
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            WHERE m.sender_email LIKE '%@%'
+              -- No spammers, and not ourselves (Sent/Drafts are written by the user).
+              AND f.role NOT IN ('spam', 'trash', 'sent', 'drafts')
+              AND LOWER(m.sender_email) NOT IN (SELECT LOWER(email) FROM accounts)
+              AND LOWER(m.sender_email) NOT LIKE 'noreply%'
+              AND LOWER(m.sender_email) NOT LIKE 'no-reply%'
+              AND LOWER(m.sender_email) NOT LIKE 'do-not-reply%'
+              AND LOWER(m.sender_email) NOT LIKE 'donotreply%'
+              AND LOWER(m.sender_email) NOT LIKE 'mailer-daemon%'
+            ORDER BY m.received_at DESC
             LIMIT 200
             "#,
         )?;
@@ -1308,7 +1358,7 @@ impl MailStore {
             let exists: bool = self
                 .conn
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM contacts WHERE LOWER(email) = ?1)",
+                    "SELECT EXISTS(SELECT 1 FROM contacts WHERE email = ?1 COLLATE NOCASE)",
                     params![clean_email],
                     |r| r.get::<_, i32>(0),
                 )
@@ -1444,7 +1494,9 @@ fn build_fts_query(raw: &str) -> Option<String> {
                 .chars()
                 .filter(|c| c.is_alphanumeric() || matches!(c, '@' | '.' | '-' | '_'))
                 .collect();
-            if clean.is_empty() {
+            // A token without letters/digits ("-", "…") tokenizes to nothing in FTS5 and
+            // would make the whole AND query match nothing.
+            if !clean.chars().any(char::is_alphanumeric) {
                 None
             } else {
                 Some(format!("\"{clean}\"*"))
@@ -1462,6 +1514,47 @@ fn build_fts_query(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::backend::seed_demo_data_if_empty;
+
+    #[test]
+    fn fts_rows_follow_upserts_and_deletes() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+        let all = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+            .unwrap();
+        let (msg, _) = all.first().cloned().unwrap();
+        let mut full = store.get_message(&msg.id).unwrap().unwrap();
+        full.subject = "Zebrastreifen Quartalsbericht".into();
+        store.upsert_message(&full).unwrap();
+        store.upsert_message(&full).unwrap();
+        let fts_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages_fts", [], |r| r.get(0))
+            .unwrap();
+        let msg_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_rows, msg_rows, "one FTS row per message");
+
+        let hits = |q: &str| {
+            store
+                .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, q)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(hits("Zebrastreifen"), 1);
+        // A punctuation-only token must not turn the AND query into "match nothing".
+        assert_eq!(hits("Zebrastreifen - Quartalsbericht"), 1);
+
+        store.delete_message(&full.id).unwrap();
+        assert_eq!(hits("Zebrastreifen"), 0);
+        let fts_rows_after: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_rows_after, msg_rows - 1);
+    }
 
     #[test]
     fn seeds_demo_and_queries_unified_inbox() {
