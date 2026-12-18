@@ -2234,157 +2234,85 @@ impl MailRenderer {
                     },
                 );
 
-                // Row 2: Action buttons bar (Antworten, Allen, Weiterl., Stern, Ungelesen, Archiv, Ordner, Löschen)
+                // Row 2: Action buttons bar (Antworten, Allen, Weiterl., Stern, Ungelesen, Archiv,
+                // Ordner, Löschen). In a narrow reader the buttons that don't fit are left out by
+                // priority (all stay reachable via shortcuts) instead of running off the edge.
                 let act_h = (23.0 * s).round();
                 let act_y = body_y + 40.0 * s;
+                let gap = 4.0 * s;
+                // (label, width, priority: lower = kept longer, hit, label color, font size)
+                let actions: [(&str, f32, u8, UiHit, Color, f32); 8] = [
+                    ("Antworten", 68.0, 0, UiHit::ReplyBtn, c_text, 10.8),
+                    ("Allen", 42.0, 5, UiHit::ReplyAllBtn, c_text_sec, 10.6),
+                    ("Weiterl.", 54.0, 4, UiHit::ForwardBtn, c_text_sec, 10.6),
+                    (
+                        if msg.flagged { "★" } else { "☆" },
+                        24.0,
+                        3,
+                        UiHit::FlagBtn,
+                        if msg.flagged { c_warn } else { c_text_sec },
+                        12.2,
+                    ),
+                    (
+                        if msg.unread { "Gelesen" } else { "Ungelesen" },
+                        64.0,
+                        6,
+                        UiHit::ToggleUnreadBtn,
+                        c_text_sec,
+                        10.5,
+                    ),
+                    ("Archiv", 46.0, 1, UiHit::ArchiveBtn, c_text_sec, 10.5),
+                    ("Ordner ▾", 60.0, 7, UiHit::MoveBtn, c_text_sec, 10.5),
+                    ("Löschen", 52.0, 2, UiHit::DeleteBtn, c_text_sec, 10.5),
+                ];
+                let avail_w = reader_w - pad * 2.0;
+                let mut by_priority: Vec<usize> = (0..actions.len()).collect();
+                by_priority.sort_by_key(|&i| actions[i].2);
+                let mut shown = [false; 8];
+                let mut used_w = 0.0;
+                for i in by_priority {
+                    let w = (actions[i].1 * s).round() + gap;
+                    if used_w + w - gap <= avail_w {
+                        used_w += w;
+                        shown[i] = true;
+                    }
+                }
                 let mut ax = reader_x + pad;
-                let reply_r = UiRect::new(ax, act_y, (68.0 * s).round(), act_h);
-                ax += reply_r.w + 4.0 * s;
-                let reply_all_r = UiRect::new(ax, act_y, (42.0 * s).round(), act_h);
-                ax += reply_all_r.w + 4.0 * s;
-                let fwd_r = UiRect::new(ax, act_y, (54.0 * s).round(), act_h);
-                ax += fwd_r.w + 4.0 * s;
-                let star_r = UiRect::new(ax, act_y, (24.0 * s).round(), act_h);
-                ax += star_r.w + 4.0 * s;
-                let unread_r = UiRect::new(ax, act_y, (64.0 * s).round(), act_h);
-                ax += unread_r.w + 4.0 * s;
-                let arch_r = UiRect::new(ax, act_y, (46.0 * s).round(), act_h);
-                ax += arch_r.w + 4.0 * s;
-                let move_r = UiRect::new(ax, act_y, (60.0 * s).round(), act_h);
-                ax += move_r.w + 4.0 * s;
-                let del_r = UiRect::new(ax, act_y, (52.0 * s).round(), act_h);
-
-                draw_subtle_button(
-                    canvas,
-                    text,
-                    reply_r,
-                    "Antworten",
-                    reply_r.contains(mx, my),
-                    c_surface,
-                    c_hover,
-                    c_border_soft,
-                    c_text,
-                    ui_font,
-                    10.8 * s,
-                    s,
-                );
-                draw_subtle_button(
-                    canvas,
-                    text,
-                    reply_all_r,
-                    "Allen",
-                    reply_all_r.contains(mx, my),
-                    c_surface,
-                    c_hover,
-                    c_border_soft,
-                    c_text_sec,
-                    ui_font,
-                    10.6 * s,
-                    s,
-                );
-                draw_subtle_button(
-                    canvas,
-                    text,
-                    fwd_r,
-                    "Weiterl.",
-                    fwd_r.contains(mx, my),
-                    c_surface,
-                    c_hover,
-                    c_border_soft,
-                    c_text_sec,
-                    ui_font,
-                    10.6 * s,
-                    s,
-                );
-                draw_subtle_button(
-                    canvas,
-                    text,
-                    star_r,
-                    if msg.flagged { "★" } else { "☆" },
-                    star_r.contains(mx, my),
-                    c_surface,
-                    c_hover,
-                    c_border_soft,
-                    if msg.flagged { c_warn } else { c_text_sec },
-                    ui_font,
-                    12.2 * s,
-                    s,
-                );
-                draw_subtle_button(
-                    canvas,
-                    text,
-                    unread_r,
-                    if msg.unread { "Gelesen" } else { "Ungelesen" },
-                    unread_r.contains(mx, my),
-                    c_surface,
-                    c_hover,
-                    c_border_soft,
-                    c_text_sec,
-                    ui_font,
-                    10.5 * s,
-                    s,
-                );
-                draw_subtle_button(
-                    canvas,
-                    text,
-                    arch_r,
-                    "Archiv",
-                    arch_r.contains(mx, my),
-                    c_surface,
-                    c_hover,
-                    c_border_soft,
-                    c_text_sec,
-                    ui_font,
-                    10.5 * s,
-                    s,
-                );
-                draw_subtle_button(
-                    canvas,
-                    text,
-                    move_r,
-                    "Ordner ▾",
-                    move_r.contains(mx, my),
-                    c_surface,
-                    c_hover,
-                    c_border_soft,
-                    c_text_sec,
-                    ui_font,
-                    10.5 * s,
-                    s,
-                );
-                draw_subtle_button(
-                    canvas,
-                    text,
-                    del_r,
-                    "Löschen",
-                    del_r.contains(mx, my),
-                    c_surface,
-                    c_err.with_alpha(36),
-                    c_border_soft,
-                    if del_r.contains(mx, my) {
-                        c_err
-                    } else {
-                        c_text_sec
-                    },
-                    ui_font,
-                    10.5 * s,
-                    s,
-                );
-
-                self.hits.push((reply_r, UiHit::ReplyBtn));
-                self.hits.push((reply_all_r, UiHit::ReplyAllBtn));
-                self.hits.push((fwd_r, UiHit::ForwardBtn));
-                self.hits.push((star_r, UiHit::FlagBtn));
-                self.hits.push((unread_r, UiHit::ToggleUnreadBtn));
-                self.hits.push((arch_r, UiHit::ArchiveBtn));
-                self.hits.push((move_r, UiHit::MoveBtn));
-                self.hits.push((del_r, UiHit::DeleteBtn));
+                for (i, (label, w, _, hit, fg, size)) in actions.iter().enumerate() {
+                    if !shown[i] {
+                        continue;
+                    }
+                    let r = UiRect::new(ax, act_y, (w * s).round(), act_h);
+                    ax += r.w + gap;
+                    let hovered = r.contains(mx, my);
+                    let is_delete = matches!(hit, UiHit::DeleteBtn);
+                    draw_subtle_button(
+                        canvas,
+                        text,
+                        r,
+                        label,
+                        hovered,
+                        c_surface,
+                        if is_delete {
+                            c_err.with_alpha(36)
+                        } else {
+                            c_hover
+                        },
+                        c_border_soft,
+                        if is_delete && hovered { c_err } else { *fg },
+                        ui_font,
+                        size * s,
+                        s,
+                    );
+                    self.hits.push((r, hit.clone()));
+                }
+                let actions_end_x = ax - gap;
 
                 if msg.body_html.is_some() {
                     let html_w = (72.0 * s).round();
                     let html_r =
                         UiRect::new(reader_x + reader_w - pad - html_w, act_y, html_w, act_h);
-                    if html_r.x > del_r.x + del_r.w + 6.0 * s {
+                    if html_r.x > actions_end_x + 6.0 * s {
                         draw_subtle_button(
                             canvas,
                             text,

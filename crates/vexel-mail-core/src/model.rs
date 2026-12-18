@@ -200,10 +200,12 @@ pub struct Message {
 
 impl Message {
     pub fn sender_initials(&self) -> String {
+        // Only words that start with a letter/digit: "IT-Betrieb (On-Prem)" → "IO", not "I(";
+        // quoted names ("'Max Mustermann'") skip the quote.
         let mut chars = self
             .sender_name
             .split_whitespace()
-            .filter_map(|w| w.chars().next())
+            .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
             .take(2)
             .collect::<String>()
             .to_uppercase();
@@ -211,9 +213,13 @@ impl Message {
             chars = self
                 .sender_email
                 .chars()
+                .filter(|c| c.is_alphanumeric())
                 .take(2)
                 .collect::<String>()
                 .to_uppercase();
+        }
+        if chars.is_empty() {
+            chars.push('?');
         }
         chars
     }
