@@ -72,6 +72,8 @@ impl MailStore {
                 subject TEXT NOT NULL,
                 snippet TEXT NOT NULL,
                 body_text TEXT NOT NULL,
+                body_html TEXT,
+                html_synced INTEGER NOT NULL DEFAULT 0,
                 received_at TEXT NOT NULL,
                 unread INTEGER NOT NULL DEFAULT 1,
                 flagged INTEGER NOT NULL DEFAULT 0,
@@ -106,7 +108,7 @@ impl MailStore {
             "#,
         )?;
 
-        // Idempotent column migrations for existing M1 databases
+        // Idempotent column migrations for existing databases
         let _ = self.conn.execute(
             "ALTER TABLE folders ADD COLUMN remote_name TEXT NOT NULL DEFAULT ''",
             [],
@@ -114,6 +116,13 @@ impl MailStore {
         let _ = self
             .conn
             .execute("ALTER TABLE attachments ADD COLUMN local_path TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE messages ADD COLUMN body_html TEXT", []);
+        let _ = self.conn.execute(
+            "ALTER TABLE messages ADD COLUMN html_synced INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         Ok(())
     }
@@ -277,15 +286,16 @@ impl MailStore {
             .map_err(Into::into)
     }
 
-    /// Returns `remote_uid -> (message_id, unread, flagged)` for a folder so incremental sync
-    /// skips already-cached bodies and only refreshes changed flags.
+    /// Returns `remote_uid -> (message_id, unread, flagged, html_synced)` for a folder so
+    /// incremental sync skips already-cached bodies, refreshes changed flags, and one-time
+    /// backfills `body_html` for messages cached prior to Rich-HTML support.
     pub fn existing_remote_uids(
         &self,
         account_id: &str,
         folder_id: &str,
-    ) -> Result<HashMap<String, (String, bool, bool)>> {
+    ) -> Result<HashMap<String, (String, bool, bool, bool)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT remote_uid, id, unread, flagged FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+            "SELECT remote_uid, id, unread, flagged, html_synced FROM messages WHERE account_id = ?1 AND folder_id = ?2",
         )?;
         let rows = stmt.query_map(params![account_id, folder_id], |row| {
             Ok((
@@ -293,12 +303,13 @@ impl MailStore {
                 row.get::<_, String>(1)?,
                 row.get::<_, i32>(2)? != 0,
                 row.get::<_, i32>(3)? != 0,
+                row.get::<_, i32>(4)? != 0,
             ))
         })?;
         let mut map = HashMap::new();
         for r in rows {
-            let (uid, id, unread, flagged) = r?;
-            map.insert(uid, (id, unread, flagged));
+            let (uid, id, unread, flagged, html_synced) = r?;
+            map.insert(uid, (id, unread, flagged, html_synced));
         }
         Ok(map)
     }
@@ -319,9 +330,10 @@ impl MailStore {
             r#"
             INSERT INTO messages (
                 id, account_id, folder_id, remote_uid, sender_name, sender_email,
-                recipients_json, subject, snippet, body_text, received_at, unread, flagged, invite_json
+                recipients_json, subject, snippet, body_text, body_html, html_synced,
+                received_at, unread, flagged, invite_json
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15)
             ON CONFLICT(id) DO UPDATE SET
                 folder_id = excluded.folder_id,
                 sender_name = excluded.sender_name,
@@ -330,6 +342,8 @@ impl MailStore {
                 subject = excluded.subject,
                 snippet = excluded.snippet,
                 body_text = excluded.body_text,
+                body_html = excluded.body_html,
+                html_synced = 1,
                 received_at = excluded.received_at,
                 unread = excluded.unread,
                 flagged = excluded.flagged,
@@ -346,6 +360,7 @@ impl MailStore {
                 msg.subject,
                 msg.snippet,
                 msg.body_text,
+                msg.body_html,
                 msg.received_at.to_rfc3339(),
                 i32::from(msg.unread),
                 i32::from(msg.flagged),
@@ -391,7 +406,7 @@ impl MailStore {
                 SELECT
                     m.id, m.account_id, a.protocol, m.folder_id, f.role, m.remote_uid,
                     m.sender_name, m.sender_email, m.recipients_json, m.subject,
-                    m.snippet, m.body_text, m.received_at, m.unread, m.flagged, m.invite_json
+                    m.snippet, m.body_text, m.body_html, m.received_at, m.unread, m.flagged, m.invite_json
                 FROM messages m
                 JOIN accounts a ON a.id = m.account_id
                 JOIN folders f ON f.id = m.folder_id
@@ -412,10 +427,11 @@ impl MailStore {
                         row.get::<_, String>(9)?,
                         row.get::<_, String>(10)?,
                         row.get::<_, String>(11)?,
-                        row.get::<_, String>(12)?,
-                        row.get::<_, i32>(13)?,
+                        row.get::<_, Option<String>>(12)?,
+                        row.get::<_, String>(13)?,
                         row.get::<_, i32>(14)?,
-                        row.get::<_, Option<String>>(15)?,
+                        row.get::<_, i32>(15)?,
+                        row.get::<_, Option<String>>(16)?,
                     ))
                 },
             )
@@ -434,6 +450,7 @@ impl MailStore {
             subject,
             snippet,
             body_text,
+            body_html,
             received_s,
             unread_i,
             flagged_i,
@@ -465,6 +482,7 @@ impl MailStore {
             subject,
             snippet,
             body_text,
+            body_html,
             received_at,
             unread: unread_i != 0,
             flagged: flagged_i != 0,
@@ -575,6 +593,7 @@ impl MailStore {
                     subject: row.get(8)?,
                     snippet: row.get(9)?,
                     body_text: String::new(),
+                    body_html: None,
                     received_at,
                     unread: row.get::<_, i32>(11)? != 0,
                     flagged: row.get::<_, i32>(12)? != 0,
@@ -734,6 +753,7 @@ impl MailStore {
                 subject,
                 snippet,
                 body_text,
+                body_html: None,
                 received_at,
                 unread: unread_i != 0,
                 flagged: flagged_i != 0,
@@ -880,6 +900,7 @@ impl MailStore {
             },
             snippet,
             body_text: draft.body_text.clone(),
+            body_html: None,
             received_at: Utc::now(),
             unread: false,
             flagged: false,

@@ -1,0 +1,962 @@
+//! Structured Rich-HTML & Rich-Plaintext block parser for the native `vexel-ui` reader.
+//!
+//! Converts real-world HTML emails (newsletters, invoices, reply threads, notifications)
+//! into clean, lightweight `RichBlock` elements while stripping `<style>`, `<script>`,
+//! hidden preheader spam (`display:none`), and zero-width padding characters.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RichBlock {
+    Heading { level: u8, text: String },
+    Paragraph { text: String, bold: bool },
+    Quote { depth: u8, text: String },
+    ListItem { text: String },
+    Code { text: String },
+    Link { label: String, url: String },
+    TableRow { cells: Vec<String> },
+    Divider,
+}
+
+const MAX_HTML_INPUT_BYTES: usize = 196_608;
+const MAX_BLOCKS: usize = 220;
+const MAX_CHUNK_BYTES: usize = 620;
+
+/// Builds rich reader blocks from a message's optional HTML body (preferred) or plain-text fallback.
+pub fn parse_message_blocks(body_html: Option<&str>, body_text: &str) -> Vec<RichBlock> {
+    if let Some(html) = body_html.filter(|h| !h.trim().is_empty()) {
+        let blocks = parse_html_blocks(html);
+        if !blocks.is_empty() {
+            return blocks;
+        }
+    }
+    parse_plain_blocks(body_text)
+}
+
+/// Parses an HTML email into clean structured `RichBlock`s.
+pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
+    let html = truncate_utf8(raw_html, MAX_HTML_INPUT_BYTES);
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+
+    let mut out: Vec<RichBlock> = Vec::new();
+    let mut cur_text = String::new();
+
+    // Active tag state stacks
+    let mut skip_tag: Option<(String, usize)> = None; // (tag_name, nesting)
+    let mut heading_level: Option<u8> = None;
+    let mut quote_depth: u8 = 0;
+    let mut in_li = false;
+    let mut in_pre = false;
+    let mut bold_depth: usize = 0;
+    let mut para_has_non_bold = false;
+    let mut para_has_bold = false;
+
+    // Active anchor `<a href="...">label</a>`
+    let mut active_link_url: Option<String> = None;
+    let mut active_link_label = String::new();
+    let mut pending_links: Vec<(String, String)> = Vec::new();
+
+    // Table row accumulator (only emitted as TableRow when 2..=4 concise cells exist)
+    let mut in_tr = false;
+    let mut in_td = false;
+    let mut tr_cells: Vec<String> = Vec::new();
+    let mut td_buf = String::new();
+
+    let flush_current = |out: &mut Vec<RichBlock>,
+                         cur_text: &mut String,
+                         pending_links: &mut Vec<(String, String)>,
+                         heading_level: Option<u8>,
+                         quote_depth: u8,
+                         in_li: bool,
+                         in_pre: bool,
+                         para_all_bold: bool| {
+        if out.len() >= MAX_BLOCKS {
+            cur_text.clear();
+            pending_links.clear();
+            return;
+        }
+        let cleaned = if in_pre {
+            clean_pre_text(cur_text)
+        } else {
+            clean_inline_text(cur_text)
+        };
+        cur_text.clear();
+
+        if !cleaned.is_empty() {
+            if in_pre {
+                for chunk in split_chunks(&cleaned, MAX_CHUNK_BYTES) {
+                    push_block(out, RichBlock::Code { text: chunk });
+                }
+            } else if let Some(lvl) = heading_level {
+                push_block(
+                    out,
+                    RichBlock::Heading {
+                        level: lvl,
+                        text: cleaned,
+                    },
+                );
+            } else if quote_depth > 0 {
+                for chunk in split_chunks(&cleaned, MAX_CHUNK_BYTES) {
+                    push_block(
+                        out,
+                        RichBlock::Quote {
+                            depth: quote_depth.min(3),
+                            text: chunk,
+                        },
+                    );
+                }
+            } else if in_li {
+                for chunk in split_chunks(&cleaned, MAX_CHUNK_BYTES) {
+                    push_block(out, RichBlock::ListItem { text: chunk });
+                }
+            } else {
+                // If the entire paragraph is simply the label of a single link, emit only the Link block
+                let single_link_match =
+                    pending_links.len() == 1 && clean_inline_text(&pending_links[0].0) == cleaned;
+                if !single_link_match {
+                    for chunk in split_chunks(&cleaned, MAX_CHUNK_BYTES) {
+                        push_block(
+                            out,
+                            RichBlock::Paragraph {
+                                text: chunk,
+                                bold: para_all_bold,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        for (label, url) in pending_links.drain(..) {
+            let lbl = clean_inline_text(&label);
+            let display = if lbl.is_empty() {
+                shorten_url_label(&url)
+            } else {
+                lbl
+            };
+            push_block(
+                out,
+                RichBlock::Link {
+                    label: display,
+                    url,
+                },
+            );
+        }
+    };
+
+    while i < bytes.len() && out.len() < MAX_BLOCKS {
+        if bytes[i] == b'<' {
+            // HTML comment
+            if html[i..].starts_with("<!--") {
+                if let Some(end) = html[i + 4..].find("-->") {
+                    i += 4 + end + 3;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(rel_end) = html[i..].find('>') {
+                let raw_tag = html[i + 1..i + rel_end].trim();
+                let is_closing = raw_tag.starts_with('/');
+                let is_self_closing = raw_tag.ends_with('/');
+                let tag_body = raw_tag.trim_start_matches('/').trim_end_matches('/').trim();
+                let name = tag_body
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let attrs = tag_body.get(name.len()..).unwrap_or("").trim();
+
+                if let Some((ref sk_name, ref mut depth)) = skip_tag {
+                    if is_closing && name == *sk_name {
+                        *depth = depth.saturating_sub(1);
+                        if *depth == 0 {
+                            skip_tag = None;
+                        }
+                    } else if !is_closing && !is_self_closing && name == *sk_name {
+                        *depth += 1;
+                    }
+                    i += rel_end + 1;
+                    continue;
+                }
+
+                // Skip invisible / non-content containers
+                if !is_closing
+                    && !is_self_closing
+                    && (matches!(
+                        name.as_str(),
+                        "style" | "script" | "head" | "noscript" | "svg" | "title"
+                    ) || has_hidden_style(attrs))
+                {
+                    skip_tag = Some((name, 1));
+                    i += rel_end + 1;
+                    continue;
+                }
+
+                match name.as_str() {
+                    "br" => {
+                        if in_td {
+                            td_buf.push(' ');
+                        } else if in_pre {
+                            cur_text.push('\n');
+                        } else if !cur_text.trim().is_empty() {
+                            // Keep short line breaks inside a paragraph without fragmenting
+                            cur_text.push('\n');
+                        }
+                    }
+                    "hr" => {
+                        let all_bold = para_has_bold && !para_has_non_bold;
+                        flush_current(
+                            &mut out,
+                            &mut cur_text,
+                            &mut pending_links,
+                            heading_level,
+                            quote_depth,
+                            in_li,
+                            in_pre,
+                            all_bold,
+                        );
+                        para_has_bold = false;
+                        para_has_non_bold = false;
+                        push_block(&mut out, RichBlock::Divider);
+                    }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        let all_bold = para_has_bold && !para_has_non_bold;
+                        flush_current(
+                            &mut out,
+                            &mut cur_text,
+                            &mut pending_links,
+                            heading_level,
+                            quote_depth,
+                            in_li,
+                            in_pre,
+                            all_bold,
+                        );
+                        para_has_bold = false;
+                        para_has_non_bold = false;
+                        if is_closing {
+                            heading_level = None;
+                        } else {
+                            let lvl = name.as_bytes().get(1).map(|b| b - b'0').unwrap_or(2);
+                            heading_level = Some(lvl.clamp(1, 6));
+                        }
+                    }
+                    "blockquote" => {
+                        let all_bold = para_has_bold && !para_has_non_bold;
+                        flush_current(
+                            &mut out,
+                            &mut cur_text,
+                            &mut pending_links,
+                            heading_level,
+                            quote_depth,
+                            in_li,
+                            in_pre,
+                            all_bold,
+                        );
+                        para_has_bold = false;
+                        para_has_non_bold = false;
+                        if is_closing {
+                            quote_depth = quote_depth.saturating_sub(1);
+                        } else {
+                            quote_depth = quote_depth.saturating_add(1);
+                        }
+                    }
+                    "pre" => {
+                        let all_bold = para_has_bold && !para_has_non_bold;
+                        flush_current(
+                            &mut out,
+                            &mut cur_text,
+                            &mut pending_links,
+                            heading_level,
+                            quote_depth,
+                            in_li,
+                            in_pre,
+                            all_bold,
+                        );
+                        para_has_bold = false;
+                        para_has_non_bold = false;
+                        in_pre = !is_closing;
+                    }
+                    "li" => {
+                        let all_bold = para_has_bold && !para_has_non_bold;
+                        flush_current(
+                            &mut out,
+                            &mut cur_text,
+                            &mut pending_links,
+                            heading_level,
+                            quote_depth,
+                            in_li,
+                            in_pre,
+                            all_bold,
+                        );
+                        para_has_bold = false;
+                        para_has_non_bold = false;
+                        in_li = !is_closing;
+                    }
+                    "p" | "div" | "section" | "article" | "header" | "footer" | "ul" | "ol" => {
+                        let all_bold = para_has_bold && !para_has_non_bold;
+                        flush_current(
+                            &mut out,
+                            &mut cur_text,
+                            &mut pending_links,
+                            heading_level,
+                            quote_depth,
+                            in_li,
+                            in_pre,
+                            all_bold,
+                        );
+                        para_has_bold = false;
+                        para_has_non_bold = false;
+                        if is_closing && matches!(name.as_str(), "ul" | "ol") {
+                            in_li = false;
+                        }
+                    }
+                    "b" | "strong" => {
+                        if is_closing {
+                            bold_depth = bold_depth.saturating_sub(1);
+                        } else if !is_self_closing {
+                            bold_depth += 1;
+                        }
+                    }
+                    "a" => {
+                        if is_closing {
+                            if let Some(url) = active_link_url.take() {
+                                let lbl = clean_inline_text(&active_link_label);
+                                if !lbl.is_empty() || url.starts_with("http") {
+                                    // Deduplicate identical URLs within the same block
+                                    if !pending_links.iter().any(|(_, u)| u == &url) {
+                                        pending_links.push((lbl, url));
+                                    }
+                                }
+                            }
+                            active_link_label.clear();
+                        } else if !is_self_closing {
+                            if let Some(href) = extract_attr(attrs, "href") {
+                                let href = decode_entities_in_str(href.trim());
+                                if href.starts_with("https://")
+                                    || href.starts_with("http://")
+                                    || href.starts_with("mailto:")
+                                {
+                                    active_link_url = Some(href);
+                                    active_link_label.clear();
+                                }
+                            }
+                        }
+                    }
+                    "tr" => {
+                        if !is_closing {
+                            let all_bold = para_has_bold && !para_has_non_bold;
+                            flush_current(
+                                &mut out,
+                                &mut cur_text,
+                                &mut pending_links,
+                                heading_level,
+                                quote_depth,
+                                in_li,
+                                in_pre,
+                                all_bold,
+                            );
+                            para_has_bold = false;
+                            para_has_non_bold = false;
+                            in_tr = true;
+                            tr_cells.clear();
+                        } else {
+                            if in_td {
+                                let cell = clean_inline_text(&td_buf);
+                                if !cell.is_empty() {
+                                    tr_cells.push(cell);
+                                }
+                                td_buf.clear();
+                                in_td = false;
+                            }
+                            // Treat 2..=4 concise cells as a real data table row;
+                            // single-cell layout tables flow as normal paragraphs.
+                            if tr_cells.len() >= 2
+                                && tr_cells.len() <= 4
+                                && tr_cells.iter().all(|c| c.len() <= 120)
+                            {
+                                push_block(
+                                    &mut out,
+                                    RichBlock::TableRow {
+                                        cells: std::mem::take(&mut tr_cells),
+                                    },
+                                );
+                                // Also emit any links found inside that row
+                                for (label, url) in pending_links.drain(..) {
+                                    let display = if label.is_empty() {
+                                        shorten_url_label(&url)
+                                    } else {
+                                        label
+                                    };
+                                    push_block(
+                                        &mut out,
+                                        RichBlock::Link {
+                                            label: display,
+                                            url,
+                                        },
+                                    );
+                                }
+                            } else {
+                                for cell in tr_cells.drain(..) {
+                                    cur_text.push_str(&cell);
+                                    let all_bold = para_has_bold && !para_has_non_bold;
+                                    flush_current(
+                                        &mut out,
+                                        &mut cur_text,
+                                        &mut pending_links,
+                                        heading_level,
+                                        quote_depth,
+                                        in_li,
+                                        in_pre,
+                                        all_bold,
+                                    );
+                                    para_has_bold = false;
+                                    para_has_non_bold = false;
+                                }
+                            }
+                            in_tr = false;
+                        }
+                    }
+                    "td" | "th" => {
+                        if in_tr {
+                            if !is_closing {
+                                if in_td {
+                                    let cell = clean_inline_text(&td_buf);
+                                    if !cell.is_empty() {
+                                        tr_cells.push(cell);
+                                    }
+                                    td_buf.clear();
+                                }
+                                in_td = true;
+                            } else if in_td {
+                                let cell = clean_inline_text(&td_buf);
+                                if !cell.is_empty() {
+                                    tr_cells.push(cell);
+                                }
+                                td_buf.clear();
+                                in_td = false;
+                            }
+                        } else {
+                            let all_bold = para_has_bold && !para_has_non_bold;
+                            flush_current(
+                                &mut out,
+                                &mut cur_text,
+                                &mut pending_links,
+                                heading_level,
+                                quote_depth,
+                                in_li,
+                                in_pre,
+                                all_bold,
+                            );
+                            para_has_bold = false;
+                            para_has_non_bold = false;
+                        }
+                    }
+                    "img" if active_link_url.is_some() => {
+                        // Use meaningful alt text from non-tracking images if inside a link
+                        if let Some(alt) = extract_attr(attrs, "alt") {
+                            let alt = clean_inline_text(&decode_entities_in_str(alt));
+                            if alt.len() >= 3 && active_link_label.trim().is_empty() {
+                                active_link_label.push_str(&alt);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                i += rel_end + 1;
+                continue;
+            }
+        }
+
+        if skip_tag.is_some() {
+            let ch = html[i..].chars().next().unwrap_or(' ');
+            i += ch.len_utf8();
+            continue;
+        }
+
+        let ch = if bytes[i] == b'&' {
+            if let Some(semi) = html[i..].find(';').filter(|&p| p <= 12) {
+                let entity = &html[i + 1..i + semi];
+                if let Some(decoded) = decode_entity(entity) {
+                    i += semi + 1;
+                    decoded
+                } else {
+                    i += 1;
+                    '&'
+                }
+            } else {
+                i += 1;
+                '&'
+            }
+        } else {
+            let c = html[i..].chars().next().unwrap_or(' ');
+            i += c.len_utf8();
+            c
+        };
+
+        if is_invisible_padding_char(ch) {
+            continue;
+        }
+
+        let target = if in_td { &mut td_buf } else { &mut cur_text };
+        if in_pre {
+            target.push(ch);
+        } else if ch == '\n' || ch == '\r' || ch == '\t' {
+            if !target.ends_with([' ', '\n']) {
+                target.push(' ');
+            }
+        } else {
+            target.push(ch);
+            if !ch.is_whitespace() {
+                if bold_depth > 0 {
+                    para_has_bold = true;
+                } else {
+                    para_has_non_bold = true;
+                }
+            }
+        }
+
+        if active_link_url.is_some() {
+            if ch == '\n' || ch == '\r' || ch == '\t' {
+                if !active_link_label.ends_with(' ') {
+                    active_link_label.push(' ');
+                }
+            } else {
+                active_link_label.push(ch);
+            }
+        }
+    }
+
+    let all_bold = para_has_bold && !para_has_non_bold;
+    flush_current(
+        &mut out,
+        &mut cur_text,
+        &mut pending_links,
+        heading_level,
+        quote_depth,
+        in_li,
+        in_pre,
+        all_bold,
+    );
+
+    if raw_html.len() > MAX_HTML_INPUT_BYTES || out.len() >= MAX_BLOCKS {
+        out.push(RichBlock::Paragraph {
+            text: "— Nachricht gekürzt · Klicke oben auf „Browser“ für die vollständige HTML-Ansicht —"
+                .into(),
+            bold: false,
+        });
+    }
+
+    out
+}
+
+/// Parses plain-text emails into rich blocks (detecting `>` quotes, indented code blocks, bullets, and URLs).
+pub fn parse_plain_blocks(raw_text: &str) -> Vec<RichBlock> {
+    let text = truncate_utf8(raw_text, 48_000);
+    let mut out: Vec<RichBlock> = Vec::new();
+
+    for para in text.split("\n\n") {
+        if out.len() >= MAX_BLOCKS {
+            break;
+        }
+        let trimmed = para.trim_end();
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+
+        // Check if paragraph is a `>` quote block
+        if trimmed.lines().all(|l| l.trim_start().starts_with('>')) {
+            let depth = trimmed
+                .lines()
+                .next()
+                .map(|l| l.trim_start().chars().take_while(|&c| c == '>').count())
+                .unwrap_or(1)
+                .clamp(1, 3) as u8;
+            let stripped: String = trimmed
+                .lines()
+                .map(|l| l.trim_start().trim_start_matches('>').trim_start())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !stripped.trim().is_empty() {
+                for chunk in split_chunks(&stripped, MAX_CHUNK_BYTES) {
+                    push_block(&mut out, RichBlock::Quote { depth, text: chunk });
+                }
+            }
+            continue;
+        }
+
+        // Indented code/metrics block
+        if trimmed.lines().any(|l| l.starts_with("  ")) {
+            for chunk in split_chunks(trimmed, MAX_CHUNK_BYTES) {
+                push_block(&mut out, RichBlock::Code { text: chunk });
+            }
+            continue;
+        }
+
+        // Bullet list lines
+        if trimmed
+            .lines()
+            .all(|l| l.trim_start().starts_with("• ") || l.trim_start().starts_with("- "))
+        {
+            for line in trimmed.lines() {
+                let item = line
+                    .trim_start()
+                    .trim_start_matches("• ")
+                    .trim_start_matches("- ")
+                    .trim();
+                if !item.is_empty() {
+                    push_block(
+                        &mut out,
+                        RichBlock::ListItem {
+                            text: item.to_string(),
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+
+        let urls = extract_plain_urls(trimmed);
+        for chunk in split_chunks(trimmed, MAX_CHUNK_BYTES) {
+            push_block(
+                &mut out,
+                RichBlock::Paragraph {
+                    text: chunk,
+                    bold: false,
+                },
+            );
+        }
+        for url in urls {
+            push_block(
+                &mut out,
+                RichBlock::Link {
+                    label: shorten_url_label(&url),
+                    url,
+                },
+            );
+        }
+    }
+
+    out
+}
+
+/// Produces a standalone UTF-8 HTML document with `<script>` stripped for safe viewing via "Browser".
+pub fn sanitize_html_for_browser(subject: &str, raw_html: &str) -> String {
+    let mut cleaned = String::with_capacity(raw_html.len() + 256);
+    let lower = raw_html.to_ascii_lowercase();
+    let mut i = 0usize;
+    while i < raw_html.len() {
+        if let Some(start) = lower[i..].find("<script") {
+            cleaned.push_str(&raw_html[i..i + start]);
+            let after_start = i + start;
+            if let Some(end) = lower[after_start..].find("</script>") {
+                i = after_start + end + "</script>".len();
+            } else {
+                break;
+            }
+        } else {
+            cleaned.push_str(&raw_html[i..]);
+            break;
+        }
+    }
+
+    let safe_title = subject
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+
+    if lower.contains("<html") {
+        format!("<!DOCTYPE html>\n<!-- VEXEL Mail Preview: {safe_title} -->\n{cleaned}")
+    } else {
+        format!(
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{safe_title}</title><style>body{{font-family:Inter,system-ui,sans-serif;max-width:780px;margin:24px auto;padding:0 18px;line-height:1.55;color:#1e1e2e;background:#eff1f5;}}</style></head><body>{cleaned}</body></html>"
+        )
+    }
+}
+
+fn push_block(out: &mut Vec<RichBlock>, block: RichBlock) {
+    if out.len() >= MAX_BLOCKS {
+        return;
+    }
+    // Avoid consecutive duplicate dividers or identical consecutive links
+    if matches!(block, RichBlock::Divider) && matches!(out.last(), Some(RichBlock::Divider)) {
+        return;
+    }
+    if let RichBlock::Link { ref url, .. } = block {
+        if let Some(RichBlock::Link { url: prev_url, .. }) = out.last() {
+            if prev_url == url {
+                return;
+            }
+        }
+    }
+    out.push(block);
+}
+
+fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let lower = attrs.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(pos) = lower[search_from..].find(name) {
+        let abs = search_from + pos;
+        let before_ok = abs == 0
+            || attrs.as_bytes()[abs - 1].is_ascii_whitespace()
+            || attrs.as_bytes()[abs - 1] == b'"'
+            || attrs.as_bytes()[abs - 1] == b'\'';
+        let after = abs + name.len();
+        if before_ok {
+            let rest = attrs[after..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val_start = after_eq.trim_start();
+                if let Some(quoted) = val_start.strip_prefix('"') {
+                    return quoted.split('"').next();
+                } else if let Some(quoted) = val_start.strip_prefix('\'') {
+                    return quoted.split('\'').next();
+                } else {
+                    return val_start.split_whitespace().next();
+                }
+            }
+        }
+        search_from = after;
+    }
+    None
+}
+
+fn has_hidden_style(attrs: &str) -> bool {
+    let Some(style) = extract_attr(attrs, "style") else {
+        return false;
+    };
+    let compact: String = style
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    compact.contains("display:none")
+        || compact.contains("visibility:hidden")
+        || compact.contains("max-height:0")
+        || compact.contains("font-size:0px")
+        || compact.contains("font-size:0;")
+        || compact.ends_with("font-size:0")
+        || compact.contains("opacity:0;")
+}
+
+fn extract_plain_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for token in text.split_whitespace() {
+        let cleaned = token
+            .trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\''))
+            .trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
+            && cleaned.len() > 10
+            && !urls.iter().any(|u| u == cleaned)
+        {
+            urls.push(cleaned.to_string());
+        }
+    }
+    urls
+}
+
+fn shorten_url_label(url: &str) -> String {
+    let stripped = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("mailto:"))
+        .unwrap_or(url);
+    if stripped.chars().count() <= 58 {
+        stripped.to_string()
+    } else {
+        let prefix: String = stripped.chars().take(55).collect();
+        format!("{prefix}…")
+    }
+}
+
+fn is_invisible_padding_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}' | '\u{034F}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
+}
+
+fn decode_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" | "#39" => Some('\''),
+        "nbsp" => Some(' '),
+        "ndash" => Some('–'),
+        "mdash" => Some('—'),
+        "hellip" => Some('…'),
+        "bull" => Some('•'),
+        "copy" => Some('©'),
+        "reg" => Some('®'),
+        "euro" => Some('€'),
+        "auml" => Some('ä'),
+        "ouml" => Some('ö'),
+        "uuml" => Some('ü'),
+        "Auml" => Some('Ä'),
+        "Ouml" => Some('Ö'),
+        "Uuml" => Some('Ü'),
+        "szlig" => Some('ß'),
+        "zwnj" | "zwj" | "shy" => Some('\u{200B}'),
+        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+            u32::from_str_radix(&entity[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+        }
+        _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
+fn decode_entities_in_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi) = s[i..].find(';').filter(|&p| p <= 12) {
+                if let Some(c) = decode_entity(&s[i + 1..i + semi]) {
+                    if !is_invisible_padding_char(c) {
+                        out.push(c);
+                    }
+                    i += semi + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        if !is_invisible_padding_char(ch) {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn clean_inline_text(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            lines.push(collapsed);
+        }
+    }
+    lines.join("\n")
+}
+
+fn clean_pre_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim_matches('\n')
+        .to_string()
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn split_chunks(text: &str, max_bytes: usize) -> Vec<String> {
+    if text.len() <= max_bytes {
+        return vec![text.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    for line in text.lines() {
+        if !buf.is_empty() && buf.len() + line.len() + 1 > max_bytes {
+            out.push(std::mem::take(&mut buf));
+        }
+        if line.len() <= max_bytes {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(line);
+        } else {
+            for word in line.split_whitespace() {
+                if !buf.is_empty() && buf.len() + word.len() + 1 > max_bytes {
+                    out.push(std::mem::take(&mut buf));
+                }
+                if !buf.is_empty() {
+                    buf.push(' ');
+                }
+                buf.push_str(word);
+            }
+        }
+    }
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_headings_quotes_lists_tables_links_and_strips_hidden_preheader() {
+        let html = r#"
+            <html><head><style>.x{color:red}</style></head><body>
+              <div style="display: none; max-height: 0;">Invisible Preheader Spam</div>
+              <h1>Bestellung #42</h1>
+              <p>Hallo <b>Marius</b>, dein Paket ist unterwegs.</p>
+              <blockquote>Vorherige Nachricht vom Support</blockquote>
+              <ul><li>Item A</li><li>Item B</li></ul>
+              <table>
+                <tr><td>Artikel</td><td>Preis</td></tr>
+                <tr><td>ThinkPad Dock</td><td>199,00 &euro;</td></tr>
+              </table>
+              <p><a href="https://example.org/track?id=42&amp;lang=de">Sendung verfolgen</a></p>
+              <hr/>
+              <script>evil()</script>
+            </body></html>
+        "#;
+
+        let blocks = parse_html_blocks(html);
+        assert!(!blocks
+            .iter()
+            .any(|b| format!("{b:?}").contains("Preheader")));
+        assert!(!blocks.iter().any(|b| format!("{b:?}").contains("evil")));
+
+        assert!(blocks.contains(&RichBlock::Heading {
+            level: 1,
+            text: "Bestellung #42".into()
+        }));
+        assert!(blocks.contains(&RichBlock::Quote {
+            depth: 1,
+            text: "Vorherige Nachricht vom Support".into()
+        }));
+        assert!(blocks.contains(&RichBlock::ListItem {
+            text: "Item A".into()
+        }));
+        assert!(blocks.contains(&RichBlock::TableRow {
+            cells: vec!["ThinkPad Dock".into(), "199,00 €".into()]
+        }));
+        assert!(blocks.contains(&RichBlock::Link {
+            label: "Sendung verfolgen".into(),
+            url: "https://example.org/track?id=42&lang=de".into()
+        }));
+        assert!(blocks.contains(&RichBlock::Divider));
+    }
+
+    #[test]
+    fn parses_plain_text_quotes_and_urls() {
+        let plain = "Moin!\n\n> Zitierter Text\n\nSchau mal auf https://vexel-os.org/docs vorbei.";
+        let blocks = parse_plain_blocks(plain);
+        assert!(blocks.contains(&RichBlock::Quote {
+            depth: 1,
+            text: "Zitierter Text".into()
+        }));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            RichBlock::Link { url, .. } if url == "https://vexel-os.org/docs"
+        )));
+    }
+}

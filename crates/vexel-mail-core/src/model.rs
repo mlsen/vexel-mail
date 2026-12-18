@@ -139,6 +139,8 @@ pub struct Message {
     pub subject: String,
     pub snippet: String,
     pub body_text: String,
+    #[serde(default)]
+    pub body_html: Option<String>,
     pub received_at: DateTime<Utc>,
     pub unread: bool,
     pub flagged: bool,

@@ -229,8 +229,10 @@ impl ImapBackend {
             };
             let uid_s = uid.to_string();
             let (unread, flagged) = parse_imap_flags(item.flags());
-            if let Some((msg_id, old_unread, old_flagged)) = existing.get(&uid_s) {
-                if *old_unread != unread || *old_flagged != flagged {
+            if let Some((msg_id, old_unread, old_flagged, html_synced)) = existing.get(&uid_s) {
+                if !html_synced {
+                    missing_uids.push(uid);
+                } else if *old_unread != unread || *old_flagged != flagged {
                     store.update_flags(msg_id, unread, flagged)?;
                     summary.updated += 1;
                 }
@@ -299,6 +301,7 @@ impl ImapBackend {
                     subject: parsed.subject,
                     snippet: parsed.snippet,
                     body_text: parsed.body_text,
+                    body_html: parsed.body_html,
                     received_at: parsed.received_at,
                     unread,
                     flagged,

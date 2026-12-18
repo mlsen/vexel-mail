@@ -4,6 +4,7 @@ pub mod error;
 pub mod imap_backend;
 pub mod mime;
 pub mod model;
+pub mod rich_html;
 pub mod secrets;
 pub mod store;
 
@@ -17,6 +18,10 @@ pub use mime::{html_to_reader_text, parse_rfc822, ParsedAttachment, ParsedMail};
 pub use model::{
     Account, Attachment, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,
     MeetingInvite, Message, OutgoingDraft, ProtocolKind,
+};
+pub use rich_html::{
+    parse_html_blocks, parse_message_blocks, parse_plain_blocks, sanitize_html_for_browser,
+    RichBlock,
 };
 pub use secrets::{CredentialStore, SecretStorageKind};
 pub use store::MailStore;

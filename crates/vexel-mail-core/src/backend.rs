@@ -136,6 +136,15 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 "Schau dir gerne schon mal die Checkliste im Anhang an — besonders Punkt 3 (schlanker Delta-Sync ohne Electron-Overhead) passt perfekt zu vexel-mail.\n\n",
                 "Viele Grüße\nAnna"
             ).into(),
+            body_html: Some(concat!(
+                "<h2>Architektur-Review Q1</h2>",
+                "<p>Moin,</p>",
+                "<p>kurzes Update vor unserem Review am Donnerstag: Die Postfächer für das Core-Team laufen bereits sauber über <b>Microsoft 365 (Graph API + OAuth2)</b>, der Legacy-Exchange-Server bleibt für das Archiv-Team noch bis Q2 online.</p>",
+                "<blockquote>Hinweis: Punkt 3 (schlanker Delta-Sync ohne Electron-Overhead) passt perfekt zu vexel-mail.</blockquote>",
+                "<ul><li>M365 Graph Delta-Sync testen</li><li>Entra ID App-Registration prüfen</li></ul>",
+                "<p><a href=\"https://learn.microsoft.com/graph/api/resources/mail-api-overview\">Microsoft Graph Mail API Doku öffnen</a></p>",
+                "<hr/><p>Viele Grüße, Anna</p>"
+            ).into()),
             received_at: now - Duration::minutes(18),
             unread: true,
             flagged: true,
@@ -181,6 +190,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 "  vexel-mail (release)      5.8 MB · RSS idle ~34 MB\n\n",
                 "Alle Checks grün."
             ).into(),
+            body_html: None,
             received_at: now - Duration::hours(2),
             unread: true,
             flagged: false,
@@ -205,6 +215,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 "Wenn vexel-mail auch außerhalb von vexel-de auf Hyprland/KDE läuft, teste ich das direkt mit meinem mailbox.org IMAP-Postfach!\n\n",
                 "Bis Dienstag,\nLukas"
             ).into(),
+            body_html: None,
             received_at: now - Duration::hours(5),
             unread: false,
             flagged: false,
@@ -229,6 +240,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 "EWS- und IMAP-Verbindungen werden in diesem Zeitraum kurzzeitig unterbrochen. Dank lokalem SQLite-Cache in vexel-mail bleiben alle bisherigen Mails natürlich offline lesbar.\n\n",
                 "Viele Grüße\nIT-Betrieb"
             ).into(),
+            body_html: None,
             received_at: now - Duration::days(1),
             unread: false,
             flagged: true,
@@ -259,6 +271,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 "Der Betrag von 8,21 EUR wird automatisch per SEPA-Lastschrift eingezogen.\n\n",
                 "Mit freundlichen Grüßen\nIhr Hetzner Online Team"
             ).into(),
+            body_html: None,
             received_at: now - Duration::days(2),
             unread: false,
             flagged: false,
@@ -284,6 +297,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             subject: "Entwurf: Entra ID App-Registration für vexel-mail".into(),
             snippet: "Redirect URI http://localhost:0/callback mit Mail.ReadWrite, Mail.Send und offline_access...".into(),
             body_text: "Redirect URI http://127.0.0.1/callback mit PKCE + Mail.ReadWrite, Mail.Send, User.Read und offline_access.".into(),
+            body_html: None,
             received_at: now - Duration::minutes(45),
             unread: false,
             flagged: false,

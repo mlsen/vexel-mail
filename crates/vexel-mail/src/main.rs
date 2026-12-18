@@ -34,9 +34,9 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_mail_core::{
-    guess_imap_smtp_hosts, seed_demo_data_if_empty, Account, AccountConfig, AppConfig,
-    CredentialStore, Folder, FolderRole, FolderSelection, ImapBackend, ListFilter, MailStore,
-    MailboxCounts, Message, OutgoingDraft, ProtocolKind, SecretStorageKind,
+    guess_imap_smtp_hosts, sanitize_html_for_browser, seed_demo_data_if_empty, Account,
+    AccountConfig, AppConfig, CredentialStore, Folder, FolderRole, FolderSelection, ImapBackend,
+    ListFilter, MailStore, MailboxCounts, Message, OutgoingDraft, ProtocolKind, SecretStorageKind,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
@@ -387,6 +387,7 @@ struct MailApp {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
     key_repeater: KeyRepeater<RepeatKey>,
+    nav_repeater: KeyRepeater<Keysym>,
     pointer_pos: (f32, f32),
     hovered_hit: Option<UiHit>,
 }
@@ -854,6 +855,32 @@ impl MailApp {
             UiHit::DeleteBtn => {
                 self.move_selected_to_role(FolderRole::Trash, "In den Papierkorb verschoben")
             }
+            UiHit::OpenHtmlInBrowser => {
+                if let Some(msg) = self.selected_message().cloned() {
+                    if let Some(ref html) = msg.body_html {
+                        let preview_path = std::env::temp_dir().join("vexel-mail-preview.html");
+                        let safe = sanitize_html_for_browser(&msg.subject, html);
+                        if std::fs::write(&preview_path, safe).is_ok() {
+                            let _ = Command::new("xdg-open")
+                                .arg(&preview_path)
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn();
+                            self.set_status("Öffne HTML-Ansicht im Browser...");
+                        }
+                    }
+                }
+            }
+            UiHit::OpenUrl(url) => {
+                let _ = Command::new("xdg-open")
+                    .arg(&url)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                self.set_status(format!("Öffne Link: {url}"));
+            }
             UiHit::OpenAttachment(path) => {
                 let _ = Command::new("xdg-open")
                     .arg(&path)
@@ -998,6 +1025,10 @@ impl MailApp {
         }
 
         if let Some(ref mut canvas) = self.canvas {
+            let hovered_url = match self.hovered_hit {
+                Some(UiHit::OpenUrl(ref u)) => Some(u.as_str()),
+                _ => None,
+            };
             let render_in = MailRenderInput {
                 theme: &self.theme,
                 accounts: &self.accounts,
@@ -1012,6 +1043,7 @@ impl MailApp {
                 follow_wm_theme: self.follow_wm_theme,
                 syncing: self.syncing,
                 status_msg: &self.status_msg,
+                hovered_url,
                 list_scroll: self.list_scroll,
                 reader_scroll: self.reader_scroll,
                 focus: self.focus,
@@ -1051,7 +1083,8 @@ impl MailApp {
             let rem = until.saturating_duration_since(Instant::now()).as_millis() as i32;
             timeout = timeout.min(rem.max(16));
         }
-        self.key_repeater.poll_timeout_ms(timeout)
+        let t1 = self.key_repeater.poll_timeout_ms(timeout);
+        self.nav_repeater.poll_timeout_ms(t1)
     }
 
     fn handle_key_input(&mut self, keysym: Keysym, utf8: Option<&str>) {
@@ -1437,6 +1470,7 @@ impl KeyboardHandler for MailApp {
         _: u32,
     ) {
         self.key_repeater.clear();
+        self.nav_repeater.clear();
     }
 
     fn press_key(
@@ -1448,13 +1482,26 @@ impl KeyboardHandler for MailApp {
         event: KeyEvent,
     ) {
         self.handle_key_input(event.keysym, event.utf8.as_deref());
-        if !self.modifiers.ctrl && !self.modifiers.alt && is_repeatable_keysym(event.keysym) {
+        let is_list_nav = self.focus == FocusTarget::None
+            && !self.compose.open
+            && !self.account_modal.open
+            && matches!(
+                event.keysym,
+                Keysym::j | Keysym::k | Keysym::Down | Keysym::Up
+            );
+        if is_list_nav && !self.modifiers.ctrl && !self.modifiers.alt {
+            self.key_repeater.clear();
+            self.nav_repeater.on_press(event.keysym);
+        } else if !self.modifiers.ctrl && !self.modifiers.alt && is_repeatable_keysym(event.keysym)
+        {
+            self.nav_repeater.clear();
             self.key_repeater.on_press(RepeatKey {
                 keysym: event.keysym,
                 utf8: event.utf8,
             });
         } else {
             self.key_repeater.clear();
+            self.nav_repeater.clear();
         }
     }
 
@@ -1468,6 +1515,7 @@ impl KeyboardHandler for MailApp {
     ) {
         self.key_repeater
             .on_release_if(|held| held.keysym == event.keysym);
+        self.nav_repeater.on_release_if(|&sym| sym == event.keysym);
     }
 
     fn update_modifiers(
@@ -1713,6 +1761,7 @@ fn main() {
         keyboard: None,
         modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
+        nav_repeater: KeyRepeater::new(300, 95),
         pointer_pos: (-1.0, -1.0),
         hovered_hit: None,
     };
@@ -1747,6 +1796,9 @@ fn main() {
         app.drain_worker_events();
         while let Some(rk) = app.key_repeater.poll() {
             app.handle_key_input(rk.keysym, rk.utf8.as_deref());
+        }
+        while let Some(sym) = app.nav_repeater.poll() {
+            app.handle_key_input(sym, None);
         }
 
         if let Some(until) = app.status_until {

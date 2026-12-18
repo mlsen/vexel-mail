@@ -16,6 +16,7 @@ pub struct ParsedMail {
     pub subject: String,
     pub snippet: String,
     pub body_text: String,
+    pub body_html: Option<String>,
     pub received_at: DateTime<Utc>,
     pub attachments: Vec<ParsedAttachment>,
 }
@@ -30,6 +31,7 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
             subject: "(Unlesbare Nachricht)".into(),
             snippet: make_snippet(&fallback),
             body_text: fallback,
+            body_html: None,
             received_at: Utc::now(),
             attachments: vec![],
         };
@@ -72,10 +74,15 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         .and_then(|dt| Utc.timestamp_opt(dt.to_timestamp(), 0).single())
         .unwrap_or_else(Utc::now);
 
+    let body_html = parsed
+        .body_html(0)
+        .map(|h| h.into_owned())
+        .filter(|h| !h.trim().is_empty());
+
     let body_text = if let Some(plain) = parsed.body_text(0) {
         normalize_newlines(plain.as_ref())
-    } else if let Some(html) = parsed.body_html(0) {
-        html_to_reader_text(html.as_ref())
+    } else if let Some(ref html) = body_html {
+        html_to_reader_text(html)
     } else {
         String::new()
     };
@@ -110,6 +117,7 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         subject,
         snippet,
         body_text,
+        body_html,
         received_at,
         attachments,
     }
