@@ -4,6 +4,8 @@
 }:
 
 let
+  lib = pkgs.lib;
+
   runtimeLibs = with pkgs; [
     wayland
     libxkbcommon
@@ -13,6 +15,37 @@ let
     openssl
     sqlite
   ];
+
+  # Only the files cargo needs: never copy build output (target/, result) into the store.
+  mailSrc = lib.cleanSourceWith {
+    name = "vexel-mail-src";
+    src = ./..;
+    filter =
+      path: type:
+      let
+        base = baseNameOf path;
+      in
+      lib.cleanSourceFilter path type
+      && !(lib.elem base [
+        "target"
+        "result"
+        "mockups"
+      ])
+      && !(lib.hasPrefix "result-" base);
+  };
+
+  # Pick sub-paths of vexel-de without importing the whole checkout: interpolating a plain
+  # path would copy every file of it (incl. target/ and the multi-GB VM disk image) into the store.
+  deSub =
+    p:
+    if builtins.isPath vexelDeSrc then
+      builtins.path {
+        path = vexelDeSrc + "/${p}";
+        name = "vexel-de-${baseNameOf p}";
+        filter = path: type: baseNameOf path != "target";
+      }
+    else
+      "${vexelDeSrc}/${p}";
 in
 pkgs.rustPlatform.buildRustPackage {
   pname = "vexel-mail";
@@ -20,9 +53,13 @@ pkgs.rustPlatform.buildRustPackage {
 
   src = pkgs.runCommand "vexel-mail-combined-src" { } ''
     mkdir -p $out/vexel-mail $out/vexel-de/crates
-    cp -r ${./..}/. $out/vexel-mail/
-    cp -r ${vexelDeSrc}/crates/vexel-ui $out/vexel-de/crates/
-    cp -r ${vexelDeSrc}/crates/vexel-protocol $out/vexel-de/crates/
+    cp -r ${mailSrc}/. $out/vexel-mail/
+    cp -r ${deSub "crates/vexel-ui"} $out/vexel-de/crates/vexel-ui
+    cp -r ${deSub "crates/vexel-protocol"} $out/vexel-de/crates/vexel-protocol
+    # vexel-ui/-protocol inherit version/edition/deps from the vexel-de workspace, so cargo
+    # needs its root manifest; restrict the member list to the two crates vendored above.
+    sed '/^members = \[/,/^\]/c members = ["crates/vexel-protocol", "crates/vexel-ui"]' \
+      ${deSub "Cargo.toml"} > $out/vexel-de/Cargo.toml
     chmod -R u+w $out
   '';
 
@@ -40,7 +77,10 @@ pkgs.rustPlatform.buildRustPackage {
 
   buildInputs = runtimeLibs;
 
-  cargoBuildFlags = [ "-p" "vexel-mail" ];
+  cargoBuildFlags = [
+    "-p"
+    "vexel-mail"
+  ];
   doCheck = false;
 
   postInstall = ''
@@ -49,10 +89,10 @@ pkgs.rustPlatform.buildRustPackage {
     install -Dm644 assets/vexel-mail.svg \
       $out/share/icons/hicolor/scalable/apps/vexel-mail.svg
     wrapProgram $out/bin/vexel-mail \
-      --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"
+      --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}"
   '';
 
-  meta = with pkgs.lib; {
+  meta = with lib; {
     description = "Lightweight native Wayland email, calendar & contacts client in Rust";
     license = licenses.mit;
     platforms = platforms.linux;
