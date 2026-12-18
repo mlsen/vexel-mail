@@ -28,9 +28,9 @@ pub use model::{
     MailtoIntent, MeetingInvite, Message, NewEventDraft, OutgoingDraft, ProtocolKind,
 };
 pub use rich_html::{
-    count_external_images, has_markdown_formatting, markdown_to_email_html, parse_html_blocks,
-    parse_ics_invite, parse_message_blocks, parse_plain_blocks, sanitize_html_for_browser,
-    RichBlock,
+    count_external_images, has_markdown_formatting, link_label_mismatch, markdown_to_email_html,
+    parse_html_blocks, parse_ics_invite, parse_message_blocks, parse_plain_blocks,
+    sanitize_html_for_browser, RichBlock,
 };
 pub use secrets::{CredentialStore, SecretStorageKind};
 pub use store::MailStore;

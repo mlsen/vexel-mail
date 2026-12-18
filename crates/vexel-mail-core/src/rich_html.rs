@@ -1170,6 +1170,55 @@ pub fn parse_ics_invite(ics: &str) -> Option<MeetingInvite> {
     })
 }
 
+/// Host of an http(s) URL: lowercase, without userinfo (`https://bank.de@evil.io` → `evil.io`),
+/// port and a leading `www.`.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url
+        .trim()
+        .split_once("://")
+        .filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })?
+        .1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = host
+        .split(':')
+        .next()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    (!host.is_empty()).then_some(host)
+}
+
+/// If a link's visible text looks like a URL/domain that differs from where the link really
+/// goes ("www.sparkasse.de" → `https://sparkasse-login.example`), returns the real host so the
+/// reader can warn instead of showing the deceptive label alone.
+pub fn link_label_mismatch(label: &str, url: &str) -> Option<String> {
+    let real = url_host(url)?;
+    let label = label.trim().trim_end_matches(['/', '.']);
+    let shown = if label.contains("://") {
+        url_host(label)?
+    } else {
+        let cand = label.split('/').next()?.to_ascii_lowercase();
+        let tld = cand.rsplit('.').next()?;
+        let domain_like = cand.contains('.')
+            && tld.len() >= 2
+            && tld.chars().all(|c| c.is_ascii_alphabetic())
+            && cand
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+        if !domain_like {
+            return None;
+        }
+        cand.strip_prefix("www.").unwrap_or(&cand).to_string()
+    };
+    let related = real == shown
+        || real.ends_with(&format!(".{shown}"))
+        || shown.ends_with(&format!(".{real}"));
+    (!related).then_some(real)
+}
+
 fn looks_like_meeting_url(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))
@@ -1908,6 +1957,31 @@ mod tests {
             b,
             RichBlock::Quote { depth: 1, text } if text.contains("Zeile eins") && text.contains("Zeile zwei")
         )));
+    }
+
+    #[test]
+    fn deceptive_link_labels_are_detected() {
+        assert_eq!(
+            link_label_mismatch("www.sparkasse.de", "https://sparkasse-login.example/x"),
+            Some("sparkasse-login.example".into())
+        );
+        assert_eq!(
+            link_label_mismatch("https://paypal.com", "https://paypal.com@evil.io/"),
+            Some("evil.io".into())
+        );
+        assert_eq!(
+            link_label_mismatch("paypal.com", "https://www.paypal.com/de"),
+            None
+        );
+        assert_eq!(link_label_mismatch("Hier klicken", "https://evil.io"), None);
+        assert_eq!(
+            link_label_mismatch("login.paypal.com", "https://paypal.com"),
+            None
+        );
+        assert_eq!(
+            link_label_mismatch("paypal.com", "https://paypal.com.evil.io"),
+            Some("paypal.com.evil.io".into())
+        );
     }
 
     #[test]

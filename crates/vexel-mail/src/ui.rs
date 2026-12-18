@@ -4872,7 +4872,14 @@ fn draw_rich_block(
             if ry < clip_top || ry + block_h > clip_bottom {
                 return None;
             }
-            let display = format!("↗  {label}");
+            // Deceptive label ("www.bank.de" linking elsewhere): show the real target, in warn
+            // colours.
+            let mismatch = vexel_mail_core::link_label_mismatch(label, url);
+            let display = match &mismatch {
+                Some(real) => format!("⚠  {label}  →  {real}"),
+                None => format!("↗  {label}"),
+            };
+            let link_col = if mismatch.is_some() { c_warn } else { c_info };
             let measured = text.measure_width(
                 &display,
                 TextStyle {
@@ -4890,7 +4897,7 @@ fn draw_rich_block(
                 rect.w,
                 rect.h,
                 5.0 * s,
-                c_info.with_alpha(if hovered { 48 } else { 24 }),
+                link_col.with_alpha(if hovered { 48 } else { 24 }),
             );
             canvas.stroke_rounded_rect(
                 rect.x,
@@ -4899,7 +4906,7 @@ fn draw_rich_block(
                 rect.h,
                 5.0 * s,
                 1.0,
-                c_info.with_alpha(if hovered { 150 } else { 65 }),
+                link_col.with_alpha(if hovered { 150 } else { 65 }),
             );
             text.draw_text_ellipsized(
                 canvas,
@@ -4912,7 +4919,7 @@ fn draw_rich_block(
                     font_family: ui_font,
                     size: 11.8 * s,
                     bold: hovered,
-                    color: c_info,
+                    color: link_col,
                     ..TextStyle::default()
                 },
             );
