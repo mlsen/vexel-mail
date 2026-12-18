@@ -1981,7 +1981,16 @@ impl MailRenderer {
                     }
                     let attachments_y = cur_y;
                     if !msg.attachments.is_empty() {
-                        cur_y += 48.0 * s;
+                        // One 30 px row per line of chips: a fixed 48 px made every row after
+                        // the first unreachable (outside the scroll range).
+                        let rows = attachment_chip_rows(
+                            text,
+                            &msg.attachments,
+                            body_max_w as f32,
+                            ui_font,
+                            s,
+                        );
+                        cur_y += 18.0 * s + rows as f32 * 30.0 * s;
                     }
                     self.reader_cache = Some(ReaderLayoutCache {
                         message_id: msg.id.clone(),
@@ -2238,7 +2247,7 @@ impl MailRenderer {
                 let mut ry = content_y0 + layout.attachments_y - r_scroll;
 
                 // Attachments chips
-                if !msg.attachments.is_empty() && ry + 32.0 * s > content_y0 && ry < clip_bottom {
+                if !msg.attachments.is_empty() && ry < clip_bottom {
                     canvas.fill_rect(rx, ry, body_max_w as f32, 1.0, c_border_soft);
                     ry += 10.0 * s;
                     let mut ax = rx;
@@ -2257,7 +2266,7 @@ impl MailRenderer {
                             ax = rx;
                             ry += 30.0 * s;
                         }
-                        if ry + 26.0 * s <= clip_bottom {
+                        if ry + 25.0 * s > content_y0 && ry < clip_bottom {
                             let chip_r = UiRect::new(ax, ry, aw, 25.0 * s);
                             let hovered = chip_r.contains(mx, my);
                             canvas.fill_rounded_rect(
@@ -4382,6 +4391,36 @@ impl MailRenderer {
 
 /// Intersects every hit rect pushed since `start` with `viewport`, dropping the invisible ones.
 pub(crate) const MAX_MANAGED_ACCOUNTS_SHOWN: usize = 10;
+
+/// Number of chip rows the reader's attachment list needs (same wrapping as when drawing).
+fn attachment_chip_rows(
+    text: &mut TextEngine,
+    attachments: &[vexel_mail_core::model::Attachment],
+    max_w: f32,
+    ui_font: Option<&str>,
+    s: f32,
+) -> usize {
+    let mut rows = 1;
+    let mut ax = 0.0;
+    for att in attachments {
+        let lbl = format!("📎 {} ({})", att.filename, att.formatted_size());
+        let aw = (text.measure_width(
+            &lbl,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.2 * s,
+                ..TextStyle::default()
+            },
+        ) + 20.0 * s)
+            .min(max_w);
+        if ax > 0.0 && ax + aw > max_w {
+            rows += 1;
+            ax = 0.0;
+        }
+        ax += aw + 8.0 * s;
+    }
+    rows
+}
 
 /// Splits `line` into byte ranges that each fit `max_w`, breaking after the last space where
 /// possible (else mid-word). An empty line yields one empty range.
