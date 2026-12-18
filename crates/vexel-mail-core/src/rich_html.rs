@@ -1095,14 +1095,29 @@ pub fn parse_ics_invite(ics: &str) -> Option<MeetingInvite> {
         if !in_vevent {
             continue;
         }
-        let Some((key_raw, val_raw)) = line.split_once(':') else {
+        // The name/value separator is the first ':' outside a quoted parameter value
+        // (`DTSTART;TZID="(UTC+01:00) Berlin":2026…` must not split inside the quotes).
+        let Some(colon) = ({
+            let mut in_quotes = false;
+            line.char_indices().find_map(|(i, c)| match c {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    None
+                }
+                ':' if !in_quotes => Some(i),
+                _ => None,
+            })
+        }) else {
             continue;
         };
+        let (key_raw, val_raw) = (&line[..colon], &line[colon + 1..]);
         let key = key_raw.split(';').next().unwrap_or("").to_ascii_uppercase();
         let val = val_raw
             .replace("\\n", " ")
+            .replace("\\N", " ")
             .replace("\\,", ",")
             .replace("\\;", ";")
+            .replace("\\\\", "\\")
             .trim()
             .to_string();
         match key.as_str() {
@@ -1165,26 +1180,45 @@ fn looks_like_meeting_url(s: &str) -> bool {
             || lower.contains("jitsi"))
 }
 
+/// Parses an ICS DATE / DATE-TIME value into a local date and optional time. UTC values
+/// (`…Z`) are converted to local time (they were shown unconverted, an hour or two off).
+/// Floating/TZID times are shown as written (no tz database; usually the sender's local zone).
+fn parse_ics_datetime(raw: &str) -> Option<(chrono::NaiveDate, Option<chrono::NaiveTime>)> {
+    use chrono::{Local, NaiveDate, NaiveTime, TimeZone, Utc};
+    let raw = raw.trim();
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    let num = |a: usize, b: usize| digits.get(a..b)?.parse::<u32>().ok();
+    let date = NaiveDate::from_ymd_opt(num(0, 4)? as i32, num(4, 6)?, num(6, 8)?)?;
+    if digits.len() < 12 {
+        return Some((date, None));
+    }
+    let time = NaiveTime::from_hms_opt(num(8, 10)?, num(10, 12)?, num(12, 14).unwrap_or(0))?;
+    if raw.ends_with('Z') || raw.ends_with('z') {
+        let local = Utc
+            .from_utc_datetime(&date.and_time(time))
+            .with_timezone(&Local)
+            .naive_local();
+        return Some((local.date(), Some(local.time())));
+    }
+    Some((date, Some(time)))
+}
+
 fn format_ics_when(start: &str, end: &str) -> String {
-    let fmt_one = |raw: &str| -> Option<(String, String)> {
-        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() >= 12 {
-            let date = format!("{}.{}.{}", &digits[6..8], &digits[4..6], &digits[0..4]);
-            let time = format!("{}:{}", &digits[8..10], &digits[10..12]);
-            Some((date, time))
-        } else if digits.len() >= 8 {
-            let date = format!("{}.{}.{}", &digits[6..8], &digits[4..6], &digits[0..4]);
-            Some((date, String::new()))
-        } else {
-            None
+    let d = |date: chrono::NaiveDate| date.format("%d.%m.%Y").to_string();
+    let t = |time: chrono::NaiveTime| time.format("%H:%M").to_string();
+    match (parse_ics_datetime(start), parse_ics_datetime(end)) {
+        (Some((d1, Some(t1))), Some((d2, Some(t2)))) if d1 == d2 => {
+            format!("{} · {} – {}", d(d1), t(t1), t(t2))
         }
-    };
-    match (fmt_one(start), fmt_one(end)) {
-        (Some((d1, t1)), Some((_, t2))) if !t1.is_empty() && !t2.is_empty() => {
-            format!("{d1} · {t1} – {t2}")
+        (Some((d1, Some(t1))), Some((d2, Some(t2)))) => {
+            format!("{} {} – {} {}", d(d1), t(t1), d(d2), t(t2))
         }
-        (Some((d1, t1)), _) if !t1.is_empty() => format!("{d1} · {t1}"),
-        (Some((d1, _)), _) => format!("{d1} · Ganztägig"),
+        (Some((d1, Some(t1))), _) => format!("{} · {}", d(d1), t(t1)),
+        // All-day: DTEND is exclusive.
+        (Some((d1, None)), Some((d2, None))) if d2.pred_opt().is_some_and(|last| last > d1) => {
+            format!("{} – {} · Ganztägig", d(d1), d(d2.pred_opt().unwrap_or(d2)))
+        }
+        (Some((d1, None)), _) => format!("{} · Ganztägig", d(d1)),
         _ => "Termin".into(),
     }
 }
@@ -1882,7 +1916,33 @@ mod tests {
         let inv = parse_ics_invite(ics).unwrap();
         assert_eq!(inv.title, "Weekly Sync");
         assert_eq!(inv.location, "Raum 4");
-        assert_eq!(inv.when_label, "20.12.2026 · 09:00 – 09:45");
+        // UTC times are shown in local time.
+        let local = |h: u32, m: u32| {
+            use chrono::TimeZone;
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 20, h, m, 0)
+                .unwrap()
+                .with_timezone(&chrono::Local)
+        };
+        assert_eq!(
+            inv.when_label,
+            format!(
+                "{} · {} – {}",
+                local(9, 0).format("%d.%m.%Y"),
+                local(9, 0).format("%H:%M"),
+                local(9, 45).format("%H:%M")
+            )
+        );
+        let tz = "BEGIN:VEVENT\r\nSUMMARY:x\r\nDTSTART;TZID=\"(UTC+01:00) Berlin\":20261220T100000\r\nDTEND;TZID=\"(UTC+01:00) Berlin\":20261220T104500\r\nEND:VEVENT\r\n";
+        assert_eq!(
+            parse_ics_invite(tz).unwrap().when_label,
+            "20.12.2026 · 10:00 – 10:45"
+        );
+        let allday = "BEGIN:VEVENT\r\nSUMMARY:x\r\nDTSTART;VALUE=DATE:20261220\r\nDTEND;VALUE=DATE:20261223\r\nEND:VEVENT\r\n";
+        assert_eq!(
+            parse_ics_invite(allday).unwrap().when_label,
+            "20.12.2026 – 22.12.2026 · Ganztägig"
+        );
         assert!(inv
             .meeting_url
             .as_deref()
