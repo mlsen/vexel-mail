@@ -2809,12 +2809,34 @@ impl MailRenderer {
         } else {
             input.status_msg
         };
+        // Shortcuts of the current view; the left status text gets whatever room they leave
+        // (both used to claim >50 % of the width and overlapped on long status messages).
+        let right_hints = match input.mode {
+            AppMode::Mail => "j/k Navigieren  ·  / Suche  ·  c Neu  ·  r Antworten  ·  s Stern",
+            AppMode::Calendar => "/ Filtern  ·  Alt+1/2/3 Ansicht  ·  F5 Sync",
+            AppMode::Contacts => "/ Suche  ·  c Neue Mail  ·  Alt+1/2/3 Ansicht",
+        };
+        let hints_style = TextStyle {
+            font_family: mono_font,
+            monospace: true,
+            size: 10.2 * s,
+            color: c_text_muted,
+            align: TextAlign::Right,
+            ..TextStyle::default()
+        };
+        let hints_w = text.measure_width(right_hints, hints_style);
+        let show_hints = hints_w < w * 0.55;
+        let left_w = if show_hints {
+            w - hints_w - 60.0 * s
+        } else {
+            w - 32.0 * s
+        };
         text.draw_text_ellipsized(
             canvas,
             left_status,
             (22.0 * s) as i32,
             st_y as i32,
-            (w * 0.58) as i32,
+            left_w.max(40.0 * s) as i32,
             status_h as i32,
             TextStyle {
                 font_family: if input.hovered_url.is_some() {
@@ -2833,23 +2855,17 @@ impl MailRenderer {
             },
         );
 
-        let right_hints = "j/k Navigieren  ·  / Suche  ·  c Neu  ·  r Antworten  ·  s Stern";
-        text.draw_text(
-            canvas,
-            right_hints,
-            (w * 0.50) as i32,
-            st_y as i32,
-            (w * 0.50 - 10.0 * s) as i32,
-            status_h as i32,
-            TextStyle {
-                font_family: mono_font,
-                monospace: true,
-                size: 10.2 * s,
-                color: c_text_muted,
-                align: TextAlign::Right,
-                ..TextStyle::default()
-            },
-        );
+        if show_hints {
+            text.draw_text(
+                canvas,
+                right_hints,
+                (w * 0.40) as i32,
+                st_y as i32,
+                (w * 0.60 - 10.0 * s) as i32,
+                status_h as i32,
+                hints_style,
+            );
+        }
 
         // ===================================================================
         // 6. COMPOSE MODAL OVERLAY

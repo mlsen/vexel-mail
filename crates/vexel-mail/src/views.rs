@@ -766,7 +766,14 @@ pub fn render_calendar_view(
 
         if let Some(ref url) = ev.meeting_url {
             let jw = 132.0 * s;
-            let jr = UiRect::new(bx + 6.0 * s, dy, jw, bh);
+            // Not enough room next to the RSVP buttons: put "Beitreten" on its own row instead
+            // of letting it run past the panel edge.
+            let jr = if bx + 6.0 * s + jw > detail_x + detail_w - dpad {
+                dy += bh + 8.0 * s;
+                UiRect::new(detail_x + dpad, dy, jw, bh)
+            } else {
+                UiRect::new(bx + 6.0 * s, dy, jw, bh)
+            };
             canvas.fill_rounded_rect(jr.x, jr.y, jr.w, jr.h, 5.0 * s, pal.accent);
             text.draw_text(
                 canvas,
