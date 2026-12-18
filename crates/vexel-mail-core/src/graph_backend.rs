@@ -1,0 +1,773 @@
+use std::fs;
+use std::path::Path;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::json;
+use tracing::{debug, info, warn};
+
+use crate::backend::SyncSummary;
+use crate::config::AccountConfig;
+use crate::error::{CoreError, Result};
+use crate::graph_auth::ensure_valid_access_token;
+use crate::mime::{html_to_reader_text, sanitize_filename};
+use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, ProtocolKind};
+use crate::rich_html::{has_markdown_formatting, markdown_to_email_html};
+use crate::secrets::CredentialStore;
+use crate::store::MailStore;
+
+const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+
+#[derive(Debug, Clone)]
+pub struct GraphProfile {
+    pub display_name: String,
+    pub email: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeResponse {
+    #[serde(rename = "displayName", default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    mail: Option<String>,
+    #[serde(rename = "userPrincipalName", default)]
+    user_principal_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MailFoldersResponse {
+    #[serde(default)]
+    value: Vec<GraphFolder>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphFolder {
+    id: String,
+    #[serde(rename = "displayName", default)]
+    display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessagesListResponse {
+    #[serde(default)]
+    value: Vec<GraphMessage>,
+    #[serde(rename = "@odata.nextLink", default)]
+    next_link: Option<String>,
+    #[serde(rename = "@odata.deltaLink", default)]
+    delta_link: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphMessage {
+    id: String,
+    #[serde(rename = "@removed", default)]
+    removed: Option<serde_json::Value>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(rename = "bodyPreview", default)]
+    body_preview: Option<String>,
+    #[serde(default)]
+    body: Option<GraphItemBody>,
+    #[serde(default)]
+    from: Option<GraphRecipient>,
+    #[serde(rename = "toRecipients", default)]
+    to_recipients: Vec<GraphRecipient>,
+    #[serde(rename = "receivedDateTime", default)]
+    received_date_time: Option<String>,
+    #[serde(rename = "isRead", default)]
+    is_read: Option<bool>,
+    #[serde(default)]
+    flag: Option<GraphFlag>,
+    #[serde(rename = "hasAttachments", default)]
+    has_attachments: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphItemBody {
+    #[serde(rename = "contentType", default)]
+    content_type: String,
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphRecipient {
+    #[serde(rename = "emailAddress", default)]
+    email_address: Option<GraphEmailAddress>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphEmailAddress {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    address: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphFlag {
+    #[serde(rename = "flagStatus", default)]
+    flag_status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachmentsResponse {
+    #[serde(default)]
+    value: Vec<GraphAttachment>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphAttachment {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "contentType", default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(rename = "isInline", default)]
+    is_inline: Option<bool>,
+    #[serde(rename = "contentBytes", default)]
+    content_bytes: Option<String>,
+}
+
+/// Fetches the signed-in user's profile (`displayName` & email) via `GET /v1.0/me`.
+pub fn fetch_profile(access_token: &str) -> Result<GraphProfile> {
+    let url = format!("{GRAPH_BASE}/me?$select=displayName,mail,userPrincipalName");
+    let me: MeResponse = graph_get_json(&url, access_token)?;
+    let email = me
+        .mail
+        .filter(|s| !s.trim().is_empty())
+        .or(me.user_principal_name)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            CoreError::Backend("Microsoft Graph Profil enthält keine E-Mail-Adresse.".into())
+        })?;
+    let display_name = me
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| email.split('@').next().unwrap_or(&email).to_string());
+    Ok(GraphProfile {
+        display_name,
+        email,
+    })
+}
+
+pub struct GraphBackend {
+    cfg: AccountConfig,
+    access_token: String,
+}
+
+impl GraphBackend {
+    pub fn from_config(cfg: &AccountConfig, secrets: &CredentialStore) -> Result<Self> {
+        if cfg.protocol != ProtocolKind::Exchange365 {
+            return Err(CoreError::Backend(format!(
+                "Konto '{}' ist kein Exchange-365-Konto",
+                cfg.id
+            )));
+        }
+        let access_token = ensure_valid_access_token(cfg, secrets)?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            access_token,
+        })
+    }
+
+    pub fn with_token(cfg: AccountConfig, access_token: String) -> Self {
+        Self { cfg, access_token }
+    }
+
+    pub fn test_connection(&self) -> Result<String> {
+        let profile = fetch_profile(&self.access_token)?;
+        let folders: MailFoldersResponse = graph_get_json(
+            &format!("{GRAPH_BASE}/me/mailFolders?$top=50&$select=id,displayName"),
+            &self.access_token,
+        )?;
+        Ok(format!(
+            "Exchange 365 verbunden als {} ({} Ordner)",
+            profile.email,
+            folders.value.len()
+        ))
+    }
+
+    /// Synchronizes folders and messages (with incremental `@odata.deltaLink` when available).
+    pub fn sync_account(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        max_per_folder: usize,
+    ) -> Result<SyncSummary> {
+        store.upsert_account(&self.cfg.to_account())?;
+
+        // Resolve well-known folder IDs so German/English/localized mailboxes map 100% accurately
+        let mut well_known_roles: Vec<(String, FolderRole)> = Vec::new();
+        for (wk_name, role) in [
+            ("inbox", FolderRole::Inbox),
+            ("sentitems", FolderRole::Sent),
+            ("drafts", FolderRole::Drafts),
+            ("archive", FolderRole::Archive),
+            ("deleteditems", FolderRole::Trash),
+            ("junkemail", FolderRole::Spam),
+        ] {
+            if let Ok(gf) = graph_get_json::<GraphFolder>(
+                &format!("{GRAPH_BASE}/me/mailFolders/{wk_name}?$select=id,displayName"),
+                &self.access_token,
+            ) {
+                well_known_roles.push((gf.id, role));
+            }
+        }
+
+        let resp: MailFoldersResponse = graph_get_json(
+            &format!("{GRAPH_BASE}/me/mailFolders?$top=50&$select=id,displayName"),
+            &self.access_token,
+        )?;
+
+        let mut folders = Vec::new();
+        for gf in resp.value {
+            let role = well_known_roles
+                .iter()
+                .find(|(id, _)| id == &gf.id)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| classify_graph_folder(&gf.display_name));
+
+            let folder = Folder {
+                id: graph_folder_id(&self.cfg.id, &gf.id),
+                account_id: self.cfg.id.clone(),
+                name: display_name_for_graph_folder(&gf.display_name, role),
+                remote_name: gf.id,
+                role,
+                unread_count: 0,
+            };
+            store.upsert_folder(&folder)?;
+            folders.push(folder);
+        }
+
+        let mut total = SyncSummary::default();
+        for folder in &folders {
+            let limit = match folder.role {
+                FolderRole::Inbox => max_per_folder.max(15),
+                FolderRole::Sent | FolderRole::Drafts => (max_per_folder / 2).clamp(10, 30),
+                FolderRole::Archive | FolderRole::Trash => 15,
+                FolderRole::Spam | FolderRole::Custom => 0,
+            };
+            if limit == 0 {
+                continue;
+            }
+            match self.sync_folder(store, attachments_dir, folder, limit) {
+                Ok(s) => {
+                    total.fetched += s.fetched;
+                    total.updated += s.updated;
+                }
+                Err(err) => {
+                    warn!(
+                        account = %self.cfg.id,
+                        folder = %folder.name,
+                        error = %err,
+                        "failed to sync Exchange 365 folder"
+                    );
+                }
+            }
+        }
+
+        info!(
+            account = %self.cfg.id,
+            fetched = total.fetched,
+            updated = total.updated,
+            "Exchange 365 Graph sync complete"
+        );
+        Ok(total)
+    }
+
+    pub fn sync_folder(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        folder: &Folder,
+        max_messages: usize,
+    ) -> Result<SyncSummary> {
+        let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
+        let stored_delta = store.get_delta_link(&self.cfg.id, &folder.id)?;
+        let mut summary = SyncSummary::default();
+
+        if let Some(delta_url) = stored_delta {
+            // Fast incremental delta sync!
+            let mut next_url = Some(delta_url);
+            let mut pages = 0usize;
+            while let Some(url) = next_url.take() {
+                pages += 1;
+                if pages > 8 {
+                    break;
+                }
+                let page: MessagesListResponse = match graph_get_json(&url, &self.access_token) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        warn!(folder = %folder.name, error = %err, "delta link expired or invalid, falling back to full page sync");
+                        return self.sync_folder_recent(
+                            store,
+                            attachments_dir,
+                            folder,
+                            max_messages,
+                        );
+                    }
+                };
+                for gm in page.value {
+                    let msg_id = graph_message_id(&self.cfg.id, &gm.id);
+                    if gm.removed.is_some() {
+                        let _ = store.delete_message(&msg_id);
+                        summary.updated += 1;
+                        continue;
+                    }
+                    let is_existing = existing.contains_key(&gm.id);
+                    self.store_graph_message(store, attachments_dir, folder, gm)?;
+                    if is_existing {
+                        summary.updated += 1;
+                    } else {
+                        summary.fetched += 1;
+                    }
+                }
+                if let Some(dl) = page.delta_link {
+                    let _ = store.set_delta_link(&self.cfg.id, &folder.id, &dl);
+                }
+                next_url = page.next_link;
+            }
+            return Ok(summary);
+        }
+
+        self.sync_folder_recent(store, attachments_dir, folder, max_messages)
+    }
+
+    fn sync_folder_recent(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        folder: &Folder,
+        max_messages: usize,
+    ) -> Result<SyncSummary> {
+        let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
+        let select = "id,subject,bodyPreview,body,from,toRecipients,receivedDateTime,isRead,flag,hasAttachments";
+        let url = format!(
+            "{GRAPH_BASE}/me/mailFolders/{}/messages?$top={}&$orderby=receivedDateTime%20desc&$select={}",
+            folder.remote_name, max_messages, select
+        );
+        let page: MessagesListResponse = graph_get_json(&url, &self.access_token)?;
+        let mut summary = SyncSummary::default();
+
+        for gm in page.value {
+            let is_existing = existing.contains_key(&gm.id);
+            self.store_graph_message(store, attachments_dir, folder, gm)?;
+            if is_existing {
+                summary.updated += 1;
+            } else {
+                summary.fetched += 1;
+            }
+        }
+
+        // Prime a lightweight delta link for Inbox so future background ticks use Delta Sync
+        if folder.role == FolderRole::Inbox {
+            let delta_init = format!(
+                "{GRAPH_BASE}/me/mailFolders/{}/messages/delta?$top=50&$select={}",
+                folder.remote_name, select
+            );
+            if let Ok(resp) =
+                graph_get_json::<MessagesListResponse>(&delta_init, &self.access_token)
+            {
+                if let Some(dl) = resp.delta_link {
+                    let _ = store.set_delta_link(&self.cfg.id, &folder.id, &dl);
+                }
+            }
+        }
+
+        debug!(
+            account = %self.cfg.id,
+            folder = %folder.name,
+            fetched = summary.fetched,
+            updated = summary.updated,
+            "synced Graph folder"
+        );
+        Ok(summary)
+    }
+
+    fn store_graph_message(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        folder: &Folder,
+        gm: GraphMessage,
+    ) -> Result<()> {
+        let msg_id = graph_message_id(&self.cfg.id, &gm.id);
+
+        let (sender_name, sender_email) = gm
+            .from
+            .and_then(|r| r.email_address)
+            .map(|ea| {
+                let addr = ea.address.unwrap_or_else(|| "unknown@invalid".into());
+                let name = ea
+                    .name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| addr.clone());
+                (name, addr)
+            })
+            .unwrap_or_else(|| ("Unbekannt".into(), "unknown@invalid".into()));
+
+        let recipients: Vec<String> = gm
+            .to_recipients
+            .into_iter()
+            .filter_map(|r| r.email_address.and_then(|a| a.address))
+            .collect();
+
+        let subject = gm
+            .subject
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "(Kein Betreff)".into());
+
+        let (body_text, body_html) = match gm.body {
+            Some(b) if b.content_type.eq_ignore_ascii_case("html") => {
+                let text = html_to_reader_text(&b.content);
+                let html = if b.content.trim().is_empty() {
+                    None
+                } else {
+                    Some(b.content)
+                };
+                (text, html)
+            }
+            Some(b) => (b.content, None),
+            None => (gm.body_preview.clone().unwrap_or_default(), None),
+        };
+
+        let snippet = gm
+            .body_preview
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| body_text.chars().take(140).collect());
+
+        let received_at = gm
+            .received_date_time
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+
+        let unread = !gm.is_read.unwrap_or(true);
+        let flagged = gm
+            .flag
+            .as_ref()
+            .is_some_and(|f| f.flag_status.eq_ignore_ascii_case("flagged"));
+
+        let mut attachments = Vec::new();
+        if gm.has_attachments.unwrap_or(false) {
+            if let Ok(atts) = self.fetch_and_cache_attachments(&gm.id, &msg_id, attachments_dir) {
+                attachments = atts;
+            }
+        }
+
+        let msg = Message {
+            id: msg_id,
+            account_id: self.cfg.id.clone(),
+            account_protocol: ProtocolKind::Exchange365,
+            folder_id: folder.id.clone(),
+            folder_role: folder.role,
+            remote_uid: gm.id,
+            sender_name,
+            sender_email,
+            recipients: if recipients.is_empty() {
+                vec![self.cfg.email.clone()]
+            } else {
+                recipients
+            },
+            subject,
+            snippet,
+            body_text,
+            body_html,
+            received_at,
+            unread,
+            flagged,
+            attachments,
+            invite: None,
+        };
+        store.upsert_message(&msg)
+    }
+
+    fn fetch_and_cache_attachments(
+        &self,
+        remote_msg_id: &str,
+        local_msg_id: &str,
+        attachments_dir: &Path,
+    ) -> Result<Vec<Attachment>> {
+        let url = format!("{GRAPH_BASE}/me/messages/{remote_msg_id}/attachments");
+        let resp: AttachmentsResponse = graph_get_json(&url, &self.access_token)?;
+        let mut out = Vec::new();
+        let dir = attachments_dir.join(sanitize_filename(local_msg_id));
+
+        for (idx, ga) in resp.value.into_iter().enumerate() {
+            if ga.is_inline.unwrap_or(false) {
+                continue;
+            }
+            let filename = ga
+                .name
+                .as_deref()
+                .map(sanitize_filename)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("anhang-{}.bin", idx + 1));
+            let mime_type = ga
+                .content_type
+                .unwrap_or_else(|| "application/octet-stream".into());
+            let mut size_bytes = ga.size.unwrap_or(0);
+            let mut local_path = None;
+
+            if let Some(b64) = ga.content_bytes {
+                if let Ok(bytes) = BASE64_STD.decode(b64.trim()) {
+                    size_bytes = bytes.len() as u64;
+                    let _ = fs::create_dir_all(&dir);
+                    let target = dir.join(&filename);
+                    if fs::write(&target, &bytes).is_ok() {
+                        local_path = Some(target.to_string_lossy().into_owned());
+                    }
+                }
+            }
+
+            out.push(Attachment {
+                id: if ga.id.is_empty() {
+                    format!("{local_msg_id}:att:{idx}")
+                } else {
+                    ga.id
+                },
+                filename,
+                mime_type,
+                size_bytes,
+                local_path,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn set_read_remote(&self, remote_id: &str, read: bool) -> Result<()> {
+        let url = format!("{GRAPH_BASE}/me/messages/{remote_id}");
+        graph_patch_json(&url, &self.access_token, &json!({ "isRead": read }))
+    }
+
+    pub fn set_flagged_remote(&self, remote_id: &str, flagged: bool) -> Result<()> {
+        let url = format!("{GRAPH_BASE}/me/messages/{remote_id}");
+        let status = if flagged { "flagged" } else { "notFlagged" };
+        graph_patch_json(
+            &url,
+            &self.access_token,
+            &json!({ "flag": { "flagStatus": status } }),
+        )
+    }
+
+    pub fn move_remote(&self, remote_id: &str, dest_folder_remote_id: &str) -> Result<()> {
+        let url = format!("{GRAPH_BASE}/me/messages/{remote_id}/move");
+        graph_post_json(
+            &url,
+            &self.access_token,
+            &json!({ "destinationId": dest_folder_remote_id }),
+        )
+    }
+
+    pub fn send_mail(&self, draft: &OutgoingDraft) -> Result<()> {
+        if draft.to.is_empty() {
+            return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
+        }
+        let to_recipients: Vec<serde_json::Value> = draft
+            .to
+            .iter()
+            .map(|addr| json!({ "emailAddress": { "address": addr } }))
+            .collect();
+        let cc_recipients: Vec<serde_json::Value> = draft
+            .cc
+            .iter()
+            .map(|addr| json!({ "emailAddress": { "address": addr } }))
+            .collect();
+
+        let (content_type, content) = if has_markdown_formatting(&draft.body_text) {
+            ("HTML", markdown_to_email_html(&draft.body_text))
+        } else {
+            ("Text", draft.body_text.clone())
+        };
+
+        let payload = json!({
+            "message": {
+                "subject": draft.subject.trim(),
+                "body": {
+                    "contentType": content_type,
+                    "content": content
+                },
+                "toRecipients": to_recipients,
+                "ccRecipients": cc_recipients
+            },
+            "saveToSentItems": true
+        });
+
+        let url = format!("{GRAPH_BASE}/me/sendMail");
+        graph_post_json(&url, &self.access_token, &payload)?;
+        info!(account = %self.cfg.id, to = ?draft.to, "Exchange 365 Graph mail sent");
+        Ok(())
+    }
+}
+
+fn graph_get_json<T: for<'de> Deserialize<'de>>(url: &str, token: &str) -> Result<T> {
+    let resp = ureq::get(url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/json")
+        .call();
+    match resp {
+        Ok(ok) => ok
+            .into_json()
+            .map_err(|e| CoreError::Backend(format!("Graph JSON-Fehler: {e}"))),
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            Err(CoreError::Backend(format!(
+                "Microsoft Graph HTTP {code}: {}",
+                extract_graph_error(&body)
+            )))
+        }
+        Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
+    }
+}
+
+fn graph_patch_json(url: &str, token: &str, body: &serde_json::Value) -> Result<()> {
+    let resp = ureq::request("PATCH", url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .send_json(body);
+    match resp {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(code, r)) => {
+            let txt = r.into_string().unwrap_or_default();
+            Err(CoreError::Backend(format!(
+                "Microsoft Graph PATCH HTTP {code}: {}",
+                extract_graph_error(&txt)
+            )))
+        }
+        Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
+    }
+}
+
+fn graph_post_json(url: &str, token: &str, body: &serde_json::Value) -> Result<()> {
+    let resp = ureq::post(url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .send_json(body);
+    match resp {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(code, r)) => {
+            let txt = r.into_string().unwrap_or_default();
+            Err(CoreError::Backend(format!(
+                "Microsoft Graph POST HTTP {code}: {}",
+                extract_graph_error(&txt)
+            )))
+        }
+        Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
+    }
+}
+
+fn extract_graph_error(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(msg) = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+        {
+            return msg.to_string();
+        }
+    }
+    body.chars().take(180).collect()
+}
+
+fn graph_folder_id(account_id: &str, remote_id: &str) -> String {
+    // Keep ID compact & filesystem-safe using a short hash of the long Graph folder ID
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in remote_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{account_id}:gf-{h:016x}")
+}
+
+fn graph_message_id(account_id: &str, remote_id: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in remote_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{account_id}:gm-{h:016x}")
+}
+
+pub fn classify_graph_folder(display_name: &str) -> FolderRole {
+    match display_name.trim().to_ascii_lowercase().as_str() {
+        "inbox" | "posteingang" => FolderRole::Inbox,
+        "sent items" | "sent" | "gesendete elemente" | "gesendet" => FolderRole::Sent,
+        "drafts" | "entwürfe" | "entwuerfe" => FolderRole::Drafts,
+        "archive" | "archiv" => FolderRole::Archive,
+        "deleted items" | "trash" | "gelöschte elemente" | "papierkorb" => FolderRole::Trash,
+        "junk email" | "junk-e-mail" | "spam" => FolderRole::Spam,
+        _ => FolderRole::Custom,
+    }
+}
+
+fn display_name_for_graph_folder(display_name: &str, role: FolderRole) -> String {
+    match role {
+        FolderRole::Inbox => "Posteingang".into(),
+        FolderRole::Sent => "Gesendet".into(),
+        FolderRole::Drafts => "Entwürfe".into(),
+        FolderRole::Archive => "Archiv".into(),
+        FolderRole::Trash => "Papierkorb".into(),
+        FolderRole::Spam => "Spam".into(),
+        FolderRole::Custom => display_name.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_german_and_english_m365_folders() {
+        assert_eq!(classify_graph_folder("Posteingang"), FolderRole::Inbox);
+        assert_eq!(classify_graph_folder("Inbox"), FolderRole::Inbox);
+        assert_eq!(
+            classify_graph_folder("Gesendete Elemente"),
+            FolderRole::Sent
+        );
+        assert_eq!(classify_graph_folder("Sent Items"), FolderRole::Sent);
+        assert_eq!(classify_graph_folder("Entwürfe"), FolderRole::Drafts);
+        assert_eq!(
+            classify_graph_folder("Gelöschte Elemente"),
+            FolderRole::Trash
+        );
+        assert_eq!(classify_graph_folder("Junk-E-Mail"), FolderRole::Spam);
+        assert_eq!(classify_graph_folder("Projekte"), FolderRole::Custom);
+    }
+
+    #[test]
+    fn parses_graph_delta_response_json() {
+        let sample = r#"{
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=xyz",
+            "value": [
+                {
+                    "id": "AAMk123",
+                    "subject": "Q1 Sync",
+                    "bodyPreview": "Hallo Team",
+                    "body": { "contentType": "html", "content": "<p>Hallo <b>Team</b></p>" },
+                    "from": { "emailAddress": { "name": "Anna", "address": "anna@firma.de" } },
+                    "toRecipients": [ { "emailAddress": { "address": "ml@firma.de" } } ],
+                    "receivedDateTime": "2026-12-18T17:00:00Z",
+                    "isRead": false,
+                    "flag": { "flagStatus": "flagged" },
+                    "hasAttachments": false
+                },
+                {
+                    "id": "AAMkOld",
+                    "@removed": { "reason": "deleted" }
+                }
+            ]
+        }"#;
+        let parsed: MessagesListResponse = serde_json::from_str(sample).unwrap();
+        assert!(parsed.delta_link.is_some());
+        assert_eq!(parsed.value.len(), 2);
+        assert_eq!(parsed.value[0].subject.as_deref(), Some("Q1 Sync"));
+        assert!(parsed.value[1].removed.is_some());
+    }
+}

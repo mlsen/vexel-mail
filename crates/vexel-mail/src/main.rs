@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
@@ -34,14 +35,17 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_mail_core::{
-    guess_imap_smtp_hosts, sanitize_html_for_browser, seed_demo_data_if_empty, Account,
-    AccountConfig, AppConfig, CredentialStore, Folder, FolderRole, FolderSelection, ImapBackend,
-    ListFilter, MailStore, MailboxCounts, Message, OutgoingDraft, ProtocolKind, SecretStorageKind,
+    delete_token_bundle, fetch_profile, guess_imap_smtp_hosts, login_pkce_loopback,
+    poll_device_code, sanitize_html_for_browser, save_token_bundle, seed_demo_data_if_empty,
+    start_device_code, Account, AccountConfig, AppConfig, CredentialStore, Folder, FolderRole,
+    FolderSelection, GraphBackend, ImapBackend, ListFilter, MailStore, MailboxCounts, Message,
+    OutgoingDraft, ProtocolKind, SecretStorageKind,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
-    send_desktop_notification, ui_layout_scale, AppearanceWatcher, Canvas, FractionalScaleHandler,
-    FractionalScaling, InputKey, KeyRepeater, SurfaceScale, TextEngine, TextInput, TextInputEvent,
+    send_desktop_notification, ui_layout_scale, write_clipboard_text, AppearanceWatcher, Canvas,
+    FractionalScaleHandler, FractionalScaling, InputKey, KeyRepeater, SurfaceScale, TextEngine,
+    TextInput, TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -51,7 +55,8 @@ use wayland_client::{
 
 use crate::theme::{next_builtin_theme, resolve_initial_theme};
 use crate::ui::{
-    AccountModalState, ComposeState, FocusTarget, MailRenderInput, MailRenderer, UiHit,
+    AccountModalState, AccountModalTab, ComposeState, FocusTarget, M365AuthUiPrompt,
+    MailRenderInput, MailRenderer, UiHit,
 };
 use crate::waker::Waker;
 use crate::worker::{SyncWorker, WorkerCmd, WorkerEvent};
@@ -120,11 +125,29 @@ enum AccountCommand {
         #[arg(long)]
         skip_test: bool,
     },
+    /// Add an Exchange 365 (Microsoft Graph) account via OAuth2 PKCE or Device Code
+    AddM365 {
+        /// Entra ID Application (Client) ID
+        #[arg(long)]
+        client_id: String,
+        /// Tenant ID, 'common', or 'organizations' (defaults to 'common')
+        #[arg(long, default_value = "common")]
+        tenant_id: String,
+        /// Use Device Code flow instead of local browser loopback PKCE
+        #[arg(long)]
+        device_code: bool,
+        /// Optional custom account ID
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional display name override
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// List configured accounts
     List,
-    /// Test IMAP login for an account ID
+    /// Test connection for an account ID (IMAP or Exchange 365)
     Test { id: String },
-    /// Remove a configured account and its stored password
+    /// Remove a configured account and its stored credentials
     Remove { id: String },
 }
 
@@ -140,6 +163,20 @@ fn slugify_account_id(email: &str) -> String {
         })
         .collect();
     format!("imap-{}", base.trim_matches('-'))
+}
+
+fn slugify_m365_account_id(email: &str) -> String {
+    let base: String = email
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("m365-{}", base.trim_matches('-'))
 }
 
 fn parse_host_port(raw: &str, default_port: u16) -> (String, u16) {
@@ -167,13 +204,26 @@ fn run_account_cli(action: AccountCommand) -> i32 {
                 return 0;
             }
             for acc in &cfg.accounts {
+                let endpoint = match acc.protocol {
+                    ProtocolKind::Imap => format!(
+                        "{}:{}",
+                        acc.imap_host.as_deref().unwrap_or("-"),
+                        acc.effective_imap_port()
+                    ),
+                    ProtocolKind::Exchange365 => {
+                        format!(
+                            "graph.microsoft.com (tenant: {})",
+                            acc.effective_tenant_id()
+                        )
+                    }
+                    ProtocolKind::ExchangeOnPrem => "ews (planned)".into(),
+                };
                 println!(
-                    "{:<24} {:<6} {:<28} {}:{}",
+                    "{:<24} {:<6} {:<28} {}",
                     acc.id,
                     acc.protocol.badge_label(),
                     acc.email,
-                    acc.imap_host.as_deref().unwrap_or("-"),
-                    acc.effective_imap_port()
+                    endpoint
                 );
             }
             0
@@ -184,7 +234,19 @@ fn run_account_cli(action: AccountCommand) -> i32 {
                 eprintln!("Konto '{id}' nicht gefunden.");
                 return 1;
             };
-            match ImapBackend::from_config(acc, &secrets).and_then(|b| b.test_connection()) {
+            let result = match acc.protocol {
+                ProtocolKind::Imap => {
+                    ImapBackend::from_config(acc, &secrets).and_then(|b| b.test_connection())
+                }
+                ProtocolKind::Exchange365 => {
+                    GraphBackend::from_config(acc, &secrets).and_then(|b| b.test_connection())
+                }
+                ProtocolKind::ExchangeOnPrem => {
+                    eprintln!("On-Premises Exchange (EWS) ist noch nicht implementiert.");
+                    return 1;
+                }
+            };
+            match result {
                 Ok(msg) => {
                     println!("OK: {msg}");
                     0
@@ -206,10 +268,109 @@ fn run_account_cli(action: AccountCommand) -> i32 {
                 return 1;
             }
             secrets.delete_password(&id);
+            delete_token_bundle(&secrets, &id);
             if let Ok(store) = MailStore::open(&cfg.resolved_db_path()) {
                 let _ = store.remove_account(&id);
             }
             println!("Konto '{id}' entfernt.");
+            0
+        }
+
+        AccountCommand::AddM365 {
+            client_id,
+            tenant_id,
+            device_code,
+            id,
+            name,
+        } => {
+            let stop = AtomicBool::new(false);
+            let bundle = if device_code {
+                println!("Starte Microsoft Device-Code Login (Tenant: {tenant_id})...");
+                let prompt = match start_device_code(&tenant_id, &client_id) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        eprintln!("Device-Code Start fehlgeschlagen: {err}");
+                        return 1;
+                    }
+                };
+                println!("\n  URL : {}", prompt.verification_uri);
+                println!("  Code: {}\n", prompt.user_code);
+                println!("Warte auf Bestätigung im Browser...");
+                match poll_device_code(&tenant_id, &client_id, &prompt, &stop) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!("Device-Code Anmeldung fehlgeschlagen: {err}");
+                        return 1;
+                    }
+                }
+            } else {
+                println!("Starte Microsoft OAuth2 PKCE Login (Tenant: {tenant_id})...");
+                match login_pkce_loopback(&tenant_id, &client_id, &stop, |auth_url| {
+                    println!("Öffne im Browser:\n  {auth_url}\n");
+                    let _ = Command::new("xdg-open")
+                        .arg(auth_url)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!("PKCE Anmeldung fehlgeschlagen: {err}");
+                        return 1;
+                    }
+                }
+            };
+
+            let profile = match fetch_profile(&bundle.access_token) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Microsoft Graph Profilabfrage fehlgeschlagen: {err}");
+                    return 1;
+                }
+            };
+            let email = profile.email;
+            let acc_id = id.unwrap_or_else(|| slugify_m365_account_id(&email));
+            let display_name = name.unwrap_or(profile.display_name);
+            let acc_cfg = AccountConfig::new_exchange365(
+                acc_id.clone(),
+                display_name,
+                email.clone(),
+                tenant_id,
+                client_id,
+            );
+
+            match save_token_bundle(&secrets, &acc_id, &bundle) {
+                Ok(SecretStorageKind::SecretService) => {
+                    println!("OAuth2-Tokens im System-Keyring (Secret Service) gespeichert.");
+                }
+                Ok(SecretStorageKind::LocalProtectedFile) => {
+                    println!(
+                        "OAuth2-Tokens in ~/.config/vexel-mail/secrets.toml (0600) gespeichert."
+                    );
+                }
+                Err(err) => {
+                    eprintln!("OAuth2-Tokens konnten nicht gespeichert werden: {err}");
+                    return 1;
+                }
+            }
+
+            cfg.upsert_account_config(acc_cfg.clone());
+            if let Err(err) = cfg.save_default() {
+                eprintln!("Config konnte nicht gespeichert werden: {err}");
+                return 1;
+            }
+            if let Ok(store) = MailStore::open(&cfg.resolved_db_path()) {
+                let _ = store.remove_demo_accounts();
+                let _ = store.upsert_account(&acc_cfg.to_account());
+            }
+
+            println!(
+                "Exchange 365 Konto '{}' ({}) gespeichert in {}.",
+                acc_id,
+                email,
+                AppConfig::default_config_path().display()
+            );
             0
         }
 
@@ -448,9 +609,24 @@ impl MailApp {
                     self.reload_from_store();
                     self.set_status(msg);
                 }
+                WorkerEvent::M365AuthPrompt { title, url, code } => {
+                    if let Some(ref c) = code {
+                        let _ = write_clipboard_text(c);
+                    }
+                    let status = if let Some(ref c) = code {
+                        format!("Code {c} kopiert — {url} öffnen und bestätigen")
+                    } else {
+                        format!("Microsoft Anmeldung im Browser geöffnet ({url})")
+                    };
+                    self.account_modal.m365_prompt = Some(M365AuthUiPrompt { title, url, code });
+                    self.account_modal.error_msg = None;
+                    self.set_status(status);
+                }
                 WorkerEvent::AccountAdded { cfg, summary } => {
                     self.syncing = false;
                     self.account_modal.open = false;
+                    self.account_modal.m365_prompt = None;
+                    self.account_modal.error_msg = None;
                     self.focus = FocusTarget::None;
                     self.selection = FolderSelection::AccountInbox(cfg.id);
                     self.reload_from_store();
@@ -459,6 +635,7 @@ impl MailApp {
                 WorkerEvent::Error(err) => {
                     self.syncing = false;
                     if self.account_modal.open {
+                        self.account_modal.m365_prompt = None;
                         self.account_modal.error_msg = Some(err.clone());
                     }
                     self.set_status(err);
@@ -503,7 +680,10 @@ impl MailApp {
                     self.counts.unread_inbox = self.counts.unread_inbox.saturating_sub(1);
                 }
                 let _ = self.store.set_unread(&id, false);
-                if hdr.account_protocol == ProtocolKind::Imap {
+                if matches!(
+                    hdr.account_protocol,
+                    ProtocolKind::Imap | ProtocolKind::Exchange365
+                ) {
                     imap_mark_read = Some((
                         hdr.account_id.clone(),
                         hdr.folder_id.clone(),
@@ -669,6 +849,40 @@ impl MailApp {
         });
     }
 
+    fn start_m365_login(&mut self, device_code: bool) {
+        self.account_modal.error_msg = None;
+        self.account_modal.m365_prompt = None;
+        let client_id = self.account_modal.m365_client_id.text().trim().to_string();
+        if client_id.is_empty() {
+            self.account_modal.error_msg =
+                Some("Bitte deine Entra ID Application (Client) ID eingeben.".into());
+            self.set_status("Bitte Entra ID Client-ID eingeben");
+            self.focus = FocusTarget::AccountM365ClientId;
+            return;
+        }
+        let tenant_raw = self.account_modal.m365_tenant_id.text().trim();
+        let tenant_id = if tenant_raw.is_empty() {
+            "common".to_string()
+        } else {
+            tenant_raw.to_string()
+        };
+
+        self.syncing = true;
+        if device_code {
+            self.set_status("Fordere Microsoft Device-Code an...");
+            self.worker.send(WorkerCmd::StartM365DeviceCodeLogin {
+                tenant_id,
+                client_id,
+            });
+        } else {
+            self.set_status("Starte Microsoft Browser-Login (PKCE)...");
+            self.worker.send(WorkerCmd::StartM365PkceLogin {
+                tenant_id,
+                client_id,
+            });
+        }
+    }
+
     fn open_compose_new(&mut self) {
         let acc = match &self.selection {
             FolderSelection::AccountInbox(id) => self.accounts.iter().find(|a| &a.id == id),
@@ -714,7 +928,10 @@ impl MailApp {
         {
             self.reload_from_store();
             self.set_status(label);
-            if msg.account_protocol == ProtocolKind::Imap {
+            if matches!(
+                msg.account_protocol,
+                ProtocolKind::Imap | ProtocolKind::Exchange365
+            ) {
                 if let Some(dest) = to_remote {
                     self.worker.send(WorkerCmd::MoveMessage {
                         account_id: msg.account_id,
@@ -738,7 +955,10 @@ impl MailApp {
             UiHit::AddAccountBtn => {
                 self.compose.open = false;
                 self.account_modal.open_fresh();
-                self.focus = FocusTarget::AccountEmail;
+                self.focus = match self.account_modal.tab {
+                    AccountModalTab::Imap => FocusTarget::AccountEmail,
+                    AccountModalTab::Exchange365 => FocusTarget::AccountM365ClientId,
+                };
                 self.dirty = true;
             }
             UiHit::SearchBox => {
@@ -802,7 +1022,10 @@ impl MailApp {
                         } else {
                             "Markierung entfernt"
                         });
-                        if msg.account_protocol == ProtocolKind::Imap {
+                        if matches!(
+                            msg.account_protocol,
+                            ProtocolKind::Imap | ProtocolKind::Exchange365
+                        ) {
                             self.worker.send(WorkerCmd::SetFlagged {
                                 account_id: msg.account_id,
                                 folder_remote: self.folder_remote_name(&msg.folder_id),
@@ -838,7 +1061,10 @@ impl MailApp {
                         } else {
                             "Als gelesen markiert"
                         });
-                        if msg.account_protocol == ProtocolKind::Imap {
+                        if matches!(
+                            msg.account_protocol,
+                            ProtocolKind::Imap | ProtocolKind::Exchange365
+                        ) {
                             self.worker.send(WorkerCmd::SetRead {
                                 account_id: msg.account_id,
                                 folder_remote: self.folder_remote_name(&msg.folder_id),
@@ -949,8 +1175,20 @@ impl MailApp {
             }
             UiHit::ComposeSend => self.send_compose(),
             UiHit::AccountClose | UiHit::AccountCancel => {
+                self.worker.send(WorkerCmd::CancelOAuthLogin);
                 self.account_modal.open = false;
+                self.account_modal.m365_prompt = None;
+                self.syncing = false;
                 self.focus = FocusTarget::None;
+                self.dirty = true;
+            }
+            UiHit::AccountTabSelect(tab) => {
+                self.account_modal.tab = tab;
+                self.account_modal.error_msg = None;
+                self.focus = match tab {
+                    AccountModalTab::Imap => FocusTarget::AccountEmail,
+                    AccountModalTab::Exchange365 => FocusTarget::AccountM365ClientId,
+                };
                 self.dirty = true;
             }
             UiHit::AccountFieldEmail => {
@@ -973,6 +1211,14 @@ impl MailApp {
                 self.focus = FocusTarget::AccountPassword;
                 self.dirty = true;
             }
+            UiHit::AccountFieldM365ClientId => {
+                self.focus = FocusTarget::AccountM365ClientId;
+                self.dirty = true;
+            }
+            UiHit::AccountFieldM365TenantId => {
+                self.focus = FocusTarget::AccountM365TenantId;
+                self.dirty = true;
+            }
             UiHit::AccountTogglePasswordReveal => {
                 self.account_modal.password.toggle_reveal();
                 self.focus = FocusTarget::AccountPassword;
@@ -984,10 +1230,41 @@ impl MailApp {
                     FocusTarget::AccountName => self.account_modal.name.clear(),
                     FocusTarget::AccountImapHost => self.account_modal.imap_host.clear(),
                     FocusTarget::AccountSmtpHost => self.account_modal.smtp_host.clear(),
+                    FocusTarget::AccountM365ClientId => self.account_modal.m365_client_id.clear(),
+                    FocusTarget::AccountM365TenantId => self.account_modal.m365_tenant_id.clear(),
                     _ => {}
                 }
                 self.focus = target;
                 self.dirty = true;
+            }
+            UiHit::AccountM365PkceLogin => self.start_m365_login(false),
+            UiHit::AccountM365DeviceCodeLogin => self.start_m365_login(true),
+            UiHit::AccountM365CopyCode => {
+                if let Some(ref code) = self
+                    .account_modal
+                    .m365_prompt
+                    .as_ref()
+                    .and_then(|p| p.code.clone())
+                {
+                    let _ = write_clipboard_text(code);
+                    self.set_status(format!("Device-Code {code} in Zwischenablage kopiert"));
+                }
+            }
+            UiHit::AccountM365OpenUrl => {
+                if let Some(url) = self
+                    .account_modal
+                    .m365_prompt
+                    .as_ref()
+                    .map(|p| p.url.clone())
+                {
+                    let _ = Command::new("xdg-open")
+                        .arg(&url)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                    self.set_status(format!("Öffne {url} im Browser..."));
+                }
             }
             UiHit::AccountSave => self.submit_account_modal(),
         }
@@ -1135,56 +1412,85 @@ impl MailApp {
         // Account modal keyboard handling
         if self.account_modal.open {
             if keysym == Keysym::Escape {
+                self.worker.send(WorkerCmd::CancelOAuthLogin);
                 self.account_modal.open = false;
+                self.account_modal.m365_prompt = None;
+                self.syncing = false;
                 self.focus = FocusTarget::None;
                 self.dirty = true;
                 return;
             }
             if keysym == Keysym::Tab || keysym == Keysym::ISO_Left_Tab {
                 let backwards = shift || keysym == Keysym::ISO_Left_Tab;
-                self.focus = if backwards {
-                    match self.focus {
-                        FocusTarget::AccountEmail => FocusTarget::AccountPassword,
-                        FocusTarget::AccountName => FocusTarget::AccountEmail,
-                        FocusTarget::AccountImapHost => FocusTarget::AccountName,
-                        FocusTarget::AccountSmtpHost => FocusTarget::AccountImapHost,
-                        _ => FocusTarget::AccountSmtpHost,
+                self.focus = match self.account_modal.tab {
+                    AccountModalTab::Imap => {
+                        if backwards {
+                            match self.focus {
+                                FocusTarget::AccountEmail => FocusTarget::AccountPassword,
+                                FocusTarget::AccountName => FocusTarget::AccountEmail,
+                                FocusTarget::AccountImapHost => FocusTarget::AccountName,
+                                FocusTarget::AccountSmtpHost => FocusTarget::AccountImapHost,
+                                _ => FocusTarget::AccountSmtpHost,
+                            }
+                        } else {
+                            match self.focus {
+                                FocusTarget::AccountEmail => FocusTarget::AccountName,
+                                FocusTarget::AccountName => FocusTarget::AccountImapHost,
+                                FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
+                                FocusTarget::AccountSmtpHost => FocusTarget::AccountPassword,
+                                _ => FocusTarget::AccountEmail,
+                            }
+                        }
                     }
-                } else {
-                    match self.focus {
-                        FocusTarget::AccountEmail => FocusTarget::AccountName,
-                        FocusTarget::AccountName => FocusTarget::AccountImapHost,
-                        FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
-                        FocusTarget::AccountSmtpHost => FocusTarget::AccountPassword,
-                        _ => FocusTarget::AccountEmail,
-                    }
+                    AccountModalTab::Exchange365 => match self.focus {
+                        FocusTarget::AccountM365ClientId => FocusTarget::AccountM365TenantId,
+                        _ => FocusTarget::AccountM365ClientId,
+                    },
                 };
                 self.dirty = true;
                 return;
             }
             let key = keysym_to_input_key(keysym, utf8);
-            let target = match self.focus {
-                FocusTarget::AccountName => &mut self.account_modal.name,
-                FocusTarget::AccountImapHost => &mut self.account_modal.imap_host,
-                FocusTarget::AccountSmtpHost => &mut self.account_modal.smtp_host,
-                FocusTarget::AccountPassword => &mut self.account_modal.password,
-                _ => &mut self.account_modal.email,
+            let target = match self.account_modal.tab {
+                AccountModalTab::Imap => match self.focus {
+                    FocusTarget::AccountName => &mut self.account_modal.name,
+                    FocusTarget::AccountImapHost => &mut self.account_modal.imap_host,
+                    FocusTarget::AccountSmtpHost => &mut self.account_modal.smtp_host,
+                    FocusTarget::AccountPassword => &mut self.account_modal.password,
+                    _ => &mut self.account_modal.email,
+                },
+                AccountModalTab::Exchange365 => match self.focus {
+                    FocusTarget::AccountM365TenantId => &mut self.account_modal.m365_tenant_id,
+                    _ => &mut self.account_modal.m365_client_id,
+                },
             };
             match target.handle_key(key, utf8, ctrl, shift, alt) {
-                TextInputEvent::Submitted => {
-                    if self.focus == FocusTarget::AccountPassword {
-                        self.submit_account_modal();
-                    } else {
-                        self.focus = match self.focus {
-                            FocusTarget::AccountEmail => FocusTarget::AccountName,
-                            FocusTarget::AccountName => FocusTarget::AccountImapHost,
-                            FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
-                            _ => FocusTarget::AccountPassword,
-                        };
+                TextInputEvent::Submitted => match self.account_modal.tab {
+                    AccountModalTab::Imap => {
+                        if self.focus == FocusTarget::AccountPassword {
+                            self.submit_account_modal();
+                        } else {
+                            self.focus = match self.focus {
+                                FocusTarget::AccountEmail => FocusTarget::AccountName,
+                                FocusTarget::AccountName => FocusTarget::AccountImapHost,
+                                FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
+                                _ => FocusTarget::AccountPassword,
+                            };
+                        }
                     }
-                }
+                    AccountModalTab::Exchange365 => {
+                        if self.focus == FocusTarget::AccountM365ClientId {
+                            self.focus = FocusTarget::AccountM365TenantId;
+                        } else {
+                            self.start_m365_login(true);
+                        }
+                    }
+                },
                 TextInputEvent::Cancelled => {
+                    self.worker.send(WorkerCmd::CancelOAuthLogin);
                     self.account_modal.open = false;
+                    self.account_modal.m365_prompt = None;
+                    self.syncing = false;
                     self.focus = FocusTarget::None;
                 }
                 TextInputEvent::Changed | TextInputEvent::Moved | TextInputEvent::Ignored => {}

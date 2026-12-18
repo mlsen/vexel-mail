@@ -1,6 +1,8 @@
 pub mod backend;
 pub mod config;
 pub mod error;
+pub mod graph_auth;
+pub mod graph_backend;
 pub mod imap_backend;
 pub mod mime;
 pub mod model;
@@ -13,6 +15,11 @@ pub use backend::{
 };
 pub use config::{guess_imap_smtp_hosts, AccountConfig, AppConfig, TlsMode};
 pub use error::{CoreError, Result};
+pub use graph_auth::{
+    delete_token_bundle, ensure_valid_access_token, load_token_bundle, login_pkce_loopback,
+    poll_device_code, save_token_bundle, start_device_code, DeviceCodePrompt, OAuthTokenBundle,
+};
+pub use graph_backend::{fetch_profile, GraphBackend, GraphProfile};
 pub use imap_backend::ImapBackend;
 pub use mime::{html_to_reader_text, parse_rfc822, ParsedAttachment, ParsedMail};
 pub use model::{

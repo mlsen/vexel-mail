@@ -105,6 +105,13 @@ impl MailStore {
                 subject,
                 body_text
             );
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                folder_id TEXT NOT NULL,
+                delta_link TEXT NOT NULL,
+                PRIMARY KEY (account_id, folder_id)
+            );
             "#,
         )?;
 
@@ -318,6 +325,44 @@ impl MailStore {
         self.conn.execute(
             "UPDATE messages SET unread = ?1, flagged = ?2 WHERE id = ?3",
             params![i32::from(unread), i32::from(flagged), message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_message(&self, message_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM messages_fts WHERE message_id = ?1",
+            params![message_id],
+        )?;
+        self.conn
+            .execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        Ok(())
+    }
+
+    pub fn get_delta_link(&self, account_id: &str, folder_id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT delta_link FROM sync_state WHERE account_id = ?1 AND folder_id = ?2",
+                params![account_id, folder_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_delta_link(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        delta_link: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO sync_state (account_id, folder_id, delta_link)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(account_id, folder_id) DO UPDATE SET delta_link = excluded.delta_link
+            "#,
+            params![account_id, folder_id, delta_link],
         )?;
         Ok(())
     }

@@ -81,6 +81,45 @@ impl AccountConfig {
         }
     }
 
+    pub fn new_exchange365(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        email: impl Into<String>,
+        tenant_id: impl Into<String>,
+        client_id: impl Into<String>,
+    ) -> Self {
+        let email_s = email.into();
+        let tenant = tenant_id.into();
+        Self {
+            id: id.into(),
+            name: name.into(),
+            username: Some(email_s.clone()),
+            email: email_s,
+            protocol: ProtocolKind::Exchange365,
+            password_cmd: None,
+            imap_host: None,
+            imap_port: None,
+            imap_tls: None,
+            smtp_host: None,
+            smtp_port: None,
+            smtp_tls: None,
+            tenant_id: Some(if tenant.trim().is_empty() {
+                "common".into()
+            } else {
+                tenant
+            }),
+            client_id: Some(client_id.into()),
+        }
+    }
+
+    pub fn effective_tenant_id(&self) -> &str {
+        self.tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("common")
+    }
+
     pub fn effective_username(&self) -> &str {
         self.username
             .as_deref()

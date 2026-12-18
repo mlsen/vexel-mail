@@ -1,13 +1,16 @@
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use tracing::{info, warn};
 use vexel_mail_core::{
-    AccountConfig, AppConfig, CredentialStore, FolderRole, ImapBackend, MailStore, OutgoingDraft,
-    ProtocolKind, SecretStorageKind,
+    fetch_profile, login_pkce_loopback, poll_device_code, save_token_bundle, start_device_code,
+    AccountConfig, AppConfig, CredentialStore, FolderRole, GraphBackend, ImapBackend, MailStore,
+    OutgoingDraft, ProtocolKind, SecretStorageKind,
 };
 
 use crate::waker::Waker;
@@ -43,6 +46,15 @@ pub enum WorkerCmd {
         cfg: AccountConfig,
         password: String,
     },
+    StartM365PkceLogin {
+        tenant_id: String,
+        client_id: String,
+    },
+    StartM365DeviceCodeLogin {
+        tenant_id: String,
+        client_id: String,
+    },
+    CancelOAuthLogin,
     Shutdown,
 }
 
@@ -54,6 +66,11 @@ pub enum WorkerEvent {
         fetched: usize,
     },
     MailSent(String),
+    M365AuthPrompt {
+        title: String,
+        url: String,
+        code: Option<String>,
+    },
     AccountAdded {
         cfg: Box<AccountConfig>,
         summary: String,
@@ -65,7 +82,8 @@ pub enum WorkerEvent {
 pub struct SyncWorker {
     cmd_tx: Sender<WorkerCmd>,
     evt_rx: Receiver<WorkerEvent>,
-    idle_stop: Arc<AtomicBool>,
+    stop_all: Arc<AtomicBool>,
+    oauth_cancel: Arc<AtomicBool>,
 }
 
 impl SyncWorker {
@@ -78,17 +96,16 @@ impl SyncWorker {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
-        let idle_stop = Arc::new(AtomicBool::new(false));
+        let stop_all = Arc::new(AtomicBool::new(false));
+        let oauth_cancel = Arc::new(AtomicBool::new(false));
 
         let idle_tx = cmd_tx.clone();
-        let idle_stop_clone = Arc::clone(&idle_stop);
+        let stop_clone = Arc::clone(&stop_all);
+        let oauth_cancel_clone = Arc::clone(&oauth_cancel);
         let waker_clone = waker.clone();
 
-        // Spawn IDLE watchers for initially configured IMAP accounts
         for acc in &initial_accounts {
-            if acc.protocol == ProtocolKind::Imap {
-                spawn_idle_thread(acc.clone(), idle_tx.clone(), Arc::clone(&idle_stop_clone));
-            }
+            spawn_push_watcher(acc.clone(), idle_tx.clone(), Arc::clone(&stop_clone));
         }
 
         thread::Builder::new()
@@ -102,7 +119,8 @@ impl SyncWorker {
                     cmd_rx,
                     idle_tx,
                     evt_tx,
-                    idle_stop_clone,
+                    stop_clone,
+                    oauth_cancel_clone,
                     waker_clone,
                 );
             })
@@ -111,11 +129,15 @@ impl SyncWorker {
         Self {
             cmd_tx,
             evt_rx,
-            idle_stop,
+            stop_all,
+            oauth_cancel,
         }
     }
 
     pub fn send(&self, cmd: WorkerCmd) {
+        if matches!(cmd, WorkerCmd::CancelOAuthLogin) {
+            self.oauth_cancel.store(true, Ordering::Relaxed);
+        }
         let _ = self.cmd_tx.send(cmd);
     }
 
@@ -128,21 +150,59 @@ impl SyncWorker {
     }
 
     pub fn shutdown(&self) {
-        self.idle_stop.store(true, Ordering::Relaxed);
+        self.stop_all.store(true, Ordering::Relaxed);
+        self.oauth_cancel.store(true, Ordering::Relaxed);
         let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
     }
 }
 
-fn spawn_idle_thread(cfg: AccountConfig, cmd_tx: Sender<WorkerCmd>, stop: Arc<AtomicBool>) {
+fn spawn_push_watcher(cfg: AccountConfig, cmd_tx: Sender<WorkerCmd>, stop: Arc<AtomicBool>) {
     let acc_id = cfg.id.clone();
-    let _ = thread::Builder::new()
-        .name(format!("imap-idle-{acc_id}"))
-        .spawn(move || {
-            let secrets = CredentialStore::new();
-            ImapBackend::run_idle_loop(cfg, secrets, stop, move |id| {
-                let _ = cmd_tx.send(WorkerCmd::SyncAccount(id.to_string()));
-            });
-        });
+    match cfg.protocol {
+        ProtocolKind::Imap => {
+            let _ = thread::Builder::new()
+                .name(format!("imap-idle-{acc_id}"))
+                .spawn(move || {
+                    let secrets = CredentialStore::new();
+                    ImapBackend::run_idle_loop(cfg, secrets, stop, move |id| {
+                        let _ = cmd_tx.send(WorkerCmd::SyncAccount(id.to_string()));
+                    });
+                });
+        }
+        ProtocolKind::Exchange365 => {
+            // Lightweight Graph Delta-Sync poll loop (every 45s)
+            let _ = thread::Builder::new()
+                .name(format!("m365-delta-{acc_id}"))
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        for _ in 0..180 {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(250));
+                        }
+                        if cmd_tx.send(WorkerCmd::SyncAccount(acc_id.clone())).is_err() {
+                            break;
+                        }
+                    }
+                });
+        }
+        ProtocolKind::ExchangeOnPrem => {}
+    }
+}
+
+fn slugify_m365_id(email: &str) -> String {
+    let base: String = email
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("m365-{}", base.trim_matches('-'))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -154,7 +214,8 @@ fn run_worker_loop(
     cmd_rx: Receiver<WorkerCmd>,
     self_cmd_tx: Sender<WorkerCmd>,
     evt_tx: Sender<WorkerEvent>,
-    idle_stop: Arc<AtomicBool>,
+    stop_all: Arc<AtomicBool>,
+    oauth_cancel: Arc<AtomicBool>,
     waker: Option<Waker>,
 ) {
     let emit = |ev: WorkerEvent| {
@@ -175,38 +236,49 @@ fn run_worker_loop(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCmd::Shutdown => break,
+            WorkerCmd::CancelOAuthLogin => {
+                oauth_cancel.store(true, Ordering::Relaxed);
+            }
 
             WorkerCmd::SyncAll => {
-                let imap_accs: Vec<AccountConfig> = accounts
+                let syncable: Vec<AccountConfig> = accounts
                     .iter()
-                    .filter(|a| a.protocol == ProtocolKind::Imap)
+                    .filter(|a| {
+                        matches!(a.protocol, ProtocolKind::Imap | ProtocolKind::Exchange365)
+                    })
                     .cloned()
                     .collect();
-                if imap_accs.is_empty() {
+                if syncable.is_empty() {
                     emit(WorkerEvent::SyncFinished {
-                        summary: "Demo-Modus · Füge ein IMAP-Konto über '+ Konto' hinzu".into(),
+                        summary: "Demo-Modus · Füge ein IMAP- oder M365-Konto über '+ Konto' hinzu"
+                            .into(),
                         fetched: 0,
                     });
                     continue;
                 }
                 emit(WorkerEvent::SyncStarted(format!(
                     "Synchronisiere {} Konto(en)...",
-                    imap_accs.len()
+                    syncable.len()
                 )));
                 let mut total_fetched = 0usize;
                 let mut total_updated = 0usize;
                 let mut had_err = false;
-                for acc in &imap_accs {
-                    match ImapBackend::from_config(acc, &secrets)
-                        .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit))
-                    {
+                for acc in &syncable {
+                    let res = match acc.protocol {
+                        ProtocolKind::Imap => ImapBackend::from_config(acc, &secrets)
+                            .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit)),
+                        ProtocolKind::Exchange365 => GraphBackend::from_config(acc, &secrets)
+                            .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit)),
+                        ProtocolKind::ExchangeOnPrem => continue,
+                    };
+                    match res {
                         Ok(s) => {
                             total_fetched += s.fetched;
                             total_updated += s.updated;
                         }
                         Err(err) => {
                             had_err = true;
-                            warn!(account = %acc.id, error = %err, "IMAP sync failed");
+                            warn!(account = %acc.id, error = %err, "account sync failed");
                             emit(WorkerEvent::Error(format!("{}: {err}", acc.email)));
                         }
                     }
@@ -214,7 +286,7 @@ fn run_worker_loop(
                 if !had_err || total_fetched > 0 || total_updated > 0 {
                     emit(WorkerEvent::SyncFinished {
                         summary: format!(
-                            "IMAP Sync OK · {total_fetched} neu, {total_updated} aktualisiert"
+                            "Sync OK · {total_fetched} neu, {total_updated} aktualisiert"
                         ),
                         fetched: total_fetched,
                     });
@@ -225,16 +297,26 @@ fn run_worker_loop(
                 let Some(acc) = accounts.iter().find(|a| a.id == acc_id).cloned() else {
                     continue;
                 };
-                if acc.protocol != ProtocolKind::Imap {
-                    continue;
-                }
-                emit(WorkerEvent::SyncStarted(format!(
-                    "Synchronisiere {}...",
-                    acc.email
-                )));
-                match ImapBackend::from_config(&acc, &secrets)
-                    .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit))
-                {
+                let res = match acc.protocol {
+                    ProtocolKind::Imap => {
+                        emit(WorkerEvent::SyncStarted(format!(
+                            "Synchronisiere {}...",
+                            acc.email
+                        )));
+                        ImapBackend::from_config(&acc, &secrets)
+                            .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit))
+                    }
+                    ProtocolKind::Exchange365 => {
+                        emit(WorkerEvent::SyncStarted(format!(
+                            "M365 Delta-Sync {}...",
+                            acc.email
+                        )));
+                        GraphBackend::from_config(&acc, &secrets)
+                            .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit))
+                    }
+                    ProtocolKind::ExchangeOnPrem => continue,
+                };
+                match res {
                     Ok(s) => {
                         emit(WorkerEvent::SyncFinished {
                             summary: format!(
@@ -257,9 +339,6 @@ fn run_worker_loop(
                 let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() else {
                     continue;
                 };
-                if acc.protocol != ProtocolKind::Imap {
-                    continue;
-                }
                 let Ok(Some(folder)) = store.folder_by_id(&folder_id) else {
                     continue;
                 };
@@ -267,9 +346,15 @@ fn run_worker_loop(
                     "Lade Ordner {}...",
                     folder.name
                 )));
-                match ImapBackend::from_config(&acc, &secrets).and_then(|b| {
-                    b.sync_single_folder(&store, &attachments_dir, &folder, sync_limit)
-                }) {
+                let res = match acc.protocol {
+                    ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets).and_then(|b| {
+                        b.sync_single_folder(&store, &attachments_dir, &folder, sync_limit)
+                    }),
+                    ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
+                        .and_then(|b| b.sync_folder(&store, &attachments_dir, &folder, sync_limit)),
+                    ProtocolKind::ExchangeOnPrem => continue,
+                };
+                match res {
                     Ok(s) => {
                         emit(WorkerEvent::SyncFinished {
                             summary: format!("{}: {} neu", folder.name, s.fetched),
@@ -284,34 +369,57 @@ fn run_worker_loop(
 
             WorkerCmd::SendDraft(draft) => {
                 if let Some(acc) = accounts.iter().find(|a| a.id == draft.account_id).cloned() {
-                    if acc.protocol == ProtocolKind::Imap {
-                        emit(WorkerEvent::SyncStarted(format!(
-                            "Sende via SMTP ({})...",
-                            acc.email
-                        )));
-                        let sent_remote = store
-                            .folder_by_role(&acc.id, FolderRole::Sent)
-                            .ok()
-                            .flatten()
-                            .map(|f| f.remote_name);
-                        match ImapBackend::from_config(&acc, &secrets)
-                            .and_then(|b| b.send_smtp(&draft, sent_remote.as_deref()))
-                        {
-                            Ok(()) => {
-                                let _ = store.record_sent_draft(&draft);
-                                emit(WorkerEvent::MailSent(format!(
-                                    "Gesendet an {}",
-                                    draft.to.join(", ")
-                                )));
+                    match acc.protocol {
+                        ProtocolKind::Imap => {
+                            emit(WorkerEvent::SyncStarted(format!(
+                                "Sende via SMTP ({})...",
+                                acc.email
+                            )));
+                            let sent_remote = store
+                                .folder_by_role(&acc.id, FolderRole::Sent)
+                                .ok()
+                                .flatten()
+                                .map(|f| f.remote_name);
+                            match ImapBackend::from_config(&acc, &secrets)
+                                .and_then(|b| b.send_smtp(&draft, sent_remote.as_deref()))
+                            {
+                                Ok(()) => {
+                                    let _ = store.record_sent_draft(&draft);
+                                    emit(WorkerEvent::MailSent(format!(
+                                        "Gesendet an {}",
+                                        draft.to.join(", ")
+                                    )));
+                                }
+                                Err(err) => {
+                                    emit(WorkerEvent::Error(format!("SMTP-Fehler: {err}")));
+                                }
                             }
-                            Err(err) => {
-                                emit(WorkerEvent::Error(format!("SMTP-Fehler: {err}")));
-                            }
+                            continue;
                         }
-                        continue;
+                        ProtocolKind::Exchange365 => {
+                            emit(WorkerEvent::SyncStarted(format!(
+                                "Sende via Exchange 365 ({})...",
+                                acc.email
+                            )));
+                            match GraphBackend::from_config(&acc, &secrets)
+                                .and_then(|b| b.send_mail(&draft))
+                            {
+                                Ok(()) => {
+                                    let _ = store.record_sent_draft(&draft);
+                                    emit(WorkerEvent::MailSent(format!(
+                                        "Gesendet via M365 an {}",
+                                        draft.to.join(", ")
+                                    )));
+                                }
+                                Err(err) => {
+                                    emit(WorkerEvent::Error(format!("M365-Versandfehler: {err}")));
+                                }
+                            }
+                            continue;
+                        }
+                        ProtocolKind::ExchangeOnPrem => {}
                     }
                 }
-                // Demo / offline account fallback
                 match store.record_sent_draft(&draft) {
                     Ok(_) => emit(WorkerEvent::MailSent(
                         "Lokal gespeichert (Demo-Konto / Gesendet)".into(),
@@ -326,13 +434,19 @@ fn run_worker_loop(
                 remote_uid,
                 read,
             } => {
+                if remote_uid.starts_with("LOCAL-") {
+                    continue;
+                }
                 if let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() {
-                    if acc.protocol == ProtocolKind::Imap && !remote_uid.starts_with("LOCAL-") {
-                        if let Err(err) = ImapBackend::from_config(&acc, &secrets)
-                            .and_then(|b| b.set_read_remote(&folder_remote, &remote_uid, read))
-                        {
-                            warn!(error = %err, "IMAP set_read failed");
-                        }
+                    let res = match acc.protocol {
+                        ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
+                            .and_then(|b| b.set_read_remote(&folder_remote, &remote_uid, read)),
+                        ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
+                            .and_then(|b| b.set_read_remote(&remote_uid, read)),
+                        ProtocolKind::ExchangeOnPrem => Ok(()),
+                    };
+                    if let Err(err) = res {
+                        warn!(account = %acc.id, error = %err, "remote set_read failed");
                     }
                 }
             }
@@ -343,13 +457,22 @@ fn run_worker_loop(
                 remote_uid,
                 flagged,
             } => {
+                if remote_uid.starts_with("LOCAL-") {
+                    continue;
+                }
                 if let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() {
-                    if acc.protocol == ProtocolKind::Imap && !remote_uid.starts_with("LOCAL-") {
-                        if let Err(err) = ImapBackend::from_config(&acc, &secrets).and_then(|b| {
-                            b.set_flagged_remote(&folder_remote, &remote_uid, flagged)
-                        }) {
-                            warn!(error = %err, "IMAP set_flagged failed");
+                    let res = match acc.protocol {
+                        ProtocolKind::Imap => {
+                            ImapBackend::from_config(&acc, &secrets).and_then(|b| {
+                                b.set_flagged_remote(&folder_remote, &remote_uid, flagged)
+                            })
                         }
+                        ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
+                            .and_then(|b| b.set_flagged_remote(&remote_uid, flagged)),
+                        ProtocolKind::ExchangeOnPrem => Ok(()),
+                    };
+                    if let Err(err) = res {
+                        warn!(account = %acc.id, error = %err, "remote set_flagged failed");
                     }
                 }
             }
@@ -360,15 +483,23 @@ fn run_worker_loop(
                 to_remote,
                 remote_uid,
             } => {
+                if remote_uid.starts_with("LOCAL-") {
+                    continue;
+                }
                 if let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() {
-                    if acc.protocol == ProtocolKind::Imap && !remote_uid.starts_with("LOCAL-") {
-                        if let Err(err) = ImapBackend::from_config(&acc, &secrets)
-                            .and_then(|b| b.move_remote(&from_remote, &to_remote, &remote_uid))
-                        {
-                            emit(WorkerEvent::Error(format!("IMAP Verschieben: {err}")));
-                        } else {
-                            emit(WorkerEvent::StoreChanged);
-                        }
+                    let res = match acc.protocol {
+                        ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
+                            .and_then(|b| b.move_remote(&from_remote, &to_remote, &remote_uid)),
+                        ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
+                            .and_then(|b| b.move_remote(&remote_uid, &to_remote)),
+                        ProtocolKind::ExchangeOnPrem => Ok(()),
+                    };
+                    if let Err(err) = res {
+                        emit(WorkerEvent::Error(format!(
+                            "Verschieben fehlgeschlagen: {err}"
+                        )));
+                    } else {
+                        emit(WorkerEvent::StoreChanged);
                     }
                 }
             }
@@ -414,8 +545,7 @@ fn run_worker_loop(
                             summary: format!("{info_msg} · Passwort in {storage}"),
                         });
 
-                        // Immediately sync the newly added account and start IDLE watcher
-                        spawn_idle_thread(cfg.clone(), self_cmd_tx.clone(), Arc::clone(&idle_stop));
+                        spawn_push_watcher(cfg.clone(), self_cmd_tx.clone(), Arc::clone(&stop_all));
                         let _ = self_cmd_tx.send(WorkerCmd::SyncAccount(cfg.id));
                     }
                     Err(err) => {
@@ -433,6 +563,176 @@ fn run_worker_loop(
                     }
                 }
             }
+
+            WorkerCmd::StartM365PkceLogin {
+                tenant_id,
+                client_id,
+            } => {
+                oauth_cancel.store(false, Ordering::Relaxed);
+                emit(WorkerEvent::SyncStarted(
+                    "Starte Exchange 365 Browser-Login (PKCE)...".into(),
+                ));
+                let evt_tx_clone = evt_tx.clone();
+                let waker_c = waker.clone();
+                let result = login_pkce_loopback(&tenant_id, &client_id, &oauth_cancel, |url| {
+                    let _ = Command::new("xdg-open")
+                        .arg(url)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                    let _ = evt_tx_clone.send(WorkerEvent::M365AuthPrompt {
+                        title: "Im Browser anmelden (OAuth2 PKCE aktiv)...".into(),
+                        url: url.to_string(),
+                        code: None,
+                    });
+                    if let Some(ref w) = waker_c {
+                        w.wake();
+                    }
+                });
+                match result {
+                    Ok(bundle) => {
+                        finish_m365_login(
+                            &tenant_id,
+                            &client_id,
+                            bundle,
+                            &store,
+                            &secrets,
+                            &mut accounts,
+                            &self_cmd_tx,
+                            &stop_all,
+                            &emit,
+                        );
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "M365 PKCE login failed");
+                        emit(WorkerEvent::Error(format!(
+                            "M365 Login fehlgeschlagen: {err}"
+                        )));
+                    }
+                }
+            }
+
+            WorkerCmd::StartM365DeviceCodeLogin {
+                tenant_id,
+                client_id,
+            } => {
+                oauth_cancel.store(false, Ordering::Relaxed);
+                emit(WorkerEvent::SyncStarted(
+                    "Fordere Microsoft Device-Code an...".into(),
+                ));
+                let prompt = match start_device_code(&tenant_id, &client_id) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        warn!(error = %err, "M365 device code request failed");
+                        emit(WorkerEvent::Error(format!("{err}")));
+                        continue;
+                    }
+                };
+
+                info!(
+                    uri = %prompt.verification_uri,
+                    code = %prompt.user_code,
+                    "M365 device code issued"
+                );
+                emit(WorkerEvent::M365AuthPrompt {
+                    title: "Code im Browser eingeben (Host oder VM):".into(),
+                    url: prompt.verification_uri.clone(),
+                    code: Some(prompt.user_code.clone()),
+                });
+
+                match poll_device_code(&tenant_id, &client_id, &prompt, &oauth_cancel) {
+                    Ok(bundle) => {
+                        finish_m365_login(
+                            &tenant_id,
+                            &client_id,
+                            bundle,
+                            &store,
+                            &secrets,
+                            &mut accounts,
+                            &self_cmd_tx,
+                            &stop_all,
+                            &emit,
+                        );
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "M365 device code login failed");
+                        emit(WorkerEvent::Error(format!(
+                            "M365 Login fehlgeschlagen: {err}"
+                        )));
+                    }
+                }
+            }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_m365_login(
+    tenant_id: &str,
+    client_id: &str,
+    bundle: vexel_mail_core::OAuthTokenBundle,
+    store: &MailStore,
+    secrets: &CredentialStore,
+    accounts: &mut Vec<AccountConfig>,
+    self_cmd_tx: &Sender<WorkerCmd>,
+    stop_all: &Arc<AtomicBool>,
+    emit: &impl Fn(WorkerEvent),
+) {
+    let profile = match fetch_profile(&bundle.access_token) {
+        Ok(p) => p,
+        Err(err) => {
+            emit(WorkerEvent::Error(format!(
+                "Profilabruf (/me) fehlgeschlagen: {err}"
+            )));
+            return;
+        }
+    };
+    let acc_id = slugify_m365_id(&profile.email);
+    let storage = match save_token_bundle(secrets, &acc_id, &bundle) {
+        Ok(SecretStorageKind::SecretService) => "Secret Service",
+        Ok(SecretStorageKind::LocalProtectedFile) => "secrets.toml (0600)",
+        Err(err) => {
+            emit(WorkerEvent::Error(format!(
+                "OAuth2-Token konnte nicht gespeichert werden: {err}"
+            )));
+            return;
+        }
+    };
+
+    let cfg = AccountConfig::new_exchange365(
+        acc_id.clone(),
+        profile.display_name,
+        profile.email.clone(),
+        tenant_id,
+        client_id,
+    );
+    let mut app_cfg = AppConfig::load_or_default();
+    app_cfg.upsert_account_config(cfg.clone());
+    if let Err(err) = app_cfg.save_default() {
+        emit(WorkerEvent::Error(format!(
+            "Config konnte nicht gespeichert werden: {err}"
+        )));
+        return;
+    }
+
+    let _ = store.remove_demo_accounts();
+    let _ = store.upsert_account(&cfg.to_account());
+    if let Some(existing) = accounts.iter_mut().find(|a| a.id == cfg.id) {
+        *existing = cfg.clone();
+    } else {
+        accounts.push(cfg.clone());
+    }
+
+    info!(account = %cfg.id, email = %cfg.email, storage, "Exchange 365 account connected");
+    emit(WorkerEvent::AccountAdded {
+        cfg: Box::new(cfg.clone()),
+        summary: format!(
+            "Exchange 365 verbunden ({}) · Token in {storage}",
+            cfg.email
+        ),
+    });
+
+    spawn_push_watcher(cfg.clone(), self_cmd_tx.clone(), Arc::clone(stop_all));
+    let _ = self_cmd_tx.send(WorkerCmd::SyncAccount(cfg.id));
 }
