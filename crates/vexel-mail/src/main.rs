@@ -832,6 +832,11 @@ impl MailApp {
                 self.focus = FocusTarget::AccountPassword;
                 self.dirty = true;
             }
+            UiHit::AccountTogglePasswordReveal => {
+                self.account_modal.password.toggle_reveal();
+                self.focus = FocusTarget::AccountPassword;
+                self.dirty = true;
+            }
             UiHit::AccountSave => self.submit_account_modal(),
         }
     }
@@ -969,12 +974,20 @@ fn keysym_to_input_key(keysym: Keysym, utf8: Option<&str>) -> InputKey {
         Keysym::Delete => InputKey::Delete,
         Keysym::Return | Keysym::KP_Enter => InputKey::Return,
         Keysym::Escape => InputKey::Escape,
-        Keysym::Tab => InputKey::Tab,
-        _ => utf8
-            .and_then(|s| s.chars().next())
-            .filter(|c| !c.is_control())
-            .map(InputKey::Char)
-            .unwrap_or(InputKey::Other),
+        Keysym::Tab | Keysym::ISO_Left_Tab => InputKey::Tab,
+        _ => {
+            if let Some(ch) = utf8.and_then(|s| s.chars().next()) {
+                if !ch.is_control() {
+                    return InputKey::Char(ch);
+                }
+            }
+            let raw = keysym.raw();
+            if (0x20..=0x7e).contains(&raw) {
+                InputKey::Char(raw as u8 as char)
+            } else {
+                InputKey::Other
+            }
+        }
     }
 }
 
@@ -1160,13 +1173,24 @@ impl KeyboardHandler for MailApp {
                 self.dirty = true;
                 return;
             }
-            if event.keysym == Keysym::Tab {
-                self.focus = match self.focus {
-                    FocusTarget::AccountEmail => FocusTarget::AccountName,
-                    FocusTarget::AccountName => FocusTarget::AccountImapHost,
-                    FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
-                    FocusTarget::AccountSmtpHost => FocusTarget::AccountPassword,
-                    _ => FocusTarget::AccountEmail,
+            if event.keysym == Keysym::Tab || event.keysym == Keysym::ISO_Left_Tab {
+                let backwards = shift || event.keysym == Keysym::ISO_Left_Tab;
+                self.focus = if backwards {
+                    match self.focus {
+                        FocusTarget::AccountEmail => FocusTarget::AccountPassword,
+                        FocusTarget::AccountName => FocusTarget::AccountEmail,
+                        FocusTarget::AccountImapHost => FocusTarget::AccountName,
+                        FocusTarget::AccountSmtpHost => FocusTarget::AccountImapHost,
+                        _ => FocusTarget::AccountSmtpHost,
+                    }
+                } else {
+                    match self.focus {
+                        FocusTarget::AccountEmail => FocusTarget::AccountName,
+                        FocusTarget::AccountName => FocusTarget::AccountImapHost,
+                        FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
+                        FocusTarget::AccountSmtpHost => FocusTarget::AccountPassword,
+                        _ => FocusTarget::AccountEmail,
+                    }
                 };
                 self.dirty = true;
                 return;
@@ -1651,4 +1675,29 @@ fn main() {
     }
 
     app.worker.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keysym_maps_ctrl_chords_despite_control_utf8() {
+        assert_eq!(
+            keysym_to_input_key(Keysym::v, Some("\x16")),
+            InputKey::Char('v')
+        );
+        assert_eq!(
+            keysym_to_input_key(Keysym::a, Some("\x01")),
+            InputKey::Char('a')
+        );
+        assert_eq!(
+            keysym_to_input_key(Keysym::c, Some("\x03")),
+            InputKey::Char('c')
+        );
+        assert_eq!(
+            keysym_to_input_key(Keysym::ISO_Left_Tab, None),
+            InputKey::Tab
+        );
+    }
 }

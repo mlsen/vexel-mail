@@ -53,6 +53,7 @@ pub enum UiHit {
     AccountFieldImap,
     AccountFieldSmtp,
     AccountFieldPassword,
+    AccountTogglePasswordReveal,
     AccountSave,
     AccountCancel,
 }
@@ -1976,16 +1977,41 @@ impl MailRenderer {
             self.hits.push((r_smtp, UiHit::AccountFieldSmtp));
             fy += fh + gap;
 
-            let r_pw = draw_field(
-                canvas,
-                text,
-                "Passwort",
-                &mut account_modal.password,
-                input.focus == FocusTarget::AccountPassword,
-                "App-Passwort / IMAP-Passwort",
-                fy,
-            );
-            self.hits.push((r_pw, UiHit::AccountFieldPassword));
+            let pw_res = {
+                text.draw_text(
+                    canvas,
+                    "Passwort",
+                    (mx0 + 14.0 * s) as i32,
+                    fy as i32,
+                    lbl_w as i32,
+                    fh as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.8 * s,
+                        color: c_text_muted,
+                        ..TextStyle::default()
+                    },
+                );
+                account_modal.password.focused = input.focus == FocusTarget::AccountPassword;
+                account_modal.password.render(
+                    canvas,
+                    text,
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    s,
+                    theme,
+                    "App-Passwort / IMAP-Passwort",
+                    12.0 * s,
+                    None,
+                )
+            };
+            self.hits
+                .push((pw_res.box_rect, UiHit::AccountFieldPassword));
+            if let Some(eye_r) = pw_res.action_rect {
+                self.hits.push((eye_r, UiHit::AccountTogglePasswordReveal));
+            }
 
             let foot_h = 44.0 * s;
             let foot_y = my0 + mh - foot_h;
