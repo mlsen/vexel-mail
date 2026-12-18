@@ -6,8 +6,8 @@ use std::thread;
 
 use tracing::{info, warn};
 use vexel_mail_core::{
-    AccountConfig, AppConfig, CredentialStore, ImapBackend, MailStore, OutgoingDraft, ProtocolKind,
-    SecretStorageKind,
+    AccountConfig, AppConfig, CredentialStore, FolderRole, ImapBackend, MailStore, OutgoingDraft,
+    ProtocolKind, SecretStorageKind,
 };
 
 use crate::waker::Waker;
@@ -289,8 +289,13 @@ fn run_worker_loop(
                             "Sende via SMTP ({})...",
                             acc.email
                         )));
+                        let sent_remote = store
+                            .folder_by_role(&acc.id, FolderRole::Sent)
+                            .ok()
+                            .flatten()
+                            .map(|f| f.remote_name);
                         match ImapBackend::from_config(&acc, &secrets)
-                            .and_then(|b| b.send_smtp(&draft))
+                            .and_then(|b| b.send_smtp(&draft, sent_remote.as_deref()))
                         {
                             Ok(()) => {
                                 let _ = store.record_sent_draft(&draft);

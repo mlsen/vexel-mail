@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use imap::extensions::idle::WaitOutcome;
 use imap::types::{Flag, NameAttribute};
+use lettre::message::header::ContentType;
 use lettre::message::Mailbox;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message as LettreMessage, SmtpTransport, Transport};
 use native_tls::{TlsConnector, TlsStream};
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use crate::backend::SyncSummary;
 use crate::config::{AccountConfig, TlsMode};
@@ -383,8 +385,9 @@ impl ImapBackend {
         Ok(())
     }
 
-    /// Sends an outgoing draft via SMTP (TLS on 465 or STARTTLS on 587).
-    pub fn send_smtp(&self, draft: &OutgoingDraft) -> Result<()> {
+    /// Sends an outgoing draft via SMTP (TLS on 465 or STARTTLS on 587) and optionally
+    /// appends a copy to the IMAP `Sent` folder (`sent_remote_name`).
+    pub fn send_smtp(&self, draft: &OutgoingDraft, sent_remote_name: Option<&str>) -> Result<()> {
         let smtp_host = self.smtp_host()?;
         let smtp_port = self.cfg.effective_smtp_port();
         let from_mb: Mailbox = format!("{} <{}>", self.cfg.name, self.cfg.email)
@@ -392,8 +395,20 @@ impl ImapBackend {
             .or_else(|_| self.cfg.email.parse())
             .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
 
+        let domain = self
+            .cfg
+            .email
+            .split('@')
+            .nth(1)
+            .filter(|d| d.contains('.'))
+            .unwrap_or("localhost.localdomain");
+        let msg_id = format!("<{}@{domain}>", Uuid::new_v4());
+
         let mut builder = LettreMessage::builder()
             .from(from_mb)
+            .message_id(Some(msg_id))
+            .user_agent("VEXEL Mail/0.1".into())
+            .header(ContentType::TEXT_PLAIN)
             .subject(draft.subject.trim());
 
         if draft.to.is_empty() {
@@ -415,6 +430,8 @@ impl ImapBackend {
             .body(draft.body_text.clone())
             .map_err(|e| CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}")))?;
 
+        let raw_rfc822 = email.formatted();
+
         let creds = Credentials::new(
             self.cfg.effective_username().to_string(),
             self.password.clone(),
@@ -433,11 +450,43 @@ impl ImapBackend {
                 .build(),
         };
 
-        transport
+        let resp = transport
             .send(&email)
             .map_err(|e| CoreError::Backend(format!("SMTP Versand fehlgeschlagen: {e}")))?;
+        let smtp_reply: String = resp.message().collect::<Vec<_>>().join(" ");
+        info!(
+            account = %self.cfg.id,
+            to = ?draft.to,
+            code = %resp.code(),
+            reply = %smtp_reply,
+            "SMTP mail sent"
+        );
 
-        info!(account = %self.cfg.id, to = ?draft.to, "SMTP mail sent");
+        // Append sent copy to IMAP Sent folder (skip Gmail since Gmail auto-saves via SMTP)
+        let is_gmail = self
+            .cfg
+            .imap_host
+            .as_deref()
+            .is_some_and(|h| h.to_ascii_lowercase().contains("gmail.com"));
+        if !is_gmail {
+            if let Some(sent_box) = sent_remote_name.filter(|s| !s.trim().is_empty()) {
+                match self.connect().and_then(|mut sess| {
+                    let res = sess
+                        .append_with_flags(sent_box, &raw_rfc822, &[Flag::Seen])
+                        .map_err(|e| CoreError::Backend(format!("IMAP APPEND {sent_box}: {e}")));
+                    let _ = sess.logout();
+                    res
+                }) {
+                    Ok(()) => {
+                        debug!(account = %self.cfg.id, folder = sent_box, "appended sent copy to IMAP")
+                    }
+                    Err(err) => {
+                        warn!(account = %self.cfg.id, folder = sent_box, error = %err, "failed to append sent copy")
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
