@@ -912,6 +912,15 @@ impl MailApp {
                 self.focus = FocusTarget::ComposeBody;
                 self.dirty = true;
             }
+            UiHit::ComposeClearField(target) => {
+                match target {
+                    FocusTarget::ComposeTo => self.compose.to.clear(),
+                    FocusTarget::ComposeSubject => self.compose.subject.clear(),
+                    _ => {}
+                }
+                self.focus = target;
+                self.dirty = true;
+            }
             UiHit::ComposeSend => self.send_compose(),
             UiHit::AccountClose | UiHit::AccountCancel => {
                 self.account_modal.open = false;
@@ -1166,26 +1175,57 @@ impl MailApp {
                 self.dirty = true;
                 return;
             }
-            if keysym == Keysym::Tab {
-                self.focus = match self.focus {
-                    FocusTarget::ComposeTo => FocusTarget::ComposeSubject,
-                    FocusTarget::ComposeSubject => FocusTarget::ComposeBody,
-                    _ => FocusTarget::ComposeTo,
+            if keysym == Keysym::Tab || keysym == Keysym::ISO_Left_Tab {
+                let backwards = shift || keysym == Keysym::ISO_Left_Tab;
+                self.focus = if backwards {
+                    match self.focus {
+                        FocusTarget::ComposeTo => FocusTarget::ComposeBody,
+                        FocusTarget::ComposeSubject => FocusTarget::ComposeTo,
+                        _ => FocusTarget::ComposeSubject,
+                    }
+                } else {
+                    match self.focus {
+                        FocusTarget::ComposeTo => FocusTarget::ComposeSubject,
+                        FocusTarget::ComposeSubject => FocusTarget::ComposeBody,
+                        _ => FocusTarget::ComposeTo,
+                    }
                 };
                 self.dirty = true;
                 return;
             }
+            if ctrl && matches!(keysym, Keysym::Return | Keysym::KP_Enter) {
+                self.send_compose();
+                return;
+            }
+            if self.focus == FocusTarget::ComposeBody {
+                match keysym {
+                    Keysym::Up => {
+                        self.compose.body.move_up();
+                        self.dirty = true;
+                        return;
+                    }
+                    Keysym::Down => {
+                        self.compose.body.move_down();
+                        self.dirty = true;
+                        return;
+                    }
+                    _ => {
+                        let key = keysym_to_input_key(keysym, utf8);
+                        if self.compose.body.handle_key(key, utf8, ctrl, alt) {
+                            self.dirty = true;
+                        }
+                        return;
+                    }
+                }
+            }
             let key = keysym_to_input_key(keysym, utf8);
             let target = match self.focus {
                 FocusTarget::ComposeSubject => &mut self.compose.subject,
-                FocusTarget::ComposeBody => &mut self.compose.body,
                 _ => &mut self.compose.to,
             };
             match target.handle_key(key, utf8, ctrl, shift, alt) {
                 TextInputEvent::Submitted => {
-                    if self.focus == FocusTarget::ComposeBody || ctrl {
-                        self.send_compose();
-                    } else if self.focus == FocusTarget::ComposeTo {
+                    if self.focus == FocusTarget::ComposeTo {
                         self.focus = FocusTarget::ComposeSubject;
                     } else {
                         self.focus = FocusTarget::ComposeBody;

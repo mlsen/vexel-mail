@@ -48,6 +48,7 @@ pub enum UiHit {
     ComposeFieldTo,
     ComposeFieldSubject,
     ComposeFieldBody,
+    ComposeClearField(FocusTarget),
     ComposeSend,
     ComposeDiscard,
     AccountClose,
@@ -106,6 +107,190 @@ impl AccountModalState {
     }
 }
 
+/// Lightweight multi-line plain-text editor for the Compose message body.
+pub struct MultiLineBody {
+    pub lines: Vec<String>,
+    pub row: usize,
+    pub col: usize,
+}
+
+impl MultiLineBody {
+    pub fn new() -> Self {
+        Self {
+            lines: vec![String::new()],
+            row: 0,
+            col: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.lines.push(String::new());
+        self.row = 0;
+        self.col = 0;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.len() == 1 && self.lines[0].is_empty()
+    }
+
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                let tail = self.lines[self.row].split_off(self.col);
+                self.row += 1;
+                self.lines.insert(self.row, tail);
+                self.col = 0;
+            } else if !ch.is_control() {
+                self.lines[self.row].insert(self.col, ch);
+                self.col += ch.len_utf8();
+            }
+        }
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key: vexel_ui::InputKey,
+        utf8: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+    ) -> bool {
+        use vexel_ui::{read_clipboard_text, InputKey};
+        match key {
+            InputKey::Return => {
+                self.insert_str("\n");
+                true
+            }
+            InputKey::BackSpace => {
+                if self.col > 0 {
+                    let prev = self.lines[self.row][..self.col]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    self.lines[self.row].drain(prev..self.col);
+                    self.col = prev;
+                    true
+                } else if self.row > 0 {
+                    let cur = self.lines.remove(self.row);
+                    self.row -= 1;
+                    self.col = self.lines[self.row].len();
+                    self.lines[self.row].push_str(&cur);
+                    true
+                } else {
+                    false
+                }
+            }
+            InputKey::Delete => {
+                if self.col < self.lines[self.row].len() {
+                    let next = self.lines[self.row][self.col..]
+                        .chars()
+                        .next()
+                        .map(|c| self.col + c.len_utf8())
+                        .unwrap_or(self.col);
+                    self.lines[self.row].drain(self.col..next);
+                    true
+                } else if self.row + 1 < self.lines.len() {
+                    let next_line = self.lines.remove(self.row + 1);
+                    self.lines[self.row].push_str(&next_line);
+                    true
+                } else {
+                    false
+                }
+            }
+            InputKey::Left => {
+                if self.col > 0 {
+                    self.col = self.lines[self.row][..self.col]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                } else if self.row > 0 {
+                    self.row -= 1;
+                    self.col = self.lines[self.row].len();
+                }
+                true
+            }
+            InputKey::Right => {
+                if self.col < self.lines[self.row].len() {
+                    if let Some(c) = self.lines[self.row][self.col..].chars().next() {
+                        self.col += c.len_utf8();
+                    }
+                } else if self.row + 1 < self.lines.len() {
+                    self.row += 1;
+                    self.col = 0;
+                }
+                true
+            }
+            InputKey::Home => {
+                self.col = 0;
+                true
+            }
+            InputKey::End => {
+                self.col = self.lines[self.row].len();
+                true
+            }
+            InputKey::Char(ch) if ctrl && !alt => match ch.to_ascii_lowercase() {
+                'v' => {
+                    if let Some(clip) = read_clipboard_text() {
+                        self.insert_str(&clip);
+                        return true;
+                    }
+                    false
+                }
+                'u' => {
+                    self.lines[self.row].drain(..self.col);
+                    self.col = 0;
+                    true
+                }
+                _ => false,
+            },
+            _ if !ctrl && !alt => {
+                if let Some(txt) = utf8 {
+                    self.insert_str(txt);
+                    true
+                } else if let InputKey::Char(ch) = key {
+                    let mut buf = [0u8; 4];
+                    self.insert_str(ch.encode_utf8(&mut buf));
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        if self.row > 0 {
+            self.row -= 1;
+            self.col = clamp_char_boundary(&self.lines[self.row], self.col);
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        if self.row + 1 < self.lines.len() {
+            self.row += 1;
+            self.col = clamp_char_boundary(&self.lines[self.row], self.col);
+        }
+    }
+}
+
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 pub struct ComposeState {
     pub open: bool,
     pub account_id: String,
@@ -113,7 +298,7 @@ pub struct ComposeState {
     pub account_protocol: ProtocolKind,
     pub to: TextInput,
     pub subject: TextInput,
-    pub body: TextInput,
+    pub body: MultiLineBody,
     pub in_reply_to: Option<String>,
 }
 
@@ -123,8 +308,6 @@ impl ComposeState {
         to.focused = false;
         let mut subject = TextInput::new();
         subject.focused = false;
-        let mut body = TextInput::new();
-        body.focused = false;
         Self {
             open: false,
             account_id: "acc-m365".into(),
@@ -132,7 +315,7 @@ impl ComposeState {
             account_protocol: ProtocolKind::Exchange365,
             to,
             subject,
-            body,
+            body: MultiLineBody::new(),
             in_reply_to: None,
         }
     }
@@ -1726,6 +1909,10 @@ impl MailRenderer {
                 None,
             );
             self.hits.push((to_res.box_rect, UiHit::ComposeFieldTo));
+            if let Some(act) = to_res.action_rect {
+                self.hits
+                    .push((act, UiHit::ComposeClearField(FocusTarget::ComposeTo)));
+            }
             fy += field_h + 8.0 * s;
 
             // Betreff field
@@ -1759,26 +1946,105 @@ impl MailRenderer {
             );
             self.hits
                 .push((subj_res.box_rect, UiHit::ComposeFieldSubject));
+            if let Some(act) = subj_res.action_rect {
+                self.hits
+                    .push((act, UiHit::ComposeClearField(FocusTarget::ComposeSubject)));
+            }
             fy += field_h + 10.0 * s;
 
-            // Nachricht field
+            // Multi-line top-aligned Nachricht textarea
             let foot_h = 40.0 * s;
-            let body_box_h = (my0 + mh - foot_h - fy - 8.0 * s).max(34.0 * s);
-            compose.body.focused = input.focus == FocusTarget::ComposeBody;
-            let body_res = compose.body.render(
-                canvas,
-                text,
-                mx0 + 12.0 * s,
-                fy,
-                mw - 24.0 * s,
-                body_box_h,
-                s,
-                theme,
-                "Nachricht schreiben... (Tab wechselt Felder, Enter sendet)",
-                12.0 * s,
-                None,
+            let body_box_h = (my0 + mh - foot_h - fy - 8.0 * s).max(64.0 * s);
+            let body_rect = UiRect::new(mx0 + 12.0 * s, fy, mw - 24.0 * s, body_box_h);
+            let body_focused = input.focus == FocusTarget::ComposeBody;
+            canvas.fill_rounded_rect(
+                body_rect.x,
+                body_rect.y,
+                body_rect.w,
+                body_rect.h,
+                6.0 * s,
+                c_bg,
             );
-            self.hits.push((body_res.box_rect, UiHit::ComposeFieldBody));
+            canvas.stroke_rounded_rect(
+                body_rect.x,
+                body_rect.y,
+                body_rect.w,
+                body_rect.h,
+                6.0 * s,
+                if body_focused { 1.5 } else { 1.0 },
+                if body_focused {
+                    c_accent
+                } else {
+                    c_border_soft
+                },
+            );
+
+            let pad_in = 10.0 * s;
+            let line_h = 18.0 * s;
+            let max_vis_lines = ((body_rect.h - pad_in * 2.0) / line_h).floor().max(1.0) as usize;
+            let first_line = compose
+                .body
+                .row
+                .saturating_sub(max_vis_lines.saturating_sub(1));
+
+            if compose.body.is_empty() {
+                text.draw_text_ellipsized(
+                    canvas,
+                    "Nachricht schreiben... (Enter = neue Zeile, Ctrl+Enter = Senden)",
+                    (body_rect.x + pad_in) as i32,
+                    (body_rect.y + pad_in) as i32,
+                    (body_rect.w - pad_in * 2.0) as i32,
+                    line_h as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 12.0 * s,
+                        color: c_text_muted,
+                        ..TextStyle::default()
+                    },
+                );
+                if body_focused {
+                    canvas.fill_rect(
+                        body_rect.x + pad_in,
+                        body_rect.y + pad_in + 2.0 * s,
+                        1.5 * s,
+                        14.0 * s,
+                        c_accent,
+                    );
+                }
+            } else {
+                let text_style = TextStyle {
+                    font_family: ui_font,
+                    size: 12.2 * s,
+                    color: c_text,
+                    ..TextStyle::default()
+                };
+                for (vis_idx, line_idx) in (first_line
+                    ..(first_line + max_vis_lines).min(compose.body.lines.len()))
+                    .enumerate()
+                {
+                    let ly = body_rect.y + pad_in + (vis_idx as f32) * line_h;
+                    let line_str = &compose.body.lines[line_idx];
+                    if !line_str.is_empty() {
+                        text.draw_text_ellipsized(
+                            canvas,
+                            line_str,
+                            (body_rect.x + pad_in) as i32,
+                            ly as i32,
+                            (body_rect.w - pad_in * 2.0) as i32,
+                            line_h as i32,
+                            text_style,
+                        );
+                    }
+                    if body_focused && line_idx == compose.body.row {
+                        let prefix = &line_str[..compose.body.col.min(line_str.len())];
+                        let caret_dx = text.measure_width(prefix, text_style);
+                        let caret_x = (body_rect.x + pad_in + caret_dx)
+                            .min(body_rect.x + body_rect.w - pad_in);
+                        canvas.fill_rect(caret_x, ly + 2.0 * s, 1.5 * s, 14.0 * s, c_accent);
+                    }
+                }
+            }
+            self.hits.push((body_rect, UiHit::ComposeFieldBody));
 
             // Footer
             let foot_y = my0 + mh - foot_h;
