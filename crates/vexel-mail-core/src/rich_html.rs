@@ -255,10 +255,38 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                     continue;
                 }
 
+                // Block boundaries inside a table cell: keep them as line breaks, otherwise
+                // `<td><p>Name</p><p>Straße</p></td>` became "NameStraße".
+                if in_td
+                    && matches!(
+                        name.as_str(),
+                        "p" | "div"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "li"
+                            | "ul"
+                            | "ol"
+                            | "blockquote"
+                            | "section"
+                            | "article"
+                            | "header"
+                            | "footer"
+                            | "hr"
+                            | "table"
+                    )
+                    && !td_buf.ends_with('\n')
+                {
+                    td_buf.push('\n');
+                }
+
                 match name.as_str() {
                     "br" => {
                         if in_td {
-                            td_buf.push(' ');
+                            td_buf.push('\n');
                         } else if in_pre {
                             cur_text.push('\n');
                         } else if !cur_text.trim().is_empty() {
@@ -469,6 +497,33 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                             );
                             para_has_bold = false;
                             para_has_non_bold = false;
+                            // A row nested inside a cell of an outer row (layout tables): emit
+                            // what the outer row collected so far instead of dropping it.
+                            if in_tr {
+                                if in_td {
+                                    let cell = clean_inline_text(&td_buf);
+                                    if !cell.is_empty() {
+                                        tr_cells.push(cell);
+                                    }
+                                    td_buf.clear();
+                                    in_td = false;
+                                }
+                                for cell in tr_cells.drain(..) {
+                                    cur_text.push_str(&cell);
+                                    flush_current(
+                                        &mut out,
+                                        &mut cur_text,
+                                        &mut pending_links,
+                                        heading_level,
+                                        quote_depth,
+                                        &mut outlook_tail_quote_depth,
+                                        &mut just_opened_outlook_header,
+                                        in_li,
+                                        in_pre,
+                                        false,
+                                    );
+                                }
+                            }
                             in_tr = true;
                             tr_cells.clear();
                         } else {
@@ -486,12 +541,9 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                                 && tr_cells.len() <= 4
                                 && tr_cells.iter().all(|c| c.len() <= 120)
                             {
-                                push_block(
-                                    &mut out,
-                                    RichBlock::TableRow {
-                                        cells: std::mem::take(&mut tr_cells),
-                                    },
-                                );
+                                let cells =
+                                    tr_cells.drain(..).map(|c| c.replace('\n', " · ")).collect();
+                                push_block(&mut out, RichBlock::TableRow { cells });
                                 // Also emit any links found inside that row
                                 for (label, url) in pending_links.drain(..) {
                                     let display = if label.is_empty() {
@@ -1957,6 +2009,26 @@ mod tests {
             b,
             RichBlock::Quote { depth: 1, text } if text.contains("Zeile eins") && text.contains("Zeile zwei")
         )));
+    }
+
+    #[test]
+    fn table_cells_keep_block_breaks_and_nested_tables_keep_outer_cells() {
+        let html = "<table><tr><td><p>Max Mustermann</p><p>Hauptstraße 1</p></td></tr></table>";
+        let blocks = parse_html_blocks(html);
+        let text = format!("{blocks:?}");
+        assert!(!text.contains("MustermannHauptstraße"), "{text}");
+        assert!(
+            text.contains("Max Mustermann") && text.contains("Hauptstraße 1"),
+            "{text}"
+        );
+
+        let nested = "<table><tr><td>Außen links</td><td><table><tr><td>Innen A</td><td>Innen B</td></tr></table></td></tr></table>";
+        let text = format!("{:?}", parse_html_blocks(nested));
+        assert!(text.contains("Außen links"), "outer cell lost: {text}");
+        assert!(
+            text.contains("Innen A") && text.contains("Innen B"),
+            "{text}"
+        );
     }
 
     #[test]
