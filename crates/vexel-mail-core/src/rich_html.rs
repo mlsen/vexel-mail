@@ -4,6 +4,7 @@
 //! into clean, lightweight `RichBlock` elements while stripping `<style>`, `<script>`,
 //! hidden preheader spam (`display:none`), and zero-width padding characters.
 
+use crate::mime::{decode_numeric_entity, find_entity_end};
 use crate::model::{EventResponseStatus, MeetingInvite};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +45,7 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
 
     // Active tag state stacks
     let mut skip_tag: Option<(String, usize)> = None; // (tag_name, nesting)
+    let mut next_gt = NextGt::default();
     let mut heading_level: Option<u8> = None;
     let mut quote_depth: u8 = 0;
     let mut div_depth: usize = 0;
@@ -195,12 +197,18 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                 if let Some(end) = html[i + 4..].find("-->") {
                     i += 4 + end + 3;
                     continue;
-                } else {
-                    break;
+                }
+                // Unterminated comment: skip just this tag instead of dropping the rest.
+                match html[i..].find('>') {
+                    Some(gt) => {
+                        i += gt + 1;
+                        continue;
+                    }
+                    None => break,
                 }
             }
 
-            if let Some(rel_end) = html[i..].find('>') {
+            if let Some(rel_end) = next_gt.find(html, i) {
                 let raw_tag = html[i + 1..i + rel_end].trim();
                 let is_closing = raw_tag.starts_with('/');
                 let is_self_closing = raw_tag.ends_with('/');
@@ -212,22 +220,31 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                     .to_ascii_lowercase();
                 let attrs = tag_body.get(name.len()..).unwrap_or("").trim();
 
-                if let Some((ref sk_name, ref mut depth)) = skip_tag {
-                    if is_closing && name == *sk_name {
-                        *depth = depth.saturating_sub(1);
-                        if *depth == 0 {
-                            skip_tag = None;
+                if let Some((sk_name, depth)) = skip_tag.as_mut() {
+                    if skip_ended_implicitly(sk_name, *depth, &name, is_closing) {
+                        // `<td style=display:none>` without `</td>` ends at the next cell/row:
+                        // stop skipping and handle this tag normally.
+                        skip_tag = None;
+                    } else {
+                        if is_closing && name == *sk_name {
+                            *depth = depth.saturating_sub(1);
+                            if *depth == 0 {
+                                skip_tag = None;
+                            }
+                        } else if !is_closing && !is_self_closing && name == *sk_name {
+                            *depth += 1;
                         }
-                    } else if !is_closing && !is_self_closing && name == *sk_name {
-                        *depth += 1;
+                        i += rel_end + 1;
+                        continue;
                     }
-                    i += rel_end + 1;
-                    continue;
                 }
 
-                // Skip invisible / non-content containers
+                // Skip invisible / non-content containers. Void elements (a hidden tracking
+                // `<img>`) have no end tag: skipping "until </img>" swallowed the whole rest
+                // of the mail.
                 if !is_closing
                     && !is_self_closing
+                    && !is_void_element(&name)
                     && (matches!(
                         name.as_str(),
                         "style" | "script" | "head" | "noscript" | "svg" | "title"
@@ -574,7 +591,7 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
         }
 
         let ch = if bytes[i] == b'&' {
-            if let Some(semi) = html[i..].find(';').filter(|&p| p <= 12) {
+            if let Some(semi) = find_entity_end(&html[i..]) {
                 let entity = &html[i + 1..i + semi];
                 if let Some(decoded) = decode_entity(entity) {
                     i += semi + 1;
@@ -1238,6 +1255,97 @@ fn neutralize_meta_refresh(html: &str) -> String {
     out
 }
 
+fn is_void_element(name: &str) -> bool {
+    matches!(
+        name,
+        "img"
+            | "br"
+            | "hr"
+            | "meta"
+            | "link"
+            | "input"
+            | "wbr"
+            | "area"
+            | "col"
+            | "source"
+            | "base"
+            | "embed"
+            | "param"
+            | "track"
+    )
+}
+
+/// Whether a skipped element with an optional end tag (`td`, `li`, `p`, …) ended implicitly
+/// at the tag `name`: a sibling start tag, or the end of an enclosing container.
+fn skip_ended_implicitly(skipped: &str, depth: usize, name: &str, is_closing: bool) -> bool {
+    let closes_parent = |parents: &[&str]| is_closing && parents.contains(&name);
+    match skipped {
+        "td" | "th" => {
+            (!is_closing && depth == 1 && matches!(name, "td" | "th" | "tr"))
+                || closes_parent(&["tr", "tbody", "thead", "tfoot", "table", "body", "html"])
+        }
+        "tr" => {
+            (!is_closing && depth == 1 && name == "tr")
+                || closes_parent(&["tbody", "thead", "tfoot", "table", "body", "html"])
+        }
+        "li" => {
+            (!is_closing && depth == 1 && name == "li")
+                || closes_parent(&["ul", "ol", "body", "html"])
+        }
+        "option" => (!is_closing && depth == 1 && name == "option") || closes_parent(&["select"]),
+        "p" => {
+            (!is_closing
+                && matches!(
+                    name,
+                    "p" | "div"
+                        | "table"
+                        | "ul"
+                        | "ol"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "blockquote"
+                        | "pre"
+                        | "hr"
+                ))
+                || closes_parent(&["div", "td", "th", "li", "body", "html", "blockquote"])
+        }
+        _ => false,
+    }
+}
+
+/// Finds the `>` closing a tag that starts at `i`, remembering the result: for a body with
+/// many `<` but no later `>` the naive per-`<` scan to the end of the input was quadratic.
+#[derive(Default)]
+pub(crate) struct NextGt {
+    /// Absolute position of the last `>` found, or `usize::MAX` if none is left.
+    pos: Option<usize>,
+}
+
+impl NextGt {
+    /// Returns the offset of the next `>` relative to `i`.
+    pub(crate) fn find(&mut self, html: &str, i: usize) -> Option<usize> {
+        match self.pos {
+            Some(usize::MAX) => return None,
+            Some(p) if p > i => return Some(p - i),
+            _ => {}
+        }
+        match html[i..].find('>') {
+            Some(rel) => {
+                self.pos = Some(i + rel);
+                Some(rel)
+            }
+            None => {
+                self.pos = Some(usize::MAX);
+                None
+            }
+        }
+    }
+}
+
 fn push_block(out: &mut Vec<RichBlock>, block: RichBlock) {
     if out.len() >= MAX_BLOCKS {
         return;
@@ -1509,12 +1617,7 @@ fn decode_entity(entity: &str) -> Option<char> {
         "Uuml" => Some('Ü'),
         "szlig" => Some('ß'),
         "zwnj" | "zwj" | "shy" => Some('\u{200B}'),
-        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-            u32::from_str_radix(&entity[2..], 16)
-                .ok()
-                .and_then(char::from_u32)
-        }
-        _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ if entity.starts_with('#') => decode_numeric_entity(entity),
         _ => None,
     }
 }
@@ -1525,7 +1628,7 @@ fn decode_entities_in_str(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(semi) = s[i..].find(';').filter(|&p| p <= 12) {
+            if let Some(semi) = find_entity_end(&s[i..]) {
                 if let Some(c) = decode_entity(&s[i + 1..i + semi]) {
                     if !is_invisible_padding_char(c) {
                         out.push(c);
@@ -1562,7 +1665,7 @@ fn clean_pre_text(raw: &str) -> String {
         .to_string()
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -1609,6 +1712,54 @@ fn split_chunks(text: &str, max_bytes: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn block_texts(blocks: &[RichBlock]) -> String {
+        format!("{blocks:?}")
+    }
+
+    #[test]
+    fn hidden_tracking_pixel_does_not_swallow_rest_of_mail() {
+        let html = r#"<p>Hallo</p><img src="https://t.example/p.gif" width=1 height=1 style="display:none"><p>Wichtiger Inhalt</p>"#;
+        let dbg = block_texts(&parse_html_blocks(html));
+        assert!(dbg.contains("Wichtiger Inhalt"), "{dbg}");
+    }
+
+    #[test]
+    fn hidden_cell_without_end_tag_ends_at_next_cell() {
+        let html = r#"<table><tr><td style="display:none">preheader<td>Sichtbar</td></tr></table><p>Danach</p>"#;
+        let dbg = block_texts(&parse_html_blocks(html));
+        assert!(dbg.contains("Sichtbar"), "{dbg}");
+        assert!(dbg.contains("Danach"), "{dbg}");
+        assert!(!dbg.contains("preheader"), "{dbg}");
+    }
+
+    #[test]
+    fn unterminated_comment_keeps_following_content() {
+        let dbg = block_texts(&parse_html_blocks("<p>Start</p><!-- kaputt <p>Rest</p>"));
+        assert!(dbg.contains("Rest"), "{dbg}");
+    }
+
+    #[test]
+    fn many_lt_and_amp_without_terminators_stay_fast() {
+        let body = "a<b &c ".repeat(200_000);
+        let t = std::time::Instant::now();
+        let _ = crate::mime::html_to_reader_text(&body);
+        let _ = parse_html_blocks(&body);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn numeric_entities_refuse_control_chars() {
+        assert_eq!(decode_numeric_entity("#0"), None);
+        assert_eq!(decode_numeric_entity("#x1b"), None);
+        assert_eq!(decode_numeric_entity("#228"), Some('ä'));
+        assert_eq!(decode_numeric_entity("#x1F600"), Some('😀'));
+        assert_eq!(decode_numeric_entity("#x+1"), None);
+    }
 
     #[test]
     fn browser_preview_forces_utf8_csp_and_blocks_refresh() {

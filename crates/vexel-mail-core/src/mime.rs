@@ -79,9 +79,14 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         .and_then(|dt| Utc.timestamp_opt(dt.to_timestamp(), 0).single())
         .unwrap_or_else(Utc::now);
 
+    // Only a real text/html part: `body_html()` would convert a text/plain body to HTML,
+    // which then hid the plain-text quote/signature detection and doubled the stored size.
     let body_html = parsed
-        .body_html(0)
-        .map(|h| h.into_owned())
+        .html_part(0)
+        .and_then(|part| match &part.body {
+            mail_parser::PartType::Html(h) => Some(h.to_string()),
+            _ => None,
+        })
         .filter(|h| !h.trim().is_empty());
 
     let body_text = if let Some(plain) = parsed.body_text(0) {
@@ -143,6 +148,8 @@ pub fn sanitize_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
     let cleaned: String = base
         .chars()
+        // Bidi controls disguise extensions (`rechnung\u{202E}fdp.exe` shows as `…exe.pdf`).
+        .filter(|c| !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
         .map(|c| {
             if c.is_control() || matches!(c, '/' | '\\' | '\0') {
                 '_'
@@ -151,7 +158,24 @@ pub fn sanitize_filename(name: &str) -> String {
             }
         })
         .collect();
-    if cleaned == "." || cleaned == ".." {
+    // No hidden files, and stay well below the 255-byte file name limit.
+    let cleaned = cleaned.trim_start_matches('.');
+    let cleaned = if cleaned.len() > 200 {
+        let keep_ext = cleaned
+            .rsplit_once('.')
+            .map(|(_, ext)| ext)
+            .filter(|ext| ext.len() <= 16)
+            .unwrap_or("");
+        let head = crate::rich_html::truncate_utf8(cleaned, 200 - keep_ext.len() - 1);
+        if keep_ext.is_empty() {
+            head.to_string()
+        } else {
+            format!("{head}.{keep_ext}")
+        }
+    } else {
+        cleaned.to_string()
+    };
+    if cleaned.is_empty() {
         "anhang.bin".into()
     } else {
         cleaned
@@ -186,11 +210,13 @@ fn normalize_newlines(input: &str) -> String {
 
 /// Converts HTML email bodies into clean, readable plain paragraphs for the `vexel-ui` reader.
 pub fn html_to_reader_text(html: &str) -> String {
+    let html = crate::rich_html::truncate_utf8(html, MAX_READER_HTML_BYTES);
     let mut out = String::with_capacity(html.len() / 2);
     let bytes = html.as_bytes();
     let mut i = 0;
     let mut skip_depth: usize = 0;
     let mut skip_tag: Option<&'static str> = None;
+    let mut next_gt = crate::rich_html::NextGt::default();
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
@@ -199,11 +225,17 @@ pub fn html_to_reader_text(html: &str) -> String {
                 if let Some(end) = html[i + 4..].find("-->") {
                     i += 4 + end + 3;
                     continue;
-                } else {
-                    break;
+                }
+                // Unterminated comment: skip just this tag instead of dropping the rest.
+                match html[i..].find('>') {
+                    Some(gt) => {
+                        i += gt + 1;
+                        continue;
+                    }
+                    None => break,
                 }
             }
-            if let Some(rel_end) = html[i..].find('>') {
+            if let Some(rel_end) = next_gt.find(html, i) {
                 let raw_tag = html[i + 1..i + rel_end].trim();
                 let is_closing = raw_tag.starts_with('/');
                 let name = raw_tag
@@ -269,7 +301,7 @@ pub fn html_to_reader_text(html: &str) -> String {
         }
 
         if bytes[i] == b'&' {
-            if let Some(semi) = html[i..].find(';').filter(|&p| p <= 12) {
+            if let Some(semi) = find_entity_end(&html[i..]) {
                 let entity = &html[i + 1..i + semi];
                 if let Some(decoded) = decode_html_entity(entity) {
                     out.push(decoded);
@@ -293,6 +325,38 @@ pub fn html_to_reader_text(html: &str) -> String {
     collapse_blank_lines(&out)
 }
 
+/// Byte offset of the `;` ending an entity that starts at `s[0] == '&'`, looking at most 13
+/// bytes ahead (the longest entity we decode) instead of scanning the whole rest of the mail
+/// for every `&`, which made long bodies quadratic.
+pub(crate) fn find_entity_end(s: &str) -> Option<usize> {
+    s.as_bytes()
+        .iter()
+        .take(14)
+        .position(|&b| b == b';')
+        .filter(|&p| p <= 12)
+}
+
+/// Decodes `#123` / `#x1F600`. Control characters (NUL, bidi-unsafe C0/C1 codes) are refused,
+/// so a mail cannot inject them into the reader text.
+pub(crate) fn decode_numeric_entity(entity: &str) -> Option<char> {
+    let digits = entity.strip_prefix('#')?;
+    let code = match digits.strip_prefix(['x', 'X']) {
+        Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            u32::from_str_radix(hex, 16).ok()?
+        }
+        Some(_) => return None,
+        None if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            digits.parse().ok()?
+        }
+        None => return None,
+    };
+    char::from_u32(code).filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+}
+
+/// Upper bound for HTML converted to reader text; larger bodies are cut (the reader shows
+/// only a few hundred blocks anyway).
+const MAX_READER_HTML_BYTES: usize = 1 << 20;
+
 fn decode_html_entity(entity: &str) -> Option<char> {
     match entity {
         "amp" => Some('&'),
@@ -311,12 +375,7 @@ fn decode_html_entity(entity: &str) -> Option<char> {
         "Ouml" => Some('Ö'),
         "Uuml" => Some('Ü'),
         "szlig" => Some('ß'),
-        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-            u32::from_str_radix(&entity[2..], 16)
-                .ok()
-                .and_then(char::from_u32)
-        }
-        _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ if entity.starts_with('#') => decode_numeric_entity(entity),
         _ => None,
     }
 }
@@ -383,5 +442,41 @@ mod tests {
         assert!(text.contains("Ümlauten €."));
         assert!(text.contains("• Punkt Eins"));
         assert!(text.contains("• Punkt Zwei"));
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_mail_keeps_plain_body_only() {
+        let raw = b"From: Anna <anna@example.org>\r\nTo: ml@example.org\r\nSubject: Test\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHallo\r\n\r\n> zitat zeile\r\n> zweite\r\n\r\nAntwort\r\n";
+        let parsed = parse_rfc822(raw);
+        assert!(parsed.body_html.is_none());
+        assert!(parsed.body_text.contains("> zitat zeile"));
+    }
+
+    #[test]
+    fn sanitizes_attachment_names() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename(".bashrc"), "bashrc");
+        assert_eq!(
+            sanitize_filename("rechnung\u{202E}fdp.exe"),
+            "rechnungfdp.exe"
+        );
+        assert_eq!(sanitize_filename(".."), "anhang.bin");
+        let long = format!("{}.pdf", "ä".repeat(200));
+        let s = sanitize_filename(&long);
+        assert!(s.len() <= 200 && s.ends_with(".pdf"), "{s}");
+    }
+
+    #[test]
+    fn mailto_keeps_plus_addressing() {
+        let intent =
+            crate::model::parse_mailto_uri("mailto:marius+news@example.org?subject=a+b%20c")
+                .unwrap();
+        assert_eq!(intent.to, vec!["marius+news@example.org".to_string()]);
+        assert_eq!(intent.subject, "a+b c");
     }
 }

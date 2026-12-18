@@ -447,7 +447,13 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        // RFC 6068: `+` is a literal character in mailto URIs (plus-addressing like
+        // `name+tag@host`); only %XX escapes are decoded.
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
             if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
                 if let Ok(val) = u8::from_str_radix(hex_str, 16) {
                     out.push(val);
@@ -455,10 +461,6 @@ fn percent_decode(s: &str) -> String {
                     continue;
                 }
             }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
         }
         out.push(bytes[i]);
         i += 1;
