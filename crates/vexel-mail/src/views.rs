@@ -647,7 +647,8 @@ pub fn render_calendar_view(
         .or_else(|| events.first())
     {
         let mut dy = body_y + 20.0 * s;
-        text.draw_text_wrapped(
+        // Advance by the wrapped title height: a two-line title overlapped the date line.
+        let title_h = text.draw_text_wrapped(
             canvas,
             &ev.title,
             (detail_x + dpad) as i32,
@@ -662,8 +663,8 @@ pub fn render_calendar_view(
                 color: pal.text,
                 ..TextStyle::default()
             },
-        );
-        dy += 34.0 * s;
+        ) as f32;
+        dy += title_h.max(22.0 * s) + 12.0 * s;
 
         let when_line = format!(
             "{}  ·  {}",

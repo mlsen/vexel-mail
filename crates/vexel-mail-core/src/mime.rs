@@ -220,6 +220,14 @@ fn make_snippet(body: &str) -> String {
             break;
         }
     }
+    // A single huge "word" (base64, long URL) must not make the snippet unbounded.
+    if out.len() > 400 {
+        let mut cut = 400;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
     out
 }
 

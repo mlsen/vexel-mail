@@ -2501,7 +2501,17 @@ impl MailRenderer {
                         ..TextStyle::default()
                     },
                 );
-                let to_str = msg.recipients.join(", ");
+                // Long recipient lists (mailing lists, all-hands) were joined and shaped in full
+                // every frame; show the first few and a count.
+                let to_str = if msg.recipients.len() > 3 {
+                    format!(
+                        "{} +{} weitere",
+                        msg.recipients[..3].join(", "),
+                        msg.recipients.len() - 3
+                    )
+                } else {
+                    msg.recipients.join(", ")
+                };
                 let addr_line = format!("{}  →  {}", msg.sender_email, to_str);
                 text.draw_text_ellipsized(
                     canvas,
