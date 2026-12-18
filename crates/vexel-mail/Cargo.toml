@@ -1,0 +1,17 @@
+[package]
+name = "vexel-mail"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+libc = "0.2"
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vexel-mail-core.workspace = true
+vexel-protocol.workspace = true
+vexel-ui.workspace = true
+wayland-client = "0.31"

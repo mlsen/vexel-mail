@@ -1,0 +1,44 @@
+[meta]
+id = "catppuccin-frappe"
+name = "Catppuccin Frappé"
+appearance = "dark"
+icon_theme = "Colloid-Purple-Catppuccin-Dark"
+cursor_theme = "catppuccin-mocha-mauve-cursors"
+
+[typography]
+ui_font = "Inter"
+mono_font = "JetBrains Mono"
+base_size = 13.0
+mono_size = 12.5
+ui_scale = 1.15
+density = "comfortable"
+
+[geometry]
+taskbar_height = 44
+titlebar_height = 31
+window_radius = 8
+popover_radius = 8
+border_width = 1
+
+[effects]
+blur_radius = 0
+shadow_strength = 0.42
+animation_ms = 140
+
+[colors]
+bg = "#303446"
+surface = "#383c4e"
+titlebar = "#292c3c"
+titlebar_inactive = "#232634"
+taskbar = "#232634"
+border = "#51576d"
+border_active = "#ca9ee6"
+accent = "#ca9ee6"
+accent_text = "#232634"
+text_primary = "#c6d0f5"
+text_secondary = "#b5bde3"
+text_muted = "#aeb6d6"
+ok = "#a6d189"
+warn = "#e5c890"
+err = "#f28f91"
+info = "#85c1dc"

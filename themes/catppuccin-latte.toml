@@ -1,0 +1,45 @@
+[meta]
+id = "catppuccin-latte"
+name = "Catppuccin Latte"
+appearance = "light"
+icon_theme = "Colloid-Purple-Catppuccin-Light"
+cursor_theme = "catppuccin-latte-dark-cursors"
+
+[typography]
+ui_font = "Inter"
+mono_font = "JetBrains Mono"
+base_size = 13.0
+mono_size = 12.5
+ui_scale = 1.15
+density = "comfortable"
+
+[geometry]
+taskbar_height = 44
+titlebar_height = 31
+window_radius = 8
+popover_radius = 8
+border_width = 1
+
+[effects]
+blur_radius = 0
+shadow_strength = 0.16
+animation_ms = 140
+
+[colors]
+bg = "#eff1f5"
+surface = "#e6e9ef"
+titlebar = "#dce0e8"
+titlebar_inactive = "#e6e9ef"
+taskbar = "#e6e9ef"
+border = "#bcc0cc"
+border_active = "#8839ef"
+accent = "#8839ef"
+accent_text = "#eff1f5"
+text_primary = "#4c4f69"
+text_secondary = "#52556b"
+text_muted = "#5c6078"
+ok = "#2c7a20"
+warn = "#9a5c00"
+folder = "#df8e1d"
+err = "#d20f39"
+info = "#0f6f82"

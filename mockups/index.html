@@ -1,0 +1,2052 @@
+<!DOCTYPE html>
+<html lang="de" data-theme="frappe" data-density="comfortable">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VEXEL Mail — Designvorschläge</title>
+  <style>
+    /* =====================================================================
+       VEXEL DE — CATPPUCCIN THEME TOKENS (1:1 aus vexel-de/themes/*.toml)
+       ===================================================================== */
+    :root,
+    [data-theme="frappe"] {
+      --bg: #303446;
+      --surface: #383c4e;
+      --surface-elevated: #414559;
+      --titlebar: #292c3c;
+      --titlebar-inactive: #232634;
+      --crust: #232634;
+      --border: #51576d;
+      --border-soft: rgba(198, 208, 245, 0.10);
+      --border-hairline: rgba(198, 208, 245, 0.07);
+      --accent: #ca9ee6;
+      --accent-soft: rgba(202, 158, 230, 0.14);
+      --accent-soft-strong: rgba(202, 158, 230, 0.22);
+      --accent-border: rgba(202, 158, 230, 0.36);
+      --accent-text: #232634;
+      --text-primary: #c6d0f5;
+      --text-secondary: #b5bde3;
+      --text-muted: #8c94b5;
+      --ok: #a6d189;
+      --ok-soft: rgba(166, 209, 137, 0.14);
+      --warn: #e5c890;
+      --warn-soft: rgba(229, 200, 144, 0.14);
+      --err: #f28f91;
+      --err-soft: rgba(242, 143, 145, 0.14);
+      --info: #85c1dc;
+      --info-soft: rgba(133, 193, 220, 0.14);
+      --hover: rgba(198, 208, 245, 0.06);
+      --hover-strong: rgba(198, 208, 245, 0.10);
+      --kbd-bg: rgba(255, 255, 255, 0.06);
+      --kbd-border: rgba(255, 255, 255, 0.12);
+      --shadow-win: 0 24px 64px rgba(14, 16, 26, 0.56), 0 4px 16px rgba(14, 16, 26, 0.34);
+      --wallpaper: radial-gradient(circle at 20% 22%, #454363 0%, #373752 40%, #2c2d42 75%, #242538 100%);
+      --bar-bg: rgba(35, 38, 52, 0.84);
+      --acc-imap: #85c1dc;
+      --acc-m365: #ca9ee6;
+      --acc-onprem: #e5c890;
+    }
+
+    [data-theme="macchiato"] {
+      --bg: #24273a;
+      --surface: #363a4f;
+      --surface-elevated: #40455e;
+      --titlebar: #1e2030;
+      --titlebar-inactive: #181926;
+      --crust: #181926;
+      --border: #494d64;
+      --border-soft: rgba(202, 211, 245, 0.10);
+      --border-hairline: rgba(202, 211, 245, 0.065);
+      --accent: #c6a0f6;
+      --accent-soft: rgba(198, 160, 246, 0.14);
+      --accent-soft-strong: rgba(198, 160, 246, 0.22);
+      --accent-border: rgba(198, 160, 246, 0.36);
+      --accent-text: #181926;
+      --text-primary: #cad3f5;
+      --text-secondary: #aeb6d6;
+      --text-muted: #8087a2;
+      --ok: #a6da95;
+      --ok-soft: rgba(166, 218, 149, 0.14);
+      --warn: #eed49f;
+      --warn-soft: rgba(238, 212, 159, 0.14);
+      --err: #ed8796;
+      --err-soft: rgba(237, 135, 150, 0.14);
+      --info: #7dc4e4;
+      --info-soft: rgba(125, 196, 228, 0.14);
+      --hover: rgba(202, 211, 245, 0.06);
+      --hover-strong: rgba(202, 211, 245, 0.10);
+      --kbd-bg: rgba(255, 255, 255, 0.06);
+      --kbd-border: rgba(255, 255, 255, 0.11);
+      --shadow-win: 0 26px 68px rgba(10, 11, 20, 0.64), 0 6px 18px rgba(10, 11, 20, 0.40);
+      --wallpaper: radial-gradient(circle at 22% 20%, #3a3457 0%, #282a40 44%, #1b1d2e 100%);
+      --bar-bg: rgba(24, 25, 38, 0.84);
+      --acc-imap: #7dc4e4;
+      --acc-m365: #c6a0f6;
+      --acc-onprem: #eed49f;
+    }
+
+    [data-theme="mocha"] {
+      --bg: #1e1e2e;
+      --surface: #313244;
+      --surface-elevated: #3b3d52;
+      --titlebar: #181825;
+      --titlebar-inactive: #11111b;
+      --crust: #11111b;
+      --border: #45475a;
+      --border-soft: rgba(205, 214, 244, 0.10);
+      --border-hairline: rgba(205, 214, 244, 0.06);
+      --accent: #cba6f7;
+      --accent-soft: rgba(203, 166, 247, 0.14);
+      --accent-soft-strong: rgba(203, 166, 247, 0.22);
+      --accent-border: rgba(203, 166, 247, 0.36);
+      --accent-text: #11111b;
+      --text-primary: #cdd6f4;
+      --text-secondary: #adb5d1;
+      --text-muted: #7f849c;
+      --ok: #a6e3a1;
+      --ok-soft: rgba(166, 227, 161, 0.14);
+      --warn: #f9e2af;
+      --warn-soft: rgba(249, 226, 175, 0.14);
+      --err: #f38ba8;
+      --err-soft: rgba(243, 139, 168, 0.14);
+      --info: #74c7ec;
+      --info-soft: rgba(116, 199, 236, 0.14);
+      --hover: rgba(205, 214, 244, 0.06);
+      --hover-strong: rgba(205, 214, 244, 0.10);
+      --kbd-bg: rgba(255, 255, 255, 0.06);
+      --kbd-border: rgba(255, 255, 255, 0.11);
+      --shadow-win: 0 28px 76px rgba(5, 5, 12, 0.72), 0 6px 20px rgba(5, 5, 12, 0.45);
+      --wallpaper: radial-gradient(circle at 20% 20%, #32284a 0%, #201f34 45%, #151523 100%);
+      --bar-bg: rgba(17, 17, 27, 0.86);
+      --acc-imap: #74c7ec;
+      --acc-m365: #cba6f7;
+      --acc-onprem: #f9e2af;
+    }
+
+    [data-theme="latte"] {
+      --bg: #eff1f5;
+      --surface: #e6e9ef;
+      --surface-elevated: #ffffff;
+      --titlebar: #dce0e8;
+      --titlebar-inactive: #e6e9ef;
+      --crust: #dce0e8;
+      --border: #bcc0cc;
+      --border-soft: rgba(76, 79, 105, 0.13);
+      --border-hairline: rgba(76, 79, 105, 0.08);
+      --accent: #8839ef;
+      --accent-soft: rgba(136, 57, 239, 0.10);
+      --accent-soft-strong: rgba(136, 57, 239, 0.17);
+      --accent-border: rgba(136, 57, 239, 0.34);
+      --accent-text: #ffffff;
+      --text-primary: #4c4f69;
+      --text-secondary: #5c5f77;
+      --text-muted: #7c7f93;
+      --ok: #2c7a20;
+      --ok-soft: rgba(44, 122, 32, 0.11);
+      --warn: #a66300;
+      --warn-soft: rgba(166, 99, 0, 0.11);
+      --err: #d20f39;
+      --err-soft: rgba(210, 15, 57, 0.11);
+      --info: #0f6f82;
+      --info-soft: rgba(15, 111, 130, 0.11);
+      --hover: rgba(76, 79, 105, 0.06);
+      --hover-strong: rgba(76, 79, 105, 0.10);
+      --kbd-bg: rgba(76, 79, 105, 0.06);
+      --kbd-border: rgba(76, 79, 105, 0.16);
+      --shadow-win: 0 22px 56px rgba(76, 79, 105, 0.18), 0 4px 14px rgba(76, 79, 105, 0.10);
+      --wallpaper: radial-gradient(circle at 20% 18%, #e2daf5 0%, #dde4f2 48%, #cfd7e8 100%);
+      --bar-bg: rgba(230, 233, 239, 0.88);
+      --acc-imap: #0f6f82;
+      --acc-m365: #8839ef;
+      --acc-onprem: #a66300;
+    }
+
+    [data-density="comfortable"] {
+      --row-pad-y: 9px;
+      --table-row-h: 36px;
+      --font-base: 13px;
+    }
+    [data-density="compact"] {
+      --row-pad-y: 6px;
+      --table-row-h: 30px;
+      --font-base: 12.5px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      font-size: var(--font-base);
+      line-height: 1.45;
+      color: var(--text-primary);
+      background: var(--wallpaper);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      -webkit-font-smoothing: antialiased;
+      transition: background 200ms ease, color 160ms ease;
+    }
+
+    .mono {
+      font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    button, input, textarea {
+      font: inherit;
+      color: inherit;
+      background: none;
+      border: none;
+      outline: none;
+    }
+    button { cursor: pointer; }
+
+    kbd {
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--kbd-bg);
+      border: 1px solid var(--kbd-border);
+      color: var(--text-secondary);
+      line-height: 1.3;
+    }
+
+    /* =====================================================================
+       TOP SHOWCASE CONTROL BAR
+       ===================================================================== */
+    .showcase-bar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 18px;
+      background: var(--bar-bg);
+      backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .bar-group {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .bar-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-right: 10px;
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      background: var(--accent-soft-strong);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .bar-label {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-right: 3px;
+    }
+
+    .bar-btn {
+      border: 1px solid transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 6px;
+      transition: all 140ms ease;
+    }
+    .bar-btn:hover { background: var(--surface); color: var(--text-primary); }
+    .bar-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent-border);
+      font-weight: 600;
+    }
+
+    .bar-sep {
+      width: 1px;
+      height: 18px;
+      background: var(--border-soft);
+      margin: 0 5px;
+    }
+
+    /* =====================================================================
+       STAGE & CONCEPT HEADER
+       ===================================================================== */
+    .stage {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px 22px 36px;
+      gap: 14px;
+    }
+
+    .concept-meta {
+      width: 100%;
+      max-width: 1280px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: var(--bar-bg);
+      border: 1px solid var(--border-soft);
+    }
+
+    .concept-meta-text h2 {
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .concept-meta-text p {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    .tag-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 99px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--accent-border);
+    }
+
+    .concept-hints {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    /* =====================================================================
+       VEXEL WINDOW CHROME (EXACT VEXEL-DE SPECS: 8px radius, 31px titlebar)
+       ===================================================================== */
+    .vexel-window {
+      width: 100%;
+      max-width: 1280px;
+      height: 700px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: var(--shadow-win);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+      transition: max-width 220ms ease, background 160ms ease, border-color 160ms ease;
+    }
+
+    .vexel-window.snap-half {
+      max-width: 780px;
+    }
+
+    .win-titlebar {
+      height: 31px;
+      flex-shrink: 0;
+      background: var(--titlebar);
+      border-bottom: 1px solid var(--border-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 6px 0 10px;
+      user-select: none;
+    }
+
+    .win-title-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .win-app-icon {
+      width: 17px;
+      height: 17px;
+      border-radius: 4px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      font-size: 10px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    .win-title-text {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+
+    .win-title-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-left: 2px;
+    }
+
+    .win-controls {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .win-ctrl {
+      width: 28px;
+      height: 22px;
+      border-radius: 4px;
+      display: grid;
+      place-items: center;
+      color: var(--text-secondary);
+      font-size: 12px;
+      transition: background 110ms ease, color 110ms ease;
+    }
+    .win-ctrl:hover { background: var(--hover-strong); color: var(--text-primary); }
+    .win-ctrl.close:hover { background: var(--err); color: #ffffff; }
+
+    /* Window Tabbar inside titlebar for Concept C */
+    .win-tabs {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      margin-left: 8px;
+      height: 100%;
+    }
+    .win-tab {
+      height: 24px;
+      padding: 0 10px;
+      border-radius: 5px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      transition: background 120ms ease, color 120ms ease;
+    }
+    .win-tab:hover { background: var(--hover); color: var(--text-primary); }
+    .win-tab.active {
+      background: var(--bg);
+      color: var(--text-primary);
+      border: 1px solid var(--border-soft);
+      font-weight: 550;
+    }
+    .win-tab .tab-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+    }
+
+    /* =====================================================================
+       SHARED UI PRIMITIVES (VEXEL-UI STYLE)
+       ===================================================================== */
+    .toolbar {
+      height: 38px;
+      flex-shrink: 0;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border-soft);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 10px;
+    }
+
+    .btn {
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 5px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      border: 1px solid transparent;
+      transition: all 120ms ease;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--hover-strong); color: var(--text-primary); }
+    .btn.primary {
+      background: var(--accent);
+      color: var(--accent-text);
+      font-weight: 650;
+    }
+    .btn.primary:hover { filter: brightness(1.06); }
+    .btn.subtle {
+      background: var(--bg);
+      border-color: var(--border-soft);
+      color: var(--text-primary);
+    }
+    .btn.subtle:hover { border-color: var(--border); }
+    .btn.icon-only { width: 26px; padding: 0; justify-content: center; }
+    .btn.danger:hover { background: var(--err-soft); color: var(--err); }
+
+    .search-box {
+      flex: 1;
+      max-width: 360px;
+      height: 26px;
+      background: var(--bg);
+      border: 1px solid var(--border-soft);
+      border-radius: 5px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 8px;
+      transition: border-color 140ms ease;
+    }
+    .search-box:focus-within { border-color: var(--accent); }
+    .search-box input {
+      flex: 1;
+      font-size: 12px;
+      color: var(--text-primary);
+    }
+    .search-box input::placeholder { color: var(--text-muted); }
+
+    .toolbar-spacer { flex: 1; }
+
+    .statusbar {
+      height: 24px;
+      flex-shrink: 0;
+      background: var(--titlebar);
+      border-top: 1px solid var(--border-soft);
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .status-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .status-dot {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ok);
+      margin-right: 4px;
+    }
+
+    .acc-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+    .acc-imap { background: var(--acc-imap); }
+    .acc-m365 { background: var(--acc-m365); }
+    .acc-onprem { background: var(--acc-onprem); }
+
+    .badge {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--surface-elevated);
+      color: var(--text-secondary);
+      font-weight: 600;
+    }
+    .badge.accent {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .proto-chip {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+    }
+    .proto-imap { background: var(--info-soft); color: var(--info); }
+    .proto-m365 { background: var(--accent-soft); color: var(--accent); }
+    .proto-onprem { background: var(--warn-soft); color: var(--warn); }
+
+    /* =====================================================================
+       SIDEBAR (SHARED BY A & C)
+       ===================================================================== */
+    .sidebar {
+      width: 215px;
+      flex-shrink: 0;
+      background: var(--titlebar);
+      border-right: 1px solid var(--border-soft);
+      padding: 10px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-y: auto;
+    }
+
+    .side-section-title {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      padding: 2px 8px 4px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .side-item {
+      width: 100%;
+      padding: 5px 8px;
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      text-align: left;
+      transition: background 110ms ease, color 110ms ease;
+    }
+    .side-item:hover { background: var(--hover); color: var(--text-primary); }
+    .side-item.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .side-item-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .side-item-label {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* =====================================================================
+       READER PANE (SHARED ACROSS ALL 3 CONCEPTS)
+       ===================================================================== */
+    .reader {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+    }
+
+    .reader-header {
+      padding: 14px 18px 12px;
+      border-bottom: 1px solid var(--border-soft);
+      background: var(--bg);
+    }
+
+    .reader-subject-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .reader-subject {
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+      line-height: 1.3;
+    }
+
+    .reader-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .reader-meta {
+      margin-top: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .sender-block {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .avatar {
+      width: 30px;
+      height: 30px;
+      border-radius: 7px;
+      display: grid;
+      place-items: center;
+      font-size: 11.5px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    .sender-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .sender-addr {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .reader-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 20px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      color: var(--text-primary);
+      line-height: 1.6;
+    }
+
+    .reader-body p { font-size: 13px; color: var(--text-primary); }
+
+    .code-snippet {
+      background: var(--crust);
+      border: 1px solid var(--border-soft);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: var(--text-secondary);
+      overflow-x: auto;
+    }
+    .code-ok { color: var(--ok); }
+    .code-err { color: var(--err); }
+    .code-info { color: var(--info); }
+
+    .invite-card {
+      background: var(--surface);
+      border: 1px solid var(--accent-border);
+      border-left: 3px solid var(--accent);
+      border-radius: 6px;
+      padding: 11px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .invite-info strong { display: block; font-size: 12.5px; }
+    .invite-info span { font-size: 11.5px; color: var(--text-secondary); }
+    .invite-btns { display: flex; gap: 6px; }
+
+    .attachments {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border-hairline);
+    }
+
+    .attach-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      font-size: 11.5px;
+      color: var(--text-primary);
+      transition: border-color 120ms ease;
+    }
+    .attach-chip:hover { border-color: var(--accent); }
+    .attach-size { color: var(--text-muted); font-size: 10.5px; }
+
+    .quick-reply {
+      border-top: 1px solid var(--border-soft);
+      background: var(--surface);
+      padding: 9px 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .quick-reply input {
+      flex: 1;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 5px;
+      background: var(--bg);
+      border: 1px solid var(--border-soft);
+      font-size: 12px;
+    }
+    .quick-reply input:focus { border-color: var(--accent); }
+
+    /* =====================================================================
+       CONCEPT A: CLASSIC THREE-PANE (VEXEL-FILES STYLE)
+       ===================================================================== */
+    .concept-a-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    .mail-list-col {
+      width: 330px;
+      flex-shrink: 0;
+      border-right: 1px solid var(--border-soft);
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+    }
+
+    .list-filter-bar {
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      background: var(--surface);
+    }
+
+    .filter-pills { display: flex; gap: 3px; }
+    .filter-pill {
+      padding: 3px 8px;
+      border-radius: 5px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .filter-pill:hover { background: var(--hover); color: var(--text-primary); }
+    .filter-pill.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .mail-cards {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .mail-card {
+      width: 100%;
+      text-align: left;
+      padding: var(--row-pad-y) 10px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      position: relative;
+      transition: background 100ms ease, border-color 100ms ease;
+    }
+    .mail-card:hover { background: var(--hover); }
+    .mail-card.selected {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
+
+    .mc-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .mc-sender {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      min-width: 0;
+    }
+    .mail-card.unread .mc-sender,
+    .mail-card.unread .mc-subject {
+      color: var(--text-primary);
+      font-weight: 650;
+    }
+    .unread-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+    .mc-time {
+      font-size: 11px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .mc-subject {
+      font-size: 12.5px;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mc-snippet {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mc-badges {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      margin-top: 2px;
+    }
+
+    /* =====================================================================
+       CONCEPT B: KEYBOARD-FIRST TRIAGE & FOCUS (LINEAR / VEXEL-EDIT STYLE)
+       ===================================================================== */
+    .concept-b-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    .icon-rail {
+      width: 48px;
+      flex-shrink: 0;
+      background: var(--crust);
+      border-right: 1px solid var(--border-soft);
+      padding: 10px 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .rail-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: 7px;
+      display: grid;
+      place-items: center;
+      color: var(--text-secondary);
+      position: relative;
+      transition: all 120ms ease;
+    }
+    .rail-btn:hover { background: var(--hover-strong); color: var(--text-primary); }
+    .rail-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .rail-btn .rail-badge {
+      position: absolute;
+      top: 3px;
+      right: 3px;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+    .rail-sep {
+      width: 22px;
+      height: 1px;
+      background: var(--border-soft);
+      margin: 4px 0;
+    }
+
+    .triage-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .triage-split {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    .triage-list-wrap {
+      flex: 1;
+      min-width: 0;
+      overflow-y: auto;
+      background: var(--bg);
+    }
+
+    .triage-row {
+      height: var(--table-row-h);
+      padding: 0 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      display: grid;
+      grid-template-columns: 16px 150px 1fr auto auto;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+      transition: background 90ms ease;
+    }
+    .triage-row:hover { background: var(--hover); }
+    .triage-row.selected {
+      background: var(--accent-soft);
+      box-shadow: inset 2px 0 0 var(--accent);
+    }
+    .triage-row.unread .tr-sender,
+    .triage-row.unread .tr-subj {
+      font-weight: 650;
+      color: var(--text-primary);
+    }
+    .tr-sender {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tr-content {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .tr-subj {
+      font-size: 12.5px;
+      color: var(--text-primary);
+      white-space: nowrap;
+      flex-shrink: 0;
+      max-width: 55%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tr-snip {
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tr-time {
+      font-size: 11px;
+      color: var(--text-muted);
+      min-width: 52px;
+      text-align: right;
+    }
+
+    .triage-reader-pane {
+      width: 50%;
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Command Palette Overlay inside Window */
+    .cmd-overlay {
+      position: absolute;
+      inset: 31px 0 0 0;
+      background: rgba(12, 14, 22, 0.52);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: flex-start;
+      justify-content: center;
+      padding-top: 64px;
+      z-index: 40;
+    }
+    .cmd-overlay.open { display: flex; }
+    .cmd-box {
+      width: 480px;
+      max-width: calc(100% - 32px);
+      background: var(--titlebar);
+      border: 1px solid var(--accent-border);
+      border-radius: 8px;
+      box-shadow: var(--shadow-win);
+      overflow: hidden;
+    }
+    .cmd-input-row {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border-soft);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .cmd-input-row input { flex: 1; font-size: 13px; }
+    .cmd-list { padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+    .cmd-item {
+      padding: 7px 10px;
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+    .cmd-item:hover, .cmd-item.active {
+      background: var(--accent-soft);
+      color: var(--text-primary);
+    }
+
+    /* =====================================================================
+       CONCEPT C: COMPACT DUAL-STACK (HORIZONTAL SPLIT + TABS, AERO-SNAP READY)
+       ===================================================================== */
+    .concept-c-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    .c-stack {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .c-list-top {
+      height: 215px;
+      flex-shrink: 0;
+      border-bottom: 2px solid var(--border);
+      overflow-y: auto;
+      background: var(--bg);
+    }
+
+    .c-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .c-table th {
+      position: sticky;
+      top: 0;
+      background: var(--surface);
+      text-align: left;
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      padding: 5px 10px;
+      border-bottom: 1px solid var(--border-soft);
+    }
+    .c-table td {
+      padding: 6px 10px;
+      font-size: 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 260px;
+    }
+    .c-table tr { cursor: pointer; }
+    .c-table tr:hover td { background: var(--hover); color: var(--text-primary); }
+    .c-table tr.selected td { background: var(--accent-soft); color: var(--text-primary); }
+    .c-table tr.unread td.col-sender,
+    .c-table tr.unread td.col-subj { font-weight: 650; color: var(--text-primary); }
+
+    /* =====================================================================
+       COMPOSE MODAL
+       ===================================================================== */
+    .compose-modal {
+      position: absolute;
+      right: 18px;
+      bottom: 34px;
+      width: 470px;
+      max-width: calc(100% - 36px);
+      background: var(--titlebar);
+      border: 1px solid var(--accent-border);
+      border-radius: 8px;
+      box-shadow: var(--shadow-win);
+      display: none;
+      flex-direction: column;
+      z-index: 35;
+      overflow: hidden;
+    }
+    .compose-modal.open { display: flex; }
+    .compose-head {
+      padding: 8px 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .compose-field {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      font-size: 12px;
+    }
+    .compose-field label { width: 54px; color: var(--text-muted); font-size: 11.5px; }
+    .compose-field input { flex: 1; }
+    .compose-body {
+      padding: 10px 12px;
+      min-height: 150px;
+      resize: none;
+      font-size: 12.5px;
+      line-height: 1.55;
+      background: var(--bg);
+    }
+    .compose-foot {
+      padding: 8px 12px;
+      background: var(--surface);
+      border-top: 1px solid var(--border-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* Utility */
+    .hidden { display: none !important; }
+    svg { flex-shrink: 0; }
+  </style>
+</head>
+<body>
+
+  <!-- ===================================================================
+       TOP SHOWCASE CONTROLS
+       =================================================================== -->
+  <header class="showcase-bar">
+    <div class="bar-group">
+      <div class="bar-brand">
+        <span class="brand-mark">M</span>
+        <span>VEXEL Mail · Designvorschläge</span>
+      </div>
+      <div class="bar-sep"></div>
+      <span class="bar-label">Konzept</span>
+      <button class="bar-btn active" data-concept="a">A · Classic Three-Pane</button>
+      <button class="bar-btn" data-concept="b">B · Keyboard Triage</button>
+      <button class="bar-btn" data-concept="c">C · Dual-Stack + Tabs</button>
+    </div>
+
+    <div class="bar-group">
+      <span class="bar-label">Theme</span>
+      <button class="bar-btn active" data-theme-btn="frappe">Frappé</button>
+      <button class="bar-btn" data-theme-btn="macchiato">Macchiato</button>
+      <button class="bar-btn" data-theme-btn="mocha">Mocha</button>
+      <button class="bar-btn" data-theme-btn="latte">Latte</button>
+      <div class="bar-sep"></div>
+      <span class="bar-label">Dichte</span>
+      <button class="bar-btn active" data-density-btn="comfortable">Komfort</button>
+      <button class="bar-btn" data-density-btn="compact">Kompakt</button>
+      <div class="bar-sep"></div>
+      <button class="bar-btn" id="toggleSnapBtn" title="Simuliert ein 50%-Aero-Snap-Fenster">50% Snap-Test</button>
+    </div>
+  </header>
+
+  <main class="stage">
+    <!-- Concept Description Banner -->
+    <section class="concept-meta">
+      <div class="concept-meta-text">
+        <h2 id="conceptTitle">Konzept A — Classic Three-Pane <span class="tag-pill">Empfehlung für Widescreen</span></h2>
+        <p id="conceptDesc">Klassisches 3-Spalten-Layout im Stil von vexel-files: Multi-Account-Ordnerbaum links, kompakte Nachrichtenliste in der Mitte, klarer Lesebereich mit Inline-Reply rechts.</p>
+      </div>
+      <div class="concept-hints">
+        <span><kbd>j</kbd>/<kbd>k</kbd> Mail wählen</span>
+        <span><kbd>c</kbd> Verfassen</span>
+        <span><kbd>Ctrl+K</kbd> Befehle</span>
+      </div>
+    </section>
+
+    <!-- =================================================================
+         VEXEL WINDOW CONTAINER
+         ================================================================= -->
+    <div class="vexel-window" id="vexelWin">
+      <!-- Titlebar -->
+      <div class="win-titlebar">
+        <div class="win-title-left">
+          <div class="win-app-icon">@</div>
+          <span class="win-title-text">vexel-mail</span>
+          <span class="win-title-sub mono" id="winTitleSub">— Posteingang (Alle Konten)</span>
+
+          <!-- Tabs only visible in Concept C -->
+          <div class="win-tabs hidden" id="conceptCTabs">
+            <button class="win-tab active" data-ctab="inbox">
+              <span class="tab-dot acc-m365"></span> Posteingang
+            </button>
+            <button class="win-tab" data-ctab="thread">
+              <span class="tab-dot acc-imap"></span> Re: Q1 Release
+            </button>
+            <button class="win-tab" id="cNewComposeTab">+ Entwurf</button>
+          </div>
+        </div>
+        <div class="win-controls">
+          <button class="win-ctrl" title="Minimieren">─</button>
+          <button class="win-ctrl" title="Maximieren">□</button>
+          <button class="win-ctrl close" title="Schließen">✕</button>
+        </div>
+      </div>
+
+      <!-- Shared Toolbar -->
+      <div class="toolbar">
+        <button class="btn primary" id="composeBtn">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+          Verfassen
+        </button>
+        <button class="btn subtle" id="syncBtn">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          Sync
+        </button>
+
+        <div class="search-box">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--text-muted)"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input type="text" id="searchInput" placeholder="Suche: from:anna has:attachment ..." />
+          <kbd>/</kbd>
+        </div>
+
+        <div class="toolbar-spacer"></div>
+
+        <button class="btn subtle hidden" id="toggleSplitBtn">Split-Reader: An</button>
+        <button class="btn subtle" id="cmdTriggerBtn"><kbd>Ctrl+K</kbd> Befehle</button>
+      </div>
+
+      <!-- ===============================================================
+           CONCEPT A: CLASSIC THREE-PANE
+           =============================================================== -->
+      <div class="concept-a-body" id="viewA">
+        <aside class="sidebar" id="sidebarA"></aside>
+
+        <section class="mail-list-col">
+          <div class="list-filter-bar">
+            <div class="filter-pills">
+              <button class="filter-pill active" data-filter="all">Alle</button>
+              <button class="filter-pill" data-filter="unread">Ungelesen</button>
+              <button class="filter-pill" data-filter="flagged">Markiert</button>
+            </div>
+            <span class="mono" style="font-size:11px; color:var(--text-muted);" id="countA">5 Mails</span>
+          </div>
+          <div class="mail-cards" id="mailCardsA"></div>
+        </section>
+
+        <section class="reader" id="readerA"></section>
+      </div>
+
+      <!-- ===============================================================
+           CONCEPT B: KEYBOARD-FIRST TRIAGE & FOCUS
+           =============================================================== -->
+      <div class="concept-b-body hidden" id="viewB">
+        <aside class="icon-rail">
+          <button class="rail-btn active" title="Alle Konten (Unified)" data-rail="all">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>
+            <span class="rail-badge"></span>
+          </button>
+          <button class="rail-btn" title="Arbeit · Exchange 365" data-rail="m365">
+            <span class="acc-dot acc-m365" style="width:10px;height:10px;"></span>
+          </button>
+          <button class="rail-btn" title="Privat · IMAP" data-rail="imap">
+            <span class="acc-dot acc-imap" style="width:10px;height:10px;"></span>
+          </button>
+          <button class="rail-btn" title="Archiv · On-Prem Exchange" data-rail="onprem">
+            <span class="acc-dot acc-onprem" style="width:10px;height:10px;"></span>
+          </button>
+          <div class="rail-sep"></div>
+          <button class="rail-btn" title="Markiert" data-rail="flagged">★</button>
+          <button class="rail-btn" title="Entwürfe" data-rail="drafts">✎</button>
+          <div style="flex:1"></div>
+          <button class="rail-btn" title="Befehlspalette (Ctrl+K)" id="railCmdBtn">⌘</button>
+        </aside>
+
+        <div class="triage-main">
+          <div class="list-filter-bar">
+            <div class="filter-pills">
+              <button class="filter-pill active" data-bfilter="all">Posteingang</button>
+              <button class="filter-pill" data-bfilter="unread">Ungelesen</button>
+              <button class="filter-pill" data-bfilter="m365">Exchange 365</button>
+              <button class="filter-pill" data-bfilter="imap">IMAP</button>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; font-size:11px; color:var(--text-muted);">
+              <span><kbd>e</kbd> Archiv</span>
+              <span><kbd>r</kbd> Antworten</span>
+              <span><kbd>s</kbd> Stern</span>
+            </div>
+          </div>
+          <div class="triage-split">
+            <div class="triage-list-wrap" id="triageListB"></div>
+            <section class="triage-reader-pane" id="readerB"></section>
+          </div>
+        </div>
+      </div>
+
+      <!-- ===============================================================
+           CONCEPT C: COMPACT DUAL-STACK + TABS (AERO-SNAP FRIENDLY)
+           =============================================================== -->
+      <div class="concept-c-body hidden" id="viewC">
+        <aside class="sidebar" id="sidebarC" style="width: 190px;"></aside>
+        <div class="c-stack">
+          <div class="c-list-top">
+            <table class="c-table">
+              <thead>
+                <tr>
+                  <th style="width:24px;"></th>
+                  <th style="width:155px;">Absender</th>
+                  <th>Betreff</th>
+                  <th style="width:92px;">Konto</th>
+                  <th style="width:68px; text-align:right;">Zeit</th>
+                </tr>
+              </thead>
+              <tbody id="tableBodyC"></tbody>
+            </table>
+          </div>
+          <section class="reader" id="readerC"></section>
+        </div>
+      </div>
+
+      <!-- Statusbar -->
+      <footer class="statusbar">
+        <div class="status-group">
+          <span><span class="status-dot"></span>IMAP IDLE verbunden</span>
+          <span><span class="status-dot" style="background:var(--accent)"></span>M365 Graph Delta aktiv</span>
+          <span class="mono" style="opacity:.75;">On-Prem EWS: bereit</span>
+        </div>
+        <div class="status-group mono">
+          <span id="statusSync">Letzter Sync: gerade eben</span>
+          <span>RAM: ~38 MB</span>
+        </div>
+      </footer>
+
+      <!-- Command Palette Overlay -->
+      <div class="cmd-overlay" id="cmdOverlay">
+        <div class="cmd-box">
+          <div class="cmd-input-row">
+            <span class="mono" style="color:var(--accent); font-weight:700;">&gt;</span>
+            <input type="text" id="cmdInput" placeholder="Befehl oder Ordner suchen..." />
+            <kbd>Esc</kbd>
+          </div>
+          <div class="cmd-list">
+            <button class="cmd-item active" data-cmd="compose"><span>Neue E-Mail verfassen</span><kbd>c</kbd></button>
+            <button class="cmd-item" data-cmd="sync"><span>Alle Konten synchronisieren (IMAP + M365)</span><kbd>F5</kbd></button>
+            <button class="cmd-item" data-cmd="toggle-read"><span>Aktuelle Mail als ungelesen markieren</span><kbd>u</kbd></button>
+            <button class="cmd-item" data-cmd="snap"><span>50% Aero-Snap Vorschau umschalten</span><kbd>Alt+S</kbd></button>
+            <button class="cmd-item" data-cmd="switch-theme"><span>Nächstes Catppuccin-Theme testen</span><kbd>Alt+T</kbd></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Compose Modal -->
+      <div class="compose-modal" id="composeModal">
+        <div class="compose-head">
+          <span>Neue Nachricht</span>
+          <button class="btn icon-only" id="closeComposeBtn">✕</button>
+        </div>
+        <div class="compose-field">
+          <label>Von</label>
+          <span class="mono" style="font-size:11.5px; color:var(--text-primary);">ml@firma.de</span>
+          <span class="proto-chip proto-m365">M365</span>
+        </div>
+        <div class="compose-field">
+          <label>An</label>
+          <input type="text" placeholder="empfaenger@domain.de" />
+        </div>
+        <div class="compose-field">
+          <label>Betreff</label>
+          <input type="text" placeholder="Kurzer, klarer Betreff..." />
+        </div>
+        <textarea class="compose-body" placeholder="Nachricht schreiben... (Markdown optional)"></textarea>
+        <div class="compose-foot">
+          <div style="display:flex; gap:6px;">
+            <button class="btn subtle">Anhang</button>
+            <button class="btn subtle">Signatur</button>
+          </div>
+          <div style="display:flex; gap:6px;">
+            <button class="btn" id="discardComposeBtn">Verwerfen</button>
+            <button class="btn primary" id="sendComposeBtn">Senden <kbd style="background:rgba(0,0,0,.15);border:none;color:inherit;">Ctrl+↵</kbd></button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const MAILS = [
+      {
+        id: 1,
+        sender: "Anna Weber",
+        email: "a.weber@acme-corp.de",
+        initials: "AW",
+        avatarBg: "var(--accent-soft)",
+        avatarColor: "var(--accent)",
+        account: "m365",
+        accountLabel: "M365",
+        folder: "inbox",
+        subject: "Architektur-Review: Q1 Release & Exchange Migration",
+        snippet: "Hi! Kannst du kurz auf den Termin am Donnerstag schauen? Ich habe die Agenda angehängt.",
+        time: "17:42",
+        unread: true,
+        flagged: true,
+        invite: {
+          title: "Architektur-Review Q1 · Teams Meeting",
+          when: "Do, 20. Dez · 10:00 – 10:45 CET · Raum B2 / Online"
+        },
+        attachments: [
+          { name: "Q1-Roadmap-2027.pdf", size: "1,4 MB" },
+          { name: "Migration-Checklist.md", size: "18 KB" }
+        ],
+        body: [
+          "Moin,",
+          "kurzes Update vor unserem Review am Donnerstag: Die Postfächer für das Core-Team laufen bereits sauber über Microsoft 365 (Graph API + OAuth2), der Legacy-Exchange-Server bleibt für das Archiv-Team noch bis Q2 online.",
+          "Schau dir gerne schon mal die Checkliste im Anhang an — besonders Punkt 3 (Client-Autodiscover & schlanker Sync ohne Electron-Overhead) dürfte spannend für dein Projekt sein."
+        ]
+      },
+      {
+        id: 2,
+        sender: "GitHub Actions",
+        email: "notifications@github.com",
+        initials: "GH",
+        avatarBg: "var(--ok-soft)",
+        avatarColor: "var(--ok)",
+        account: "imap",
+        accountLabel: "IMAP",
+        folder: "inbox",
+        subject: "[vexel-de] CI passed: feat/mail-core-sync (#418)",
+        snippet: "All 142 tests passed in 18.4s · clippy clean · binary size 6.2 MB release strip",
+        time: "16:15",
+        unread: true,
+        flagged: false,
+        code: `  cargo test --workspace   <span class="code-ok">PASS</span>  (142 passed, 0 failed, 18.4s)\n  cargo clippy -D warnings <span class="code-ok">CLEAN</span>\n  vexel-mail (release)     <span class="code-info">6.2 MB</span> · RSS idle ~34 MB`,
+        attachments: [],
+        body: [
+          "Workflow Run #418 auf Branch feat/mail-core-sync wurde erfolgreich abgeschlossen.",
+          "Zusammenfassung der Build-Metriken:"
+        ]
+      },
+      {
+        id: 3,
+        sender: "Lukas Hartmann",
+        email: "lukas@mailbox.org",
+        initials: "LH",
+        avatarBg: "var(--info-soft)",
+        avatarColor: "var(--info)",
+        account: "imap",
+        accountLabel: "IMAP",
+        folder: "inbox",
+        subject: "Re: Kaffee nächste Woche + NixOS Config",
+        snippet: "Klingt super! Dienstag ab 15 Uhr passt mir perfekt. Schick mir gerne noch dein Home-Manager Modul.",
+        time: "14:08",
+        unread: false,
+        flagged: false,
+        attachments: [],
+        body: [
+          "Hey!",
+          "Klingt super — Dienstag ab 15 Uhr passt mir perfekt. Bin echt gespannt auf deinen neuen Mail-Client, Thunderbird zieht bei mir gerade wieder 1,1 GB RAM nur fürs Rumliegen.",
+          "Wenn du ein kleines Nix-Flake dafür hast, teste ich das direkt bei mir mit mailbox.org (IMAP) und meinem Uni-Exchange!"
+        ]
+      },
+      {
+        id: 4,
+        sender: "IT-Betrieb (On-Prem)",
+        email: "exchange-admin@intern.local",
+        initials: "IT",
+        avatarBg: "var(--warn-soft)",
+        avatarColor: "var(--warn)",
+        account: "onprem",
+        accountLabel: "EWS",
+        folder: "inbox",
+        subject: "Wartungsfenster Exchange 2019 CU14 am Samstag",
+        snippet: "Zwischen 02:00 und 04:00 Uhr wird das Sicherheitsupdate eingespielt. EWS/ActiveSync kurz nicht erreichbar.",
+        time: "Gestern",
+        unread: false,
+        flagged: true,
+        attachments: [
+          { name: "Wartungsplan_KW51.pdf", size: "312 KB" }
+        ],
+        body: [
+          "Hallo zusammen,",
+          "am kommenden Samstag zwischen 02:00 und 04:00 Uhr spielen wir das aktuelle Cumulative Update auf unserem On-Premises Exchange Server ein.",
+          "EWS- und IMAP-Verbindungen werden in diesem Zeitraum kurzzeitig unterbrochen. Lokaler Cache im Client bleibt natürlich lesbar."
+        ]
+      },
+      {
+        id: 5,
+        sender: "Hetzner Billing",
+        email: "billing@hetzner.com",
+        initials: "HZ",
+        avatarBg: "var(--err-soft)",
+        avatarColor: "var(--err)",
+        account: "imap",
+        accountLabel: "IMAP",
+        folder: "inbox",
+        subject: "Rechnung #2026-12-88412 verfügbar (CX32)",
+        snippet: "Ihre monatliche Rechnung über 8,21 € liegt im PDF-Format als Anhang bei.",
+        time: "16. Dez",
+        unread: false,
+        flagged: false,
+        attachments: [
+          { name: "Hetzner_2026-12-88412.pdf", size: "94 KB" }
+        ],
+        body: [
+          "Sehr geehrter Kunde,",
+          "anbei erhalten Sie Ihre aktuelle Rechnung für Dezember 2026 (Cloud Server CX32 + Backup-Snapshot).",
+          "Der Betrag wird automatisch per SEPA-Lastschrift eingezogen."
+        ]
+      }
+    ];
+
+    const CONCEPTS = {
+      a: {
+        title: 'Konzept A — Classic Three-Pane <span class="tag-pill">Empfehlung für Widescreen</span>',
+        desc: 'Klassisches 3-Spalten-Layout im Stil von vexel-files: Multi-Account-Ordnerbaum links, kompakte Nachrichtenliste in der Mitte, klarer Lesebereich mit Inline-Reply rechts.'
+      },
+      b: {
+        title: 'Konzept B — Keyboard-First Triage & Focus <span class="tag-pill">Power-User / Linear-Stil</span>',
+        desc: 'Schlanke Icon-Rail links, einzeilige dichte Mail-Liste mit Account-Pills und umschaltbarem Split-Reader + Command-Palette (Ctrl+K) — perfekt für schnelles Abarbeiten.'
+      },
+      c: {
+        title: 'Konzept C — Compact Dual-Stack + Tabs <span class="tag-pill">Ideal für 50% Aero-Snap</span>',
+        desc: 'Vertikaler Split (kompakte Liste oben, voller Lesebereich unten) plus native Fenster-Tabs in der Titlebar wie in vexel-files & vexel-term. Klick mal oben rechts auf „50% Snap-Test“!'
+      }
+    };
+
+    let state = {
+      concept: "a",
+      selectedId: 1,
+      accountFilter: "all",
+      listFilter: "all",
+      search: "",
+      bSplitOpen: true
+    };
+
+    function filteredMails() {
+      return MAILS.filter(m => {
+        if (state.accountFilter !== "all" && state.accountFilter !== "flagged" && m.account !== state.accountFilter) return false;
+        if (state.accountFilter === "flagged" && !m.flagged) return false;
+        if (state.listFilter === "unread" && !m.unread) return false;
+        if (state.listFilter === "flagged" && !m.flagged) return false;
+        if (state.listFilter === "m365" && m.account !== "m365") return false;
+        if (state.listFilter === "imap" && m.account !== "imap") return false;
+        if (state.search.trim()) {
+          const q = state.search.toLowerCase();
+          return (
+            m.sender.toLowerCase().includes(q) ||
+            m.subject.toLowerCase().includes(q) ||
+            m.snippet.toLowerCase().includes(q) ||
+            m.accountLabel.toLowerCase().includes(q)
+          );
+        }
+        return true;
+      });
+    }
+
+    function renderSidebar(container) {
+      const unreadTotal = MAILS.filter(m => m.unread).length;
+      const flaggedTotal = MAILS.filter(m => m.flagged).length;
+      container.innerHTML = `
+        <div>
+          <div class="side-section-title"><span>Postfächer</span></div>
+          <button class="side-item ${state.accountFilter === 'all' ? 'active' : ''}" data-acc="all">
+            <span class="side-item-left">📥 <span class="side-item-label">Alle Posteingänge</span></span>
+            <span class="badge accent">${unreadTotal}</span>
+          </button>
+          <button class="side-item ${state.accountFilter === 'flagged' ? 'active' : ''}" data-acc="flagged">
+            <span class="side-item-left">★ <span class="side-item-label">Markiert</span></span>
+            <span class="badge">${flaggedTotal}</span>
+          </button>
+          <button class="side-item" data-acc="all">
+            <span class="side-item-left">↗ <span class="side-item-label">Gesendet</span></span>
+          </button>
+          <button class="side-item" data-acc="all">
+            <span class="side-item-left">✎ <span class="side-item-label">Entwürfe</span></span>
+            <span class="badge">1</span>
+          </button>
+        </div>
+
+        <div>
+          <div class="side-section-title"><span>Konten</span><span class="mono">3</span></div>
+          <button class="side-item ${state.accountFilter === 'm365' ? 'active' : ''}" data-acc="m365">
+            <span class="side-item-left"><span class="acc-dot acc-m365"></span><span class="side-item-label">ml@firma.de</span></span>
+            <span class="proto-chip proto-m365">M365</span>
+          </button>
+          <button class="side-item ${state.accountFilter === 'imap' ? 'active' : ''}" data-acc="imap">
+            <span class="side-item-left"><span class="acc-dot acc-imap"></span><span class="side-item-label">privat@mailbox.org</span></span>
+            <span class="proto-chip proto-imap">IMAP</span>
+          </button>
+          <button class="side-item ${state.accountFilter === 'onprem' ? 'active' : ''}" data-acc="onprem">
+            <span class="side-item-left"><span class="acc-dot acc-onprem"></span><span class="side-item-label">archiv@intern.local</span></span>
+            <span class="proto-chip proto-onprem">EWS</span>
+          </button>
+        </div>
+
+        <div style="margin-top:auto;">
+          <div class="side-section-title"><span>Ordner</span></div>
+          <button class="side-item" data-acc="all"><span class="side-item-left">📁 <span class="side-item-label">Rechnungen</span></span></button>
+          <button class="side-item" data-acc="all"><span class="side-item-left">📁 <span class="side-item-label">GitHub / CI</span></span></button>
+          <button class="side-item" data-acc="all"><span class="side-item-left">🗑 <span class="side-item-label">Papierkorb</span></span></button>
+        </div>
+      `;
+
+      container.querySelectorAll("[data-acc]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.accountFilter = btn.dataset.acc;
+          renderAll();
+        });
+      });
+    }
+
+    function renderReader(container, mail) {
+      if (!mail) {
+        container.innerHTML = `<div style="margin:auto; color:var(--text-muted); font-size:13px;">Keine Nachricht ausgewählt</div>`;
+        return;
+      }
+
+      const inviteHtml = mail.invite ? `
+        <div class="invite-card">
+          <div class="invite-info">
+            <strong>📅 ${mail.invite.title}</strong>
+            <span>${mail.invite.when}</span>
+          </div>
+          <div class="invite-btns">
+            <button class="btn primary">Zusagen</button>
+            <button class="btn subtle">Vielleicht</button>
+            <button class="btn danger">Ablehnen</button>
+          </div>
+        </div>
+      ` : "";
+
+      const codeHtml = mail.code ? `<pre class="code-snippet">${mail.code}</pre>` : "";
+
+      const attachHtml = mail.attachments.length ? `
+        <div class="attachments">
+          ${mail.attachments.map(a => `
+            <button class="attach-chip">
+              <span>📎 ${a.name}</span>
+              <span class="attach-size mono">${a.size}</span>
+            </button>
+          `).join("")}
+        </div>
+      ` : "";
+
+      container.innerHTML = `
+        <div class="reader-header">
+          <div class="reader-subject-row">
+            <h3 class="reader-subject">${mail.subject}</h3>
+            <div class="reader-actions">
+              <button class="btn subtle" data-act="reply">Antworten</button>
+              <button class="btn icon-only" title="Markieren" data-act="flag" style="color:${mail.flagged ? 'var(--warn)' : 'inherit'}">★</button>
+              <button class="btn icon-only" title="Archivieren" data-act="archive">▣</button>
+              <button class="btn icon-only danger" title="Löschen" data-act="delete">✕</button>
+            </div>
+          </div>
+          <div class="reader-meta">
+            <div class="sender-block">
+              <div class="avatar" style="background:${mail.avatarBg}; color:${mail.avatarColor};">${mail.initials}</div>
+              <div>
+                <div class="sender-name">${mail.sender} <span class="proto-chip proto-${mail.account}" style="margin-left:4px;">${mail.accountLabel}</span></div>
+                <div class="sender-addr mono">${mail.email} → ml@firma.de</div>
+              </div>
+            </div>
+            <span class="mono" style="font-size:11px; color:var(--text-muted);">${mail.time}</span>
+          </div>
+        </div>
+
+        <div class="reader-body">
+          ${inviteHtml}
+          ${mail.body.map(p => `<p>${p}</p>`).join("")}
+          ${codeHtml}
+          ${attachHtml}
+        </div>
+
+        <div class="quick-reply">
+          <input type="text" placeholder="Schnellantwort an ${mail.sender}..." />
+          <button class="btn primary">Senden</button>
+        </div>
+      `;
+
+      container.querySelector('[data-act="flag"]')?.addEventListener("click", () => {
+        mail.flagged = !mail.flagged;
+        renderAll();
+      });
+      container.querySelector('[data-act="reply"]')?.addEventListener("click", () => openCompose(mail));
+    }
+
+    function renderAll() {
+      const list = filteredMails();
+      let selected = list.find(m => m.id === state.selectedId) || list[0] || null;
+      if (selected) state.selectedId = selected.id;
+
+      // Concept A
+      renderSidebar(document.getElementById("sidebarA"));
+      document.getElementById("countA").textContent = `${list.length} Mails`;
+      const cardsA = document.getElementById("mailCardsA");
+      cardsA.innerHTML = list.map(m => `
+        <button class="mail-card ${m.unread ? 'unread' : ''} ${selected && m.id === selected.id ? 'selected' : ''}" data-id="${m.id}">
+          <div class="mc-top">
+            <span class="mc-sender">
+              ${m.unread ? '<span class="unread-dot"></span>' : `<span class="acc-dot acc-${m.account}"></span>`}
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${m.sender}</span>
+            </span>
+            <span class="mc-time mono">${m.time}</span>
+          </div>
+          <div class="mc-subject">${m.subject}</div>
+          <div class="mc-snippet">${m.snippet}</div>
+          <div class="mc-badges">
+            <span class="proto-chip proto-${m.account}">${m.accountLabel}</span>
+            ${m.attachments.length ? `<span class="badge">📎 ${m.attachments.length}</span>` : ''}
+            ${m.flagged ? `<span style="color:var(--warn);font-size:11px;">★</span>` : ''}
+          </div>
+        </button>
+      `).join("");
+      cardsA.querySelectorAll(".mail-card").forEach(el => {
+        el.addEventListener("click", () => selectMail(Number(el.dataset.id)));
+      });
+      renderReader(document.getElementById("readerA"), selected);
+
+      // Concept B
+      const listB = document.getElementById("triageListB");
+      listB.innerHTML = list.map(m => `
+        <div class="triage-row ${m.unread ? 'unread' : ''} ${selected && m.id === selected.id ? 'selected' : ''}" data-id="${m.id}">
+          <span>${m.unread ? '<span class="unread-dot" style="display:block;"></span>' : `<span class="acc-dot acc-${m.account}"></span>`}</span>
+          <span class="tr-sender">${m.sender}</span>
+          <div class="tr-content">
+            <span class="tr-subj">${m.subject}</span>
+            <span class="tr-snip">— ${m.snippet}</span>
+          </div>
+          <span class="proto-chip proto-${m.account}">${m.accountLabel}</span>
+          <span class="tr-time mono">${m.time}</span>
+        </div>
+      `).join("");
+      listB.querySelectorAll(".triage-row").forEach(el => {
+        el.addEventListener("click", () => selectMail(Number(el.dataset.id)));
+      });
+      const readerB = document.getElementById("readerB");
+      readerB.classList.toggle("hidden", !state.bSplitOpen);
+      renderReader(readerB, selected);
+
+      // Concept C
+      renderSidebar(document.getElementById("sidebarC"));
+      const tbodyC = document.getElementById("tableBodyC");
+      tbodyC.innerHTML = list.map(m => `
+        <tr class="${m.unread ? 'unread' : ''} ${selected && m.id === selected.id ? 'selected' : ''}" data-id="${m.id}">
+          <td>${m.unread ? '<span class="unread-dot" style="display:block;"></span>' : ''}</td>
+          <td class="col-sender">${m.sender}</td>
+          <td class="col-subj">${m.subject} ${m.attachments.length ? '📎' : ''}</td>
+          <td><span class="proto-chip proto-${m.account}">${m.accountLabel}</span></td>
+          <td class="mono" style="text-align:right;">${m.time}</td>
+        </tr>
+      `).join("");
+      tbodyC.querySelectorAll("tr").forEach(el => {
+        el.addEventListener("click", () => selectMail(Number(el.dataset.id)));
+      });
+      renderReader(document.getElementById("readerC"), selected);
+    }
+
+    function selectMail(id) {
+      const m = MAILS.find(x => x.id === id);
+      if (m) m.unread = false;
+      state.selectedId = id;
+      renderAll();
+    }
+
+    function setConcept(c) {
+      state.concept = c;
+      document.querySelectorAll("[data-concept]").forEach(b => b.classList.toggle("active", b.dataset.concept === c));
+      document.getElementById("viewA").classList.toggle("hidden", c !== "a");
+      document.getElementById("viewB").classList.toggle("hidden", c !== "b");
+      document.getElementById("viewC").classList.toggle("hidden", c !== "c");
+      document.getElementById("conceptCTabs").classList.toggle("hidden", c !== "c");
+      document.getElementById("winTitleSub").classList.toggle("hidden", c === "c");
+      document.getElementById("toggleSplitBtn").classList.toggle("hidden", c !== "b");
+      document.getElementById("conceptTitle").innerHTML = CONCEPTS[c].title;
+      document.getElementById("conceptDesc").textContent = CONCEPTS[c].desc;
+      renderAll();
+    }
+
+    function openCompose(replyMail) {
+      const modal = document.getElementById("composeModal");
+      const inputs = modal.querySelectorAll("input");
+      if (replyMail) {
+        inputs[0].value = replyMail.email;
+        inputs[1].value = replyMail.subject.startsWith("Re:") ? replyMail.subject : `Re: ${replyMail.subject}`;
+      } else {
+        inputs[0].value = "";
+        inputs[1].value = "";
+      }
+      modal.classList.add("open");
+    }
+
+    function closeCompose() {
+      document.getElementById("composeModal").classList.remove("open");
+    }
+
+    function toggleCmd(force) {
+      const ov = document.getElementById("cmdOverlay");
+      const open = typeof force === "boolean" ? force : !ov.classList.contains("open");
+      ov.classList.toggle("open", open);
+      if (open) document.getElementById("cmdInput").focus();
+    }
+
+    // Event wiring
+    document.querySelectorAll("[data-concept]").forEach(b => {
+      b.addEventListener("click", () => setConcept(b.dataset.concept));
+    });
+
+    const THEMES = ["frappe", "macchiato", "mocha", "latte"];
+    document.querySelectorAll("[data-theme-btn]").forEach(b => {
+      b.addEventListener("click", () => {
+        const t = b.dataset.themeBtn;
+        document.documentElement.dataset.theme = t;
+        document.querySelectorAll("[data-theme-btn]").forEach(x => x.classList.toggle("active", x.dataset.themeBtn === t));
+      });
+    });
+
+    document.querySelectorAll("[data-density-btn]").forEach(b => {
+      b.addEventListener("click", () => {
+        const d = b.dataset.densityBtn;
+        document.documentElement.dataset.density = d;
+        document.querySelectorAll("[data-density-btn]").forEach(x => x.classList.toggle("active", x.dataset.densityBtn === d));
+      });
+    });
+
+    document.getElementById("toggleSnapBtn").addEventListener("click", (e) => {
+      const win = document.getElementById("vexelWin");
+      const active = win.classList.toggle("snap-half");
+      e.target.classList.toggle("active", active);
+    });
+
+    document.querySelectorAll("[data-filter]").forEach(b => {
+      b.addEventListener("click", () => {
+        state.listFilter = b.dataset.filter;
+        document.querySelectorAll("[data-filter]").forEach(x => x.classList.toggle("active", x === b));
+        renderAll();
+      });
+    });
+
+    document.querySelectorAll("[data-bfilter]").forEach(b => {
+      b.addEventListener("click", () => {
+        state.listFilter = b.dataset.bfilter;
+        document.querySelectorAll("[data-bfilter]").forEach(x => x.classList.toggle("active", x === b));
+        renderAll();
+      });
+    });
+
+    document.querySelectorAll("[data-rail]").forEach(b => {
+      b.addEventListener("click", () => {
+        const r = b.dataset.rail;
+        state.accountFilter = (r === "drafts") ? "all" : r;
+        document.querySelectorAll("[data-rail]").forEach(x => x.classList.toggle("active", x === b));
+        renderAll();
+      });
+    });
+
+    document.getElementById("toggleSplitBtn").addEventListener("click", (e) => {
+      state.bSplitOpen = !state.bSplitOpen;
+      e.target.textContent = `Split-Reader: ${state.bSplitOpen ? "An" : "Aus"}`;
+      renderAll();
+    });
+
+    document.getElementById("searchInput").addEventListener("input", (e) => {
+      state.search = e.target.value;
+      renderAll();
+    });
+
+    document.getElementById("composeBtn").addEventListener("click", () => openCompose());
+    document.getElementById("cNewComposeTab").addEventListener("click", () => openCompose());
+    document.getElementById("closeComposeBtn").addEventListener("click", closeCompose);
+    document.getElementById("discardComposeBtn").addEventListener("click", closeCompose);
+    document.getElementById("sendComposeBtn").addEventListener("click", () => {
+      closeCompose();
+      document.getElementById("statusSync").textContent = "Gesendet · gerade eben";
+    });
+
+    document.getElementById("syncBtn").addEventListener("click", () => {
+      const el = document.getElementById("statusSync");
+      el.textContent = "Synchronisiere...";
+      setTimeout(() => { el.textContent = "Alle Konten aktuell · gerade eben"; }, 550);
+    });
+
+    document.getElementById("cmdTriggerBtn").addEventListener("click", () => toggleCmd(true));
+    document.getElementById("railCmdBtn").addEventListener("click", () => toggleCmd(true));
+    document.getElementById("cmdOverlay").addEventListener("click", (e) => {
+      if (e.target.id === "cmdOverlay") toggleCmd(false);
+    });
+
+    document.querySelectorAll("[data-cmd]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const cmd = btn.dataset.cmd;
+        toggleCmd(false);
+        if (cmd === "compose") openCompose();
+        if (cmd === "sync") document.getElementById("syncBtn").click();
+        if (cmd === "snap") document.getElementById("toggleSnapBtn").click();
+        if (cmd === "toggle-read") {
+          const m = MAILS.find(x => x.id === state.selectedId);
+          if (m) { m.unread = !m.unread; renderAll(); }
+        }
+        if (cmd === "switch-theme") {
+          const idx = (THEMES.indexOf(document.documentElement.dataset.theme) + 1) % THEMES.length;
+          document.querySelector(`[data-theme-btn="${THEMES[idx]}"]`).click();
+        }
+      });
+    });
+
+    document.addEventListener("keydown", (e) => {
+      const inInput = ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName);
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        toggleCmd();
+        return;
+      }
+      if (e.key === "Escape") {
+        toggleCmd(false);
+        closeCompose();
+        return;
+      }
+      if (inInput) return;
+
+      const list = filteredMails();
+      const idx = list.findIndex(m => m.id === state.selectedId);
+      if (e.key === "j" && idx < list.length - 1) selectMail(list[idx + 1].id);
+      if (e.key === "k" && idx > 0) selectMail(list[idx - 1].id);
+      if (e.key === "c") openCompose();
+      if (e.key === "/") {
+        e.preventDefault();
+        document.getElementById("searchInput").focus();
+      }
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>

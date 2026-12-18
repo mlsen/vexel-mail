@@ -1,0 +1,290 @@
+use chrono::{Duration, Utc};
+
+use crate::error::Result;
+use crate::model::{
+    Account, Attachment, Folder, FolderRole, MeetingInvite, Message, OutgoingDraft, ProtocolKind,
+};
+use crate::store::MailStore;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncSummary {
+    pub fetched: usize,
+    pub updated: usize,
+}
+
+/// Core protocol-agnostic mail backend trait.
+///
+/// Milestone 2 implements `ImapBackend` (IMAP + SMTP),
+/// Milestone 3 implements `GraphBackend` (Microsoft 365 Graph API + OAuth2 PKCE),
+/// Milestone 5 adds `EwsBackend` (On-Premises Exchange).
+pub trait MailBackend: Send + Sync {
+    fn account_id(&self) -> &str;
+    fn protocol(&self) -> ProtocolKind;
+    fn sync_folders(&self) -> Result<Vec<Folder>>;
+    fn sync_messages(&self, folder_id: &str) -> Result<SyncSummary>;
+    fn send_message(&self, draft: &OutgoingDraft) -> Result<String>;
+    fn set_read(&self, remote_uid: &str, read: bool) -> Result<()>;
+    fn set_flagged(&self, remote_uid: &str, flagged: bool) -> Result<()>;
+    fn archive(&self, remote_uid: &str) -> Result<()>;
+    fn delete(&self, remote_uid: &str) -> Result<()>;
+}
+
+/// Future extension point for Calendar sync (M365 Graph Calendar / CalDAV / EWS).
+pub trait CalendarBackend: Send + Sync {
+    fn account_id(&self) -> &str;
+    fn sync_events(&self) -> Result<usize>;
+}
+
+/// Future extension point for Contacts / Autocomplete (M365 Graph People / CardDAV / EWS).
+pub trait ContactsBackend: Send + Sync {
+    fn account_id(&self) -> &str;
+    fn search_contacts(&self, query: &str) -> Result<Vec<(String, String)>>;
+}
+
+/// Seeds realistic multi-account demo data when the SQLite cache is empty so first-run UX
+/// and offline UI testing work out of the box.
+pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
+    if !store.list_accounts()?.is_empty() {
+        return Ok(false);
+    }
+
+    let accounts = [
+        Account {
+            id: "acc-m365".into(),
+            name: "Arbeit (M365)".into(),
+            email: "ml@firma.de".into(),
+            protocol: ProtocolKind::Exchange365,
+            host: "graph.microsoft.com".into(),
+            enabled: true,
+        },
+        Account {
+            id: "acc-imap".into(),
+            name: "Privat (IMAP)".into(),
+            email: "privat@mailbox.org".into(),
+            protocol: ProtocolKind::Imap,
+            host: "imap.mailbox.org:993".into(),
+            enabled: true,
+        },
+        Account {
+            id: "acc-ews".into(),
+            name: "Archiv (On-Prem)".into(),
+            email: "archiv@intern.local".into(),
+            protocol: ProtocolKind::ExchangeOnPrem,
+            host: "mail.intern.local/EWS/Exchange.asmx".into(),
+            enabled: true,
+        },
+    ];
+
+    for acc in &accounts {
+        store.upsert_account(acc)?;
+        for (suffix, name, role) in [
+            ("inbox", "Posteingang", FolderRole::Inbox),
+            ("sent", "Gesendet", FolderRole::Sent),
+            ("drafts", "Entwürfe", FolderRole::Drafts),
+            ("archive", "Archiv", FolderRole::Archive),
+            ("trash", "Papierkorb", FolderRole::Trash),
+        ] {
+            store.upsert_folder(&Folder {
+                id: format!("{}-{suffix}", acc.id),
+                account_id: acc.id.clone(),
+                name: name.into(),
+                role,
+                unread_count: 0,
+            })?;
+        }
+    }
+
+    // Custom folders
+    store.upsert_folder(&Folder {
+        id: "acc-imap-invoices".into(),
+        account_id: "acc-imap".into(),
+        name: "Rechnungen".into(),
+        role: FolderRole::Custom,
+        unread_count: 0,
+    })?;
+    store.upsert_folder(&Folder {
+        id: "acc-imap-github".into(),
+        account_id: "acc-imap".into(),
+        name: "GitHub / CI".into(),
+        role: FolderRole::Custom,
+        unread_count: 0,
+    })?;
+
+    let now = Utc::now();
+    let messages = [
+        Message {
+            id: "msg-1".into(),
+            account_id: "acc-m365".into(),
+            account_protocol: ProtocolKind::Exchange365,
+            folder_id: "acc-m365-inbox".into(),
+            folder_role: FolderRole::Inbox,
+            remote_uid: "AAMkAD1001".into(),
+            sender_name: "Anna Weber".into(),
+            sender_email: "a.weber@acme-corp.de".into(),
+            recipients: vec!["ml@firma.de".into()],
+            subject: "Architektur-Review: Q1 Release & Exchange Migration".into(),
+            snippet: "Hi! Kannst du kurz auf den Termin am Donnerstag schauen? Ich habe die Agenda angehängt.".into(),
+            body_text: concat!(
+                "Moin,\n\n",
+                "kurzes Update vor unserem Review am Donnerstag: Die Postfächer für das Core-Team laufen bereits sauber über Microsoft 365 (Graph API + OAuth2), der Legacy-Exchange-Server bleibt für das Archiv-Team noch bis Q2 online.\n\n",
+                "Schau dir gerne schon mal die Checkliste im Anhang an — besonders Punkt 3 (schlanker Delta-Sync ohne Electron-Overhead) passt perfekt zu vexel-mail.\n\n",
+                "Viele Grüße\nAnna"
+            ).into(),
+            received_at: now - Duration::minutes(18),
+            unread: true,
+            flagged: true,
+            attachments: vec![
+                Attachment {
+                    id: "att-1".into(),
+                    filename: "Q1-Roadmap-2027.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    size_bytes: 1_468_006,
+                },
+                Attachment {
+                    id: "att-2".into(),
+                    filename: "Migration-Checklist.md".into(),
+                    mime_type: "text/markdown".into(),
+                    size_bytes: 18_432,
+                },
+            ],
+            invite: Some(MeetingInvite {
+                title: "Architektur-Review Q1 · Teams Meeting".into(),
+                when_label: "Do, 20. Dez · 10:00 – 10:45 CET".into(),
+                location: "Raum B2 / Online".into(),
+            }),
+        },
+        Message {
+            id: "msg-2".into(),
+            account_id: "acc-imap".into(),
+            account_protocol: ProtocolKind::Imap,
+            folder_id: "acc-imap-inbox".into(),
+            folder_role: FolderRole::Inbox,
+            remote_uid: "41802".into(),
+            sender_name: "GitHub Actions".into(),
+            sender_email: "notifications@github.com".into(),
+            recipients: vec!["privat@mailbox.org".into()],
+            subject: "[vexel-mail] CI passed: feat/milestone-1-ui (#12)".into(),
+            snippet: "All 28 tests passed in 3.2s · clippy clean · release binary 5.8 MB".into(),
+            body_text: concat!(
+                "Workflow Run #12 auf Branch main wurde erfolgreich abgeschlossen.\n\n",
+                "Zusammenfassung:\n",
+                "  cargo test --workspace    PASS (28 passed, 0 failed)\n",
+                "  cargo clippy -D warnings  CLEAN\n",
+                "  vexel-mail (release)      5.8 MB · RSS idle ~34 MB\n\n",
+                "Alle Checks grün."
+            ).into(),
+            received_at: now - Duration::hours(2),
+            unread: true,
+            flagged: false,
+            attachments: vec![],
+            invite: None,
+        },
+        Message {
+            id: "msg-3".into(),
+            account_id: "acc-imap".into(),
+            account_protocol: ProtocolKind::Imap,
+            folder_id: "acc-imap-inbox".into(),
+            folder_role: FolderRole::Inbox,
+            remote_uid: "41799".into(),
+            sender_name: "Lukas Hartmann".into(),
+            sender_email: "lukas@mailbox.org".into(),
+            recipients: vec!["privat@mailbox.org".into()],
+            subject: "Re: Kaffee nächste Woche + NixOS Flake".into(),
+            snippet: "Klingt super! Dienstag ab 15 Uhr passt mir perfekt. Schick mir gerne dein Home-Manager Modul.".into(),
+            body_text: concat!(
+                "Hey!\n\n",
+                "Klingt super — Dienstag ab 15 Uhr passt mir perfekt. Bin echt gespannt auf deinen neuen Mail-Client, Thunderbird zieht bei mir gerade wieder 1,1 GB RAM nur fürs Rumliegen.\n\n",
+                "Wenn vexel-mail auch außerhalb von vexel-de auf Hyprland/KDE läuft, teste ich das direkt mit meinem mailbox.org IMAP-Postfach!\n\n",
+                "Bis Dienstag,\nLukas"
+            ).into(),
+            received_at: now - Duration::hours(5),
+            unread: false,
+            flagged: false,
+            attachments: vec![],
+            invite: None,
+        },
+        Message {
+            id: "msg-4".into(),
+            account_id: "acc-ews".into(),
+            account_protocol: ProtocolKind::ExchangeOnPrem,
+            folder_id: "acc-ews-inbox".into(),
+            folder_role: FolderRole::Inbox,
+            remote_uid: "EWS-99142".into(),
+            sender_name: "IT-Betrieb (On-Prem)".into(),
+            sender_email: "exchange-admin@intern.local".into(),
+            recipients: vec!["archiv@intern.local".into()],
+            subject: "Wartungsfenster Exchange 2019 CU14 am Samstag".into(),
+            snippet: "Zwischen 02:00 und 04:00 Uhr wird das Sicherheitsupdate eingespielt. EWS kurz nicht erreichbar.".into(),
+            body_text: concat!(
+                "Hallo zusammen,\n\n",
+                "am kommenden Samstag zwischen 02:00 und 04:00 Uhr spielen wir das aktuelle Cumulative Update auf unserem On-Premises Exchange Server ein.\n\n",
+                "EWS- und IMAP-Verbindungen werden in diesem Zeitraum kurzzeitig unterbrochen. Dank lokalem SQLite-Cache in vexel-mail bleiben alle bisherigen Mails natürlich offline lesbar.\n\n",
+                "Viele Grüße\nIT-Betrieb"
+            ).into(),
+            received_at: now - Duration::days(1),
+            unread: false,
+            flagged: true,
+            attachments: vec![Attachment {
+                id: "att-3".into(),
+                filename: "Wartungsplan_KW51.pdf".into(),
+                mime_type: "application/pdf".into(),
+                size_bytes: 319_488,
+            }],
+            invite: None,
+        },
+        Message {
+            id: "msg-5".into(),
+            account_id: "acc-imap".into(),
+            account_protocol: ProtocolKind::Imap,
+            folder_id: "acc-imap-inbox".into(),
+            folder_role: FolderRole::Inbox,
+            remote_uid: "41750".into(),
+            sender_name: "Hetzner Billing".into(),
+            sender_email: "billing@hetzner.com".into(),
+            recipients: vec!["privat@mailbox.org".into()],
+            subject: "Rechnung #2026-12-88412 verfügbar (CX32)".into(),
+            snippet: "Ihre monatliche Rechnung über 8,21 EUR liegt im PDF-Format als Anhang bei.".into(),
+            body_text: concat!(
+                "Sehr geehrter Kunde,\n\n",
+                "anbei erhalten Sie Ihre aktuelle Rechnung für Dezember 2026 (Cloud Server CX32 + Backup-Snapshot).\n",
+                "Der Betrag von 8,21 EUR wird automatisch per SEPA-Lastschrift eingezogen.\n\n",
+                "Mit freundlichen Grüßen\nIhr Hetzner Online Team"
+            ).into(),
+            received_at: now - Duration::days(2),
+            unread: false,
+            flagged: false,
+            attachments: vec![Attachment {
+                id: "att-4".into(),
+                filename: "Hetzner_2026-12-88412.pdf".into(),
+                mime_type: "application/pdf".into(),
+                size_bytes: 96_256,
+            }],
+            invite: None,
+        },
+        Message {
+            id: "msg-draft-1".into(),
+            account_id: "acc-m365".into(),
+            account_protocol: ProtocolKind::Exchange365,
+            folder_id: "acc-m365-drafts".into(),
+            folder_role: FolderRole::Drafts,
+            remote_uid: "DRAFT-1".into(),
+            sender_name: "Ich (Entwurf)".into(),
+            sender_email: "ml@firma.de".into(),
+            recipients: vec!["a.weber@acme-corp.de".into()],
+            subject: "Entwurf: Entra ID App-Registration für vexel-mail".into(),
+            snippet: "Redirect URI http://localhost:0/callback mit Mail.ReadWrite, Mail.Send und offline_access...".into(),
+            body_text: "Redirect URI http://127.0.0.1/callback mit PKCE + Mail.ReadWrite, Mail.Send, User.Read und offline_access.".into(),
+            received_at: now - Duration::minutes(45),
+            unread: false,
+            flagged: false,
+            attachments: vec![],
+            invite: None,
+        },
+    ];
+
+    for msg in &messages {
+        store.upsert_message(msg)?;
+    }
+
+    Ok(true)
+}

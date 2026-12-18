@@ -1,0 +1,44 @@
+[meta]
+id = "catppuccin-mocha"
+name = "Catppuccin Mocha"
+appearance = "dark"
+icon_theme = "Colloid-Purple-Catppuccin-Dark"
+cursor_theme = "catppuccin-mocha-mauve-cursors"
+
+[typography]
+ui_font = "Inter"
+mono_font = "JetBrains Mono"
+base_size = 13.0
+mono_size = 12.5
+ui_scale = 1.15
+density = "comfortable"
+
+[geometry]
+taskbar_height = 44
+titlebar_height = 31
+window_radius = 8
+popover_radius = 8
+border_width = 1
+
+[effects]
+blur_radius = 0
+shadow_strength = 0.46
+animation_ms = 140
+
+[colors]
+bg = "#1e1e2e"
+surface = "#313244"
+titlebar = "#181825"
+titlebar_inactive = "#11111b"
+taskbar = "#11111b"
+border = "#45475a"
+border_active = "#cba6f7"
+accent = "#cba6f7"
+accent_text = "#11111b"
+text_primary = "#cdd6f4"
+text_secondary = "#adb5d1"
+text_muted = "#989eb8"
+ok = "#a6e3a1"
+warn = "#f9e2af"
+err = "#f38ba8"
+info = "#74c7ec"

@@ -1,0 +1,685 @@
+use std::fs;
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use uuid::Uuid;
+
+use crate::error::{CoreError, Result};
+use crate::model::{
+    Account, Attachment, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,
+    MeetingInvite, Message, OutgoingDraft, ProtocolKind,
+};
+
+pub struct MailStore {
+    conn: Connection,
+}
+
+impl MailStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                host TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS folders (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                folder_id TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+                remote_uid TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                sender_email TEXT NOT NULL,
+                recipients_json TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                snippet TEXT NOT NULL,
+                body_text TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                unread INTEGER NOT NULL DEFAULT 1,
+                flagged INTEGER NOT NULL DEFAULT 0,
+                invite_json TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_folder_time
+                ON messages(folder_id, received_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_messages_account_time
+                ON messages(account_id, received_at DESC);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                message_id UNINDEXED,
+                sender_name,
+                sender_email,
+                subject,
+                body_text
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_account(&self, acc: &Account) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO accounts (id, name, email, protocol, host, enabled)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                email = excluded.email,
+                protocol = excluded.protocol,
+                host = excluded.host,
+                enabled = excluded.enabled
+            "#,
+            params![
+                acc.id,
+                acc.name,
+                acc.email,
+                acc.protocol.as_db_str(),
+                acc.host,
+                i32::from(acc.enabled),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<Account>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, email, protocol, host, enabled FROM accounts ORDER BY id")?;
+        let rows = stmt.query_map([], |row| {
+            let proto: String = row.get(3)?;
+            Ok(Account {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                email: row.get(2)?,
+                protocol: ProtocolKind::from_db_str(&proto),
+                host: row.get(4)?,
+                enabled: row.get::<_, i32>(5)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_folder(&self, folder: &Folder) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO folders (id, account_id, name, role)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                role = excluded.role
+            "#,
+            params![
+                folder.id,
+                folder.account_id,
+                folder.name,
+                folder.role.as_db_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<Folder>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT f.id, f.account_id, f.name, f.role,
+                   (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id AND m.unread = 1)
+            FROM folders f
+            ORDER BY f.account_id, f.name
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let role_s: String = row.get(3)?;
+            let unread: i64 = row.get(4)?;
+            Ok(Folder {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                name: row.get(2)?,
+                role: FolderRole::from_db_str(&role_s),
+                unread_count: unread.max(0) as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_message(&self, msg: &Message) -> Result<()> {
+        let recipients_json = serde_json::to_string(&msg.recipients)?;
+        let invite_json = msg.invite.as_ref().map(serde_json::to_string).transpose()?;
+
+        self.conn.execute(
+            r#"
+            INSERT INTO messages (
+                id, account_id, folder_id, remote_uid, sender_name, sender_email,
+                recipients_json, subject, snippet, body_text, received_at, unread, flagged, invite_json
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ON CONFLICT(id) DO UPDATE SET
+                folder_id = excluded.folder_id,
+                sender_name = excluded.sender_name,
+                sender_email = excluded.sender_email,
+                recipients_json = excluded.recipients_json,
+                subject = excluded.subject,
+                snippet = excluded.snippet,
+                body_text = excluded.body_text,
+                received_at = excluded.received_at,
+                unread = excluded.unread,
+                flagged = excluded.flagged,
+                invite_json = excluded.invite_json
+            "#,
+            params![
+                msg.id,
+                msg.account_id,
+                msg.folder_id,
+                msg.remote_uid,
+                msg.sender_name,
+                msg.sender_email,
+                recipients_json,
+                msg.subject,
+                msg.snippet,
+                msg.body_text,
+                msg.received_at.to_rfc3339(),
+                i32::from(msg.unread),
+                i32::from(msg.flagged),
+                invite_json,
+            ],
+        )?;
+
+        // Replace attachments for this message
+        self.conn.execute(
+            "DELETE FROM attachments WHERE message_id = ?1",
+            params![msg.id],
+        )?;
+        for att in &msg.attachments {
+            self.conn.execute(
+                "INSERT INTO attachments (id, message_id, filename, mime_type, size_bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![att.id, msg.id, att.filename, att.mime_type, att.size_bytes as i64],
+            )?;
+        }
+
+        // Refresh FTS5 row
+        self.conn.execute(
+            "DELETE FROM messages_fts WHERE message_id = ?1",
+            params![msg.id],
+        )?;
+        self.conn.execute(
+            "INSERT INTO messages_fts (message_id, sender_name, sender_email, subject, body_text) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![msg.id, msg.sender_name, msg.sender_email, msg.subject, msg.body_text],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn query_messages(
+        &self,
+        selection: &FolderSelection,
+        filter: ListFilter,
+        search_query: &str,
+    ) -> Result<Vec<Message>> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut binds: Vec<String> = Vec::new();
+
+        match selection {
+            FolderSelection::UnifiedInbox => {
+                clauses.push("f.role = 'inbox'".into());
+            }
+            FolderSelection::UnifiedFlagged => {
+                clauses.push("m.flagged = 1".into());
+                clauses.push("f.role != 'trash'".into());
+            }
+            FolderSelection::UnifiedSent => {
+                clauses.push("f.role = 'sent'".into());
+            }
+            FolderSelection::UnifiedDrafts => {
+                clauses.push("f.role = 'drafts'".into());
+            }
+            FolderSelection::UnifiedArchive => {
+                clauses.push("f.role = 'archive'".into());
+            }
+            FolderSelection::UnifiedTrash => {
+                clauses.push("f.role = 'trash'".into());
+            }
+            FolderSelection::AccountInbox(acc_id) => {
+                clauses.push("m.account_id = ?".into());
+                binds.push(acc_id.clone());
+                clauses.push("f.role = 'inbox'".into());
+            }
+            FolderSelection::CustomFolder { folder_id, .. } => {
+                clauses.push("m.folder_id = ?".into());
+                binds.push(folder_id.clone());
+            }
+        }
+
+        match filter {
+            ListFilter::All => {}
+            ListFilter::Unread => clauses.push("m.unread = 1".into()),
+            ListFilter::Flagged => clauses.push("m.flagged = 1".into()),
+        }
+
+        let trimmed = search_query.trim();
+        let fts_query = build_fts_query(trimmed);
+        if let Some(q) = fts_query {
+            clauses.push(
+                "m.id IN (SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?)".into(),
+            );
+            binds.push(q);
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+
+        let sql = format!(
+            r#"
+            SELECT
+                m.id, m.account_id, a.protocol, m.folder_id, f.role, m.remote_uid,
+                m.sender_name, m.sender_email, m.recipients_json, m.subject,
+                m.snippet, m.body_text, m.received_at, m.unread, m.flagged, m.invite_json
+            FROM messages m
+            JOIN accounts a ON a.id = m.account_id
+            JOIN folders f ON f.id = m.folder_id
+            {where_sql}
+            ORDER BY m.received_at DESC
+            LIMIT 250
+            "#
+        );
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let raw_rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, i32>(13)?,
+                row.get::<_, i32>(14)?,
+                row.get::<_, Option<String>>(15)?,
+            ))
+        })?;
+
+        let mut messages = Vec::new();
+        for item in raw_rows {
+            let (
+                id,
+                account_id,
+                proto_s,
+                folder_id,
+                role_s,
+                remote_uid,
+                sender_name,
+                sender_email,
+                recipients_json,
+                subject,
+                snippet,
+                body_text,
+                received_s,
+                unread_i,
+                flagged_i,
+                invite_json,
+            ) = item?;
+
+            let recipients: Vec<String> =
+                serde_json::from_str(&recipients_json).unwrap_or_default();
+            let invite: Option<MeetingInvite> = invite_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let received_at = DateTime::parse_from_rfc3339(&received_s)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let attachments = self.list_attachments(&id)?;
+
+            messages.push(Message {
+                id,
+                account_id,
+                account_protocol: ProtocolKind::from_db_str(&proto_s),
+                folder_id,
+                folder_role: FolderRole::from_db_str(&role_s),
+                remote_uid,
+                sender_name,
+                sender_email,
+                recipients,
+                subject,
+                snippet,
+                body_text,
+                received_at,
+                unread: unread_i != 0,
+                flagged: flagged_i != 0,
+                attachments,
+                invite,
+            });
+        }
+
+        Ok(messages)
+    }
+
+    fn list_attachments(&self, message_id: &str) -> Result<Vec<Attachment>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, filename, mime_type, size_bytes FROM attachments WHERE message_id = ?1 ORDER BY filename",
+        )?;
+        let rows = stmt.query_map(params![message_id], |row| {
+            Ok(Attachment {
+                id: row.get(0)?,
+                filename: row.get(1)?,
+                mime_type: row.get(2)?,
+                size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_unread(&self, message_id: &str, unread: bool) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE messages SET unread = ?1 WHERE id = ?2",
+            params![i32::from(unread), message_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(message_id.into()));
+        }
+        Ok(())
+    }
+
+    pub fn toggle_flagged(&self, message_id: &str) -> Result<bool> {
+        let current: Option<i32> = self
+            .conn
+            .query_row(
+                "SELECT flagged FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(val) = current else {
+            return Err(CoreError::NotFound(message_id.into()));
+        };
+        let next = val == 0;
+        self.conn.execute(
+            "UPDATE messages SET flagged = ?1 WHERE id = ?2",
+            params![i32::from(next), message_id],
+        )?;
+        Ok(next)
+    }
+
+    pub fn move_message_to_role(&self, message_id: &str, target_role: FolderRole) -> Result<()> {
+        let account_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT account_id FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(account_id) = account_id else {
+            return Err(CoreError::NotFound(message_id.into()));
+        };
+
+        let target_folder: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND role = ?2 LIMIT 1",
+                params![account_id, target_role.as_db_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(target_folder) = target_folder else {
+            return Err(CoreError::NotFound(format!(
+                "folder role {:?} for account {}",
+                target_role, account_id
+            )));
+        };
+
+        self.conn.execute(
+            "UPDATE messages SET folder_id = ?1, unread = 0 WHERE id = ?2",
+            params![target_folder, message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_sent_draft(&self, draft: &OutgoingDraft) -> Result<Message> {
+        let account = self
+            .list_accounts()?
+            .into_iter()
+            .find(|a| a.id == draft.account_id)
+            .ok_or_else(|| CoreError::NotFound(draft.account_id.clone()))?;
+
+        let sent_folder: String = self
+            .conn
+            .query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND role = 'sent' LIMIT 1",
+                params![account.id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound("sent folder".into()))?;
+
+        let snippet: String = draft
+            .body_text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(140)
+            .collect();
+
+        let msg = Message {
+            id: format!("msg-sent-{}", Uuid::new_v4()),
+            account_id: account.id,
+            account_protocol: account.protocol,
+            folder_id: sent_folder,
+            folder_role: FolderRole::Sent,
+            remote_uid: format!("LOCAL-{}", Uuid::new_v4()),
+            sender_name: account.name,
+            sender_email: account.email,
+            recipients: draft.to.clone(),
+            subject: if draft.subject.trim().is_empty() {
+                "(Kein Betreff)".into()
+            } else {
+                draft.subject.trim().to_string()
+            },
+            snippet,
+            body_text: draft.body_text.clone(),
+            received_at: Utc::now(),
+            unread: false,
+            flagged: false,
+            attachments: vec![],
+            invite: None,
+        };
+        self.upsert_message(&msg)?;
+        Ok(msg)
+    }
+
+    pub fn counts(&self) -> Result<MailboxCounts> {
+        let unread_inbox: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'inbox' AND m.unread = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let flagged_total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.flagged = 1 AND f.role != 'trash'",
+            [],
+            |r| r.get(0),
+        )?;
+        let drafts_total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'drafts'",
+            [],
+            |r| r.get(0),
+        )?;
+        let sent_total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'sent'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        Ok(MailboxCounts {
+            unread_inbox: unread_inbox.max(0) as usize,
+            flagged_total: flagged_total.max(0) as usize,
+            drafts_total: drafts_total.max(0) as usize,
+            sent_total: sent_total.max(0) as usize,
+        })
+    }
+}
+
+/// Converts user search text into a safe FTS5 prefix query (e.g. `anna roadmap` -> `"anna"* "roadmap"*`).
+fn build_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .filter_map(|tok| {
+            let clean: String = tok
+                .chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, '@' | '.' | '-' | '_'))
+                .collect();
+            if clean.is_empty() {
+                None
+            } else {
+                Some(format!("\"{clean}\"*"))
+            }
+        })
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::seed_demo_data_if_empty;
+
+    #[test]
+    fn seeds_demo_and_queries_unified_inbox() {
+        let store = MailStore::open_in_memory().unwrap();
+        assert!(seed_demo_data_if_empty(&store).unwrap());
+        assert!(!seed_demo_data_if_empty(&store).unwrap());
+
+        let accounts = store.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 3);
+
+        let inbox = store
+            .query_messages(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+            .unwrap();
+        assert_eq!(inbox.len(), 5);
+
+        let unread = store
+            .query_messages(&FolderSelection::UnifiedInbox, ListFilter::Unread, "")
+            .unwrap();
+        assert_eq!(unread.len(), 2);
+    }
+
+    #[test]
+    fn fts5_search_matches_sender_subject_and_body() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+
+        let hits = store
+            .query_messages(&FolderSelection::UnifiedInbox, ListFilter::All, "Hetzner")
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].sender_name, "Hetzner Billing");
+
+        let body_hits = store
+            .query_messages(
+                &FolderSelection::UnifiedInbox,
+                ListFilter::All,
+                "Thunderbird",
+            )
+            .unwrap();
+        assert_eq!(body_hits.len(), 1);
+        assert_eq!(body_hits[0].sender_name, "Lukas Hartmann");
+    }
+
+    #[test]
+    fn mutates_read_flag_archive_and_records_sent() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+
+        store.set_unread("msg-1", false).unwrap();
+        assert_eq!(store.counts().unwrap().unread_inbox, 1);
+
+        let flagged = store.toggle_flagged("msg-2").unwrap();
+        assert!(flagged);
+
+        store
+            .move_message_to_role("msg-5", FolderRole::Archive)
+            .unwrap();
+        let archive = store
+            .query_messages(&FolderSelection::UnifiedArchive, ListFilter::All, "")
+            .unwrap();
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive[0].id, "msg-5");
+
+        let sent = store
+            .record_sent_draft(&OutgoingDraft {
+                account_id: "acc-m365".into(),
+                to: vec!["a.weber@acme-corp.de".into()],
+                cc: vec![],
+                subject: "Re: Architektur-Review".into(),
+                body_text: "Passt, bis Donnerstag!".into(),
+                in_reply_to: Some("msg-1".into()),
+            })
+            .unwrap();
+        assert_eq!(sent.folder_role, FolderRole::Sent);
+        assert_eq!(store.counts().unwrap().sent_total, 1);
+    }
+}

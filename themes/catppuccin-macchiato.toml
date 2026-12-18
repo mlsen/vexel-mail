@@ -1,0 +1,44 @@
+[meta]
+id = "catppuccin-macchiato"
+name = "Catppuccin Macchiato"
+appearance = "dark"
+icon_theme = "Colloid-Purple-Catppuccin-Dark"
+cursor_theme = "catppuccin-mocha-mauve-cursors"
+
+[typography]
+ui_font = "Inter"
+mono_font = "JetBrains Mono"
+base_size = 13.0
+mono_size = 12.5
+ui_scale = 1.15
+density = "comfortable"
+
+[geometry]
+taskbar_height = 44
+titlebar_height = 31
+window_radius = 8
+popover_radius = 8
+border_width = 1
+
+[effects]
+blur_radius = 0
+shadow_strength = 0.44
+animation_ms = 140
+
+[colors]
+bg = "#24273a"
+surface = "#363a4f"
+titlebar = "#1e2030"
+titlebar_inactive = "#181926"
+taskbar = "#181926"
+border = "#494d64"
+border_active = "#c6a0f6"
+accent = "#c6a0f6"
+accent_text = "#181926"
+text_primary = "#cad3f5"
+text_secondary = "#aeb6d6"
+text_muted = "#9da5c4"
+ok = "#a6da95"
+warn = "#eed49f"
+err = "#ed8796"
+info = "#7dc4e4"

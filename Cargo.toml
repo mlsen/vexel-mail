@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/vexel-mail-core",
+  "crates/vexel-mail",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["VEXEL Contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Local path dependencies into the sibling vexel-de repo (can be switched to git/flake input for standalone releases).
+vexel-protocol = { path = "../vexel-de/crates/vexel-protocol" }
+vexel-ui = { path = "../vexel-de/crates/vexel-ui" }
+vexel-mail-core = { path = "crates/vexel-mail-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Keep app crates fast to compile in dev while rasterizers run at full speed.
+[profile.dev.package.vexel-ui]
+opt-level = 3
+[profile.dev.package.tiny-skia]
+opt-level = 3
+[profile.dev.package.cosmic-text]
+opt-level = 3
+[profile.dev.package.swash]
+opt-level = 3
+[profile.dev.package.rustybuzz]
+opt-level = 3
+[profile.dev.package.smithay-client-toolkit]
+opt-level = 2
+[profile.dev.package.wayland-client]
+opt-level = 2
