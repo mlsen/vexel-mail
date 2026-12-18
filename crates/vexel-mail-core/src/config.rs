@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::model::{Account, ProtocolKind};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,9 +299,34 @@ impl AppConfig {
         Self::default_data_dir().join("attachments")
     }
 
+    /// Loads the config for reading. A missing or unparsable file yields the default (an
+    /// unparsable one is logged). Never use the result to write the config back: see
+    /// [`AppConfig::load_for_update`].
     pub fn load_or_default() -> Self {
         let path = Self::default_config_path();
-        Self::load_from(&path).unwrap_or_default()
+        match Self::load_from(&path) {
+            Ok(cfg) => cfg,
+            Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "config unreadable, using defaults");
+                Self::default()
+            }
+        }
+    }
+
+    /// Loads the config for a read-modify-write cycle. Only a missing file yields the default;
+    /// a parse error is returned, so a typo in `config.toml` can never cause the file (and all
+    /// other accounts in it) to be overwritten with a single-account default config.
+    pub fn load_for_update() -> Result<Self> {
+        let path = Self::default_config_path();
+        match Self::load_from(&path) {
+            Ok(cfg) => Ok(cfg),
+            Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(CoreError::Backend(format!(
+                "{} konnte nicht gelesen werden ({err}) – bitte Datei prüfen, sie wird nicht überschrieben",
+                path.display()
+            ))),
+        }
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -319,7 +344,7 @@ impl AppConfig {
             fs::create_dir_all(parent)?;
         }
         let raw = toml::to_string_pretty(self)?;
-        fs::write(path, raw)?;
+        write_atomic(path, raw.as_bytes(), 0o600)?;
         Ok(())
     }
 
@@ -335,5 +360,61 @@ impl AppConfig {
         let before = self.accounts.len();
         self.accounts.retain(|a| a.id != id);
         self.accounts.len() != before
+    }
+}
+
+/// Writes `data` to `path` atomically: a temp file in the same directory (created with `mode`,
+/// so secrets are never world-readable, not even briefly) is fsynced and renamed over the
+/// target. A crash mid-write leaves the old file intact instead of a truncated one.
+pub(crate) fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = dir.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let res = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.map_err(Into::into)
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_replaces_content_with_private_mode() {
+        let dir = std::env::temp_dir().join(format!("vexel-mail-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("secrets.toml");
+        write_atomic(&path, b"a = 1\n", 0o600).unwrap();
+        write_atomic(&path, b"a = 2\n", 0o600).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a = 2\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // No temp files left behind.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

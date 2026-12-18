@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::AppConfig;
+use crate::config::{write_atomic, AppConfig};
 use crate::error::{CoreError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +66,11 @@ impl CredentialStore {
 
         // 2. Explicit user password_cmd (pass, rbw, 1password, secret-tool, ...)
         if let Some(cmd) = password_cmd.map(str::trim).filter(|s| !s.is_empty()) {
-            let output = Command::new("sh").arg("-c").arg(cmd).output()?;
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .stdin(Stdio::null())
+                .output()?;
             if !output.status.success() {
                 return Err(CoreError::Backend(format!(
                     "password_cmd failed with status {}",
@@ -112,26 +116,22 @@ impl CredentialStore {
     }
 
     pub fn store_password_local_file(&self, account_id: &str, password: &str) -> Result<()> {
-        if let Some(parent) = self.fallback_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let mut data = if self.fallback_path.is_file() {
             let raw = fs::read_to_string(&self.fallback_path)?;
-            toml::from_str(&raw).unwrap_or_default()
+            // A corrupt file must not be treated as empty: that would wipe all other secrets.
+            toml::from_str(&raw).map_err(|e| {
+                CoreError::Backend(format!(
+                    "{} ist beschädigt ({e}) und wird nicht überschrieben",
+                    self.fallback_path.display()
+                ))
+            })?
         } else {
             LocalSecretsFile::default()
         };
         data.passwords
             .insert(account_id.to_string(), password.to_string());
         let encoded = toml::to_string_pretty(&data)?;
-        fs::write(&self.fallback_path, encoded)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.fallback_path, fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        write_atomic(&self.fallback_path, encoded.as_bytes(), 0o600)
     }
 
     pub fn delete_password(&self, account_id: &str) {
@@ -146,7 +146,7 @@ impl CredentialStore {
                 if let Ok(mut data) = toml::from_str::<LocalSecretsFile>(&raw) {
                     if data.passwords.remove(account_id).is_some() {
                         if let Ok(encoded) = toml::to_string_pretty(&data) {
-                            let _ = fs::write(&self.fallback_path, encoded);
+                            let _ = write_atomic(&self.fallback_path, encoded.as_bytes(), 0o600);
                         }
                     }
                 }

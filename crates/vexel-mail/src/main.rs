@@ -277,7 +277,13 @@ fn parse_host_port(raw: &str, default_port: u16) -> (String, u16) {
 }
 
 fn run_account_cli(action: AccountCommand) -> i32 {
-    let mut cfg = AppConfig::load_or_default();
+    let mut cfg = match AppConfig::load_for_update() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Fehler: {err}");
+            return 1;
+        }
+    };
     let secrets = CredentialStore::new();
 
     match action {

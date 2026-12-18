@@ -589,9 +589,11 @@ fn run_worker_loop(
                                 continue;
                             }
                         };
-                        let mut app_cfg = AppConfig::load_or_default();
-                        app_cfg.upsert_account_config(cfg.clone());
-                        if let Err(err) = app_cfg.save_default() {
+                        let saved = AppConfig::load_for_update().and_then(|mut app_cfg| {
+                            app_cfg.upsert_account_config(cfg.clone());
+                            app_cfg.save_default()
+                        });
+                        if let Err(err) = saved {
                             emit(WorkerEvent::Error(format!(
                                 "Config konnte nicht gespeichert werden: {err}"
                             )));
@@ -891,9 +893,16 @@ fn run_worker_loop(
             }
 
             WorkerCmd::RemoveAccount(account_id) => {
-                let mut app_cfg = AppConfig::load_or_default();
-                app_cfg.remove_account_config(&account_id);
-                let _ = app_cfg.save_default();
+                let saved = AppConfig::load_for_update().and_then(|mut app_cfg| {
+                    app_cfg.remove_account_config(&account_id);
+                    app_cfg.save_default()
+                });
+                if let Err(err) = saved {
+                    emit(WorkerEvent::Error(format!(
+                        "Konto konnte nicht entfernt werden: {err}"
+                    )));
+                    continue;
+                }
                 secrets.delete_password(&account_id);
                 delete_token_bundle(&secrets, &account_id);
                 let _ = store.remove_account(&account_id);
@@ -906,7 +915,13 @@ fn run_worker_loop(
                 name,
                 signature,
             } => {
-                let mut app_cfg = AppConfig::load_or_default();
+                let mut app_cfg = match AppConfig::load_for_update() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        emit(WorkerEvent::Error(format!("Config-Fehler: {err}")));
+                        continue;
+                    }
+                };
                 if let Some(acc) = app_cfg.accounts.iter_mut().find(|a| a.id == account_id) {
                     if !name.trim().is_empty() {
                         acc.name = name.trim().to_string();
@@ -969,9 +984,11 @@ fn finish_m365_login(
         tenant_id,
         client_id,
     );
-    let mut app_cfg = AppConfig::load_or_default();
-    app_cfg.upsert_account_config(cfg.clone());
-    if let Err(err) = app_cfg.save_default() {
+    let saved = AppConfig::load_for_update().and_then(|mut app_cfg| {
+        app_cfg.upsert_account_config(cfg.clone());
+        app_cfg.save_default()
+    });
+    if let Err(err) = saved {
         emit(WorkerEvent::Error(format!(
             "Config konnte nicht gespeichert werden: {err}"
         )));
