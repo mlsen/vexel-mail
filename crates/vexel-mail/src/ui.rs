@@ -3541,16 +3541,16 @@ impl MailRenderer {
                     .next()
                     .unwrap_or("")
                     .trim()
-                    .to_ascii_lowercase();
+                    .to_lowercase();
                 if token.len() >= 2 {
                     let matches: Vec<&Contact> = input
                         .contacts
                         .iter()
                         .filter(|c| {
                             !c.email.is_empty()
-                                && (c.display_name.to_ascii_lowercase().contains(&token)
-                                    || c.email.to_ascii_lowercase().contains(&token))
-                                && c.email.to_ascii_lowercase() != token
+                                && (c.display_name.to_lowercase().contains(&token)
+                                    || c.email.to_lowercase().contains(&token))
+                                && c.email.to_lowercase() != token
                         })
                         .take(4)
                         .collect();

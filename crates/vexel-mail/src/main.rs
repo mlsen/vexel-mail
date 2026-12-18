@@ -159,8 +159,9 @@ fn run_desktop_cli(action: DesktopCommand) -> i32 {
                 return 1;
             }
 
+            let exec = desktop_exec_quote(&exe_path);
             let desktop_content = format!(
-                "[Desktop Entry]\nType=Application\nName=VEXEL Mail\nGenericName=E-Mail, Kalender & Kontakte\nComment=Schlanker nativer Wayland E-Mail-Client (IMAP, Exchange 365)\nExec={exe_path} %u\nIcon=vexel-mail\nTerminal=false\nCategories=Network;Email;Office;Calendar;ContactManagement;\nMimeType=x-scheme-handler/mailto;\nStartupWMClass=vexel-mail\nKeywords=mail;email;imap;exchange;m365;calendar;contacts;vexel;\n"
+                "[Desktop Entry]\nType=Application\nName=VEXEL Mail\nGenericName=E-Mail, Kalender & Kontakte\nComment=Schlanker nativer Wayland E-Mail-Client (IMAP, Exchange 365)\nExec={exec} %u\nIcon=vexel-mail\nTerminal=false\nCategories=Network;Email;Office;Calendar;ContactManagement;\nMimeType=x-scheme-handler/mailto;\nStartupWMClass=vexel-mail\nKeywords=mail;email;imap;exchange;m365;calendar;contacts;vexel;\n"
             );
             let desktop_path = app_dir.join("vexel-mail.desktop");
             if let Err(err) = std::fs::write(&desktop_path, desktop_content) {
@@ -168,9 +169,15 @@ fn run_desktop_cli(action: DesktopCommand) -> i32 {
                 return 1;
             }
 
-            let _ = Command::new("xdg-mime")
+            let mime_ok = Command::new("xdg-mime")
                 .args(["default", "vexel-mail.desktop", "x-scheme-handler/mailto"])
-                .status();
+                .status()
+                .is_ok_and(|st| st.success());
+            if !mime_ok {
+                eprintln!(
+                    "Hinweis: xdg-mime fehlt oder schlug fehl – mailto:-Links öffnen evtl. nicht VEXEL Mail."
+                );
+            }
             let _ = Command::new("update-desktop-database")
                 .arg(&app_dir)
                 .status();
@@ -2768,6 +2775,46 @@ impl MailApp {
     }
 }
 
+/// Quotes a path for a .desktop `Exec=` key (Desktop Entry spec): paths with spaces or reserved
+/// characters must be double-quoted with `"`, `` ` ``, `$` and `\` escaped; `%` is doubled.
+fn desktop_exec_quote(path: &str) -> String {
+    let escaped_pct = path.replace('%', "%%");
+    let needs_quotes = escaped_pct.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '\\'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '$'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
+                    | '`'
+            )
+    });
+    if !needs_quotes {
+        return escaped_pct;
+    }
+    let mut out = String::from("\"");
+    for c in escaped_pct.chars() {
+        if matches!(c, '"' | '`' | '$' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    // The string-level escape (`\\` → `\`) is applied before the quoting rules.
+    out.replace('\\', "\\\\")
+}
+
 /// Local wall-clock time → UTC, DST-safe. The old fallback treated times that are ambiguous
 /// (autumn: 02:30 exists twice) or skipped (spring: 02:30 doesn't exist) as *UTC*, i.e. one or
 /// two hours off. Ambiguous → the first occurrence; skipped → shifted past the gap.
@@ -3544,6 +3591,20 @@ fn write_private_preview(html: &str) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_exec_paths_are_quoted() {
+        assert_eq!(
+            desktop_exec_quote("/usr/bin/vexel-mail"),
+            "/usr/bin/vexel-mail"
+        );
+        assert_eq!(
+            desktop_exec_quote("/home/a b/vexel-mail"),
+            "\"/home/a b/vexel-mail\""
+        );
+        assert_eq!(desktop_exec_quote("/opt/100%/vm"), "/opt/100%%/vm");
+        assert_eq!(desktop_exec_quote("/x/$y"), "\"/x/\\\\$y\"");
+    }
 
     #[test]
     fn keysym_maps_ctrl_chords_despite_control_utf8() {
