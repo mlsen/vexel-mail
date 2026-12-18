@@ -357,6 +357,10 @@ impl ImapBackend {
                     }
                 }
 
+                let thread_ids = parsed
+                    .message_id
+                    .clone()
+                    .map(|mid| (mid, parsed.references.join(" ")));
                 let msg = Message {
                     id: msg_id,
                     account_id: self.cfg.id.clone(),
@@ -382,6 +386,9 @@ impl ImapBackend {
                     invite: parsed.invite,
                 };
                 store.upsert_message(&msg)?;
+                if let Some((mid, refs)) = thread_ids {
+                    store.set_thread_headers(&msg.id, &mid, &refs)?;
+                }
                 summary.fetched += 1;
             }
         }
@@ -483,7 +490,14 @@ impl ImapBackend {
     /// appends a copy to the IMAP `Sent` folder (`sent_remote_name`). Returns whether the
     /// server now holds a copy in its Sent folder (APPEND succeeded or Gmail saves it itself),
     /// so the caller knows whether a local copy is needed.
-    pub fn send_smtp(&self, draft: &OutgoingDraft, sent_remote_name: Option<&str>) -> Result<bool> {
+    /// `thread`: `(Message-ID, References)` of the mail being replied to (ids without brackets),
+    /// so the reply lands in the same thread in the recipient's client.
+    pub fn send_smtp(
+        &self,
+        draft: &OutgoingDraft,
+        sent_remote_name: Option<&str>,
+        thread: Option<(&str, &str)>,
+    ) -> Result<bool> {
         let smtp_host = self.smtp_host()?;
         let smtp_port = self.cfg.effective_smtp_port();
         let from_addr = self
@@ -513,6 +527,20 @@ impl ImapBackend {
             .message_id(Some(msg_id))
             .user_agent("VEXEL Mail/0.1".into())
             .subject(draft.subject.trim());
+        if let Some((parent_id, parent_refs)) = thread {
+            let mut refs: Vec<String> = parent_refs
+                .split_whitespace()
+                .map(|r| format!("<{r}>"))
+                .collect();
+            // Keep the header bounded on very long threads (first + most recent ids).
+            if refs.len() > 20 {
+                refs.drain(1..refs.len() - 19);
+            }
+            refs.push(format!("<{parent_id}>"));
+            builder = builder
+                .in_reply_to(format!("<{parent_id}>"))
+                .references(refs.join(" "));
+        }
 
         if draft.to.is_empty() {
             return Err(CoreError::Backend("Kein Empfänger angegeben".into()));

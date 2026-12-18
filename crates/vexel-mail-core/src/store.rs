@@ -175,6 +175,15 @@ impl MailStore {
             "CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id)",
             [],
         )?;
+        // RFC 5322 threading ids of received mails, so replies can set In-Reply-To/References.
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS message_thread_headers (
+                message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                rfc_message_id TEXT NOT NULL,
+                refs TEXT NOT NULL DEFAULT ''
+            )",
+            [],
+        )?;
         // `messages_fts.message_id` is UNINDEXED, so deleting FTS rows by it scanned the whole
         // FTS table on every upsert/delete (quadratic initial sync). Remember each message's FTS
         // rowid instead; existing databases get their FTS table rebuilt once.
@@ -220,6 +229,33 @@ impl MailStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Stores the `Message-ID` (and `References`, space separated, without brackets) of a mail.
+    pub fn set_thread_headers(
+        &self,
+        message_id: &str,
+        rfc_message_id: &str,
+        refs: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO message_thread_headers (message_id, rfc_message_id, refs) VALUES (?1, ?2, ?3)
+             ON CONFLICT(message_id) DO UPDATE SET rfc_message_id = excluded.rfc_message_id, refs = excluded.refs",
+            params![message_id, rfc_message_id, refs],
+        )?;
+        Ok(())
+    }
+
+    /// `(Message-ID, References)` of a stored mail, if known.
+    pub fn thread_headers(&self, message_id: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT rfc_message_id, refs FROM message_thread_headers WHERE message_id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     pub fn remove_account(&self, account_id: &str) -> Result<()> {

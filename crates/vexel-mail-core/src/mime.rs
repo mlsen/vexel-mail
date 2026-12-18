@@ -23,6 +23,10 @@ pub struct ParsedMail {
     pub received_at: DateTime<Utc>,
     pub attachments: Vec<ParsedAttachment>,
     pub invite: Option<MeetingInvite>,
+    /// `Message-ID` without angle brackets, for threading replies.
+    pub message_id: Option<String>,
+    /// `References` ids (without brackets), oldest first.
+    pub references: Vec<String>,
 }
 
 pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
@@ -38,6 +42,8 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
             body_html: None,
             received_at: Utc::now(),
             attachments: vec![],
+            message_id: None,
+            references: vec![],
             invite: None,
         };
     };
@@ -129,6 +135,19 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         });
     }
 
+    let message_id = parsed
+        .message_id()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>']));
+    let references = parsed
+        .references()
+        .as_text_list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>', ' ']))
+        .collect();
+
     ParsedMail {
         sender_name,
         sender_email,
@@ -140,6 +159,8 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         received_at,
         attachments,
         invite,
+        message_id,
+        references,
     }
 }
 
@@ -446,6 +467,16 @@ mod tests {
 
 #[cfg(test)]
 mod review_tests {
+
+    #[test]
+    fn threading_ids_are_extracted() {
+        let raw = b"From: a@b.de\r\nTo: c@d.de\r\nCc: e@f.de\r\nSubject: x\r\nMessage-ID: <m3@b.de>\r\nReferences: <m1@b.de> <m2@b.de>\r\n\r\nhi\r\n";
+        let p = parse_rfc822(raw);
+        assert_eq!(p.message_id.as_deref(), Some("m3@b.de"));
+        assert_eq!(p.references, vec!["m1@b.de", "m2@b.de"]);
+        assert_eq!(p.recipients, vec!["c@d.de", "e@f.de"]);
+    }
+
     use super::*;
 
     #[test]

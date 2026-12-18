@@ -571,9 +571,18 @@ fn run_worker_loop(
                             acc.email
                         )));
                         let sent_remote = sent_folder.as_ref().map(|f| f.remote_name.clone());
+                        let thread = draft
+                            .in_reply_to
+                            .as_deref()
+                            .and_then(|id| store.thread_headers(id).ok().flatten());
                         (
-                            ImapBackend::from_config(&acc, &secrets)
-                                .and_then(|b| b.send_smtp(&draft, sent_remote.as_deref())),
+                            ImapBackend::from_config(&acc, &secrets).and_then(|b| {
+                                b.send_smtp(
+                                    &draft,
+                                    sent_remote.as_deref(),
+                                    thread.as_ref().map(|(m, r)| (m.as_str(), r.as_str())),
+                                )
+                            }),
                             "SMTP-Fehler",
                         )
                     }
