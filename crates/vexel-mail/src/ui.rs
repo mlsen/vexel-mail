@@ -694,6 +694,8 @@ pub struct MailRenderInput<'a> {
 struct CachedReaderBlock {
     y_off: f32,
     height: f32,
+    join_top: bool,
+    join_bottom: bool,
     block: RichBlock,
 }
 
@@ -1401,13 +1403,35 @@ impl MailRenderer {
                 if msg.invite.is_some() {
                     cur_y += 54.0 * s + 14.0 * s;
                 }
-                for block in parsed_blocks {
-                    let (block_h, gap_after) = measure_rich_block(
+                let block_count = parsed_blocks.len();
+                let mut quote_depths: Vec<Option<u8>> = Vec::with_capacity(block_count);
+                for b in &parsed_blocks {
+                    quote_depths.push(match b {
+                        RichBlock::Quote { depth, .. } => Some(*depth),
+                        _ => None,
+                    });
+                }
+                for (idx, block) in parsed_blocks.into_iter().enumerate() {
+                    let cur_qd = quote_depths[idx];
+                    let join_top = cur_qd.is_some() && idx > 0 && quote_depths[idx - 1] == cur_qd;
+                    let join_bottom = cur_qd.is_some()
+                        && idx + 1 < block_count
+                        && quote_depths[idx + 1] == cur_qd;
+                    let (mut block_h, mut gap_after) = measure_rich_block(
                         text, &block, body_max_w, ui_font, mono_font, c_text, c_text_sec, s,
                     );
+                    if join_top {
+                        block_h = (block_h - 3.0 * s).max(16.0 * s);
+                    }
+                    if join_bottom {
+                        block_h = (block_h - 3.0 * s).max(16.0 * s);
+                        gap_after = 0.0;
+                    }
                     blocks.push(CachedReaderBlock {
                         y_off: cur_y,
                         height: block_h,
+                        join_top,
+                        join_bottom,
                         block,
                     });
                     cur_y += block_h + gap_after;
@@ -1500,6 +1524,8 @@ impl MailRenderer {
                     ry,
                     body_max_w as f32,
                     entry.height,
+                    entry.join_top,
+                    entry.join_bottom,
                     content_y0,
                     clip_bottom,
                     (mx, my),
@@ -3368,7 +3394,7 @@ fn measure_rich_block(
             (h, 11.0 * s)
         }
         RichBlock::Quote { depth, text: t } => {
-            let indent = ((*depth).saturating_sub(1) as f32) * 8.0 * s;
+            let indent = ((*depth).saturating_sub(1) as f32) * 10.0 * s;
             let inner_w = (body_max_w as f32 - indent - 22.0 * s).max(80.0) as i32;
             let h = text.measure_wrapped_height(
                 t,
@@ -3429,6 +3455,8 @@ fn draw_rich_block(
     ry: f32,
     max_w: f32,
     block_h: f32,
+    join_top: bool,
+    join_bottom: bool,
     clip_top: f32,
     clip_bottom: f32,
     pointer: (f32, f32),
@@ -3498,7 +3526,7 @@ fn draw_rich_block(
             None
         }
         RichBlock::Quote { depth, text: t } => {
-            let indent = ((*depth).saturating_sub(1) as f32) * 8.0 * s;
+            let indent = ((*depth).saturating_sub(1) as f32) * 10.0 * s;
             let qx = rx + indent;
             let qw = (max_w - indent).max(80.0);
             let bar_col = match depth {
@@ -3509,23 +3537,39 @@ fn draw_rich_block(
             let vis_y0 = ry.max(clip_top);
             let vis_y1 = (ry + block_h).min(clip_bottom);
             if vis_y1 > vis_y0 {
-                canvas.fill_rounded_rect(
+                let r_top = if join_top { 0.0 } else { 5.0 * s };
+                let r_bot = if join_bottom { 0.0 } else { 5.0 * s };
+                canvas.fill_rounded_rect_corners(
                     qx,
                     vis_y0,
                     qw,
                     vis_y1 - vis_y0,
-                    5.0 * s,
-                    c_surface.with_alpha(125),
+                    r_top,
+                    r_top,
+                    r_bot,
+                    r_bot,
+                    c_surface.with_alpha(140),
                 );
-                canvas.fill_rounded_rect(qx, vis_y0, 3.0 * s, vis_y1 - vis_y0, 1.5 * s, bar_col);
+                canvas.fill_rounded_rect_corners(
+                    qx,
+                    vis_y0,
+                    3.0 * s,
+                    vis_y1 - vis_y0,
+                    if join_top { 0.0 } else { 1.5 * s },
+                    0.0,
+                    0.0,
+                    if join_bottom { 0.0 } else { 1.5 * s },
+                    bar_col,
+                );
             }
-            let avail_h = (clip_bottom - (ry + 7.0 * s)).max(0.0) as i32;
+            let pad_top = if join_top { 4.0 * s } else { 7.0 * s };
+            let avail_h = (clip_bottom - (ry + pad_top)).max(0.0) as i32;
             if avail_h > 4 {
                 text.draw_text_wrapped(
                     canvas,
                     t,
                     (qx + 12.0 * s) as i32,
-                    (ry + 7.0 * s) as i32,
+                    (ry + pad_top) as i32,
                     (qw - 20.0 * s).max(60.0) as i32,
                     avail_h,
                     1.42,

@@ -44,6 +44,10 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
     let mut skip_tag: Option<(String, usize)> = None; // (tag_name, nesting)
     let mut heading_level: Option<u8> = None;
     let mut quote_depth: u8 = 0;
+    let mut div_depth: usize = 0;
+    let mut quote_div_depths: Vec<usize> = Vec::new();
+    let mut outlook_tail_quote_depth: u8 = 0;
+    let mut just_opened_outlook_header = false;
     let mut in_li = false;
     let mut in_pre = false;
     let mut bold_depth: usize = 0;
@@ -66,6 +70,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                          pending_links: &mut Vec<(String, String)>,
                          heading_level: Option<u8>,
                          quote_depth: u8,
+                         outlook_tail_quote_depth: &mut u8,
+                         just_opened_outlook_header: &mut bool,
                          in_li: bool,
                          in_pre: bool,
                          para_all_bold: bool| {
@@ -82,24 +88,61 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
         cur_text.clear();
 
         if !cleaned.is_empty() {
+            // Detect Outlook / Thunderbird inline reply headers even when no wrapper div ID exists
+            if quote_depth == 0 && !in_pre && is_reply_header_block(&cleaned) {
+                if *just_opened_outlook_header {
+                    *just_opened_outlook_header = false;
+                } else {
+                    *outlook_tail_quote_depth = outlook_tail_quote_depth.saturating_add(1).min(3);
+                    push_block(out, RichBlock::Divider);
+                }
+            } else {
+                *just_opened_outlook_header = false;
+            }
+
+            let effective_quote_depth =
+                quote_depth.saturating_add(*outlook_tail_quote_depth).min(3);
+
             if in_pre {
                 for chunk in split_chunks(&cleaned, MAX_CHUNK_BYTES) {
                     push_block(out, RichBlock::Code { text: chunk });
                 }
             } else if let Some(lvl) = heading_level {
-                push_block(
-                    out,
-                    RichBlock::Heading {
-                        level: lvl,
-                        text: cleaned,
-                    },
-                );
-            } else if quote_depth > 0 {
+                if effective_quote_depth > 0 {
+                    for chunk in split_chunks(&cleaned, MAX_CHUNK_BYTES) {
+                        push_block(
+                            out,
+                            RichBlock::Quote {
+                                depth: effective_quote_depth,
+                                text: chunk,
+                            },
+                        );
+                    }
+                } else {
+                    push_block(
+                        out,
+                        RichBlock::Heading {
+                            level: lvl,
+                            text: cleaned,
+                        },
+                    );
+                }
+            } else if effective_quote_depth > 0 {
                 for chunk in split_chunks(&cleaned, MAX_CHUNK_BYTES) {
                     push_block(
                         out,
                         RichBlock::Quote {
-                            depth: quote_depth.min(3),
+                            depth: effective_quote_depth,
+                            text: chunk,
+                        },
+                    );
+                }
+            } else if let Some((gt_depth, stripped)) = strip_leading_gt_quote(&cleaned) {
+                for chunk in split_chunks(&stripped, MAX_CHUNK_BYTES) {
+                    push_block(
+                        out,
+                        RichBlock::Quote {
+                            depth: gt_depth,
                             text: chunk,
                         },
                     );
@@ -212,6 +255,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                             &mut pending_links,
                             heading_level,
                             quote_depth,
+                            &mut outlook_tail_quote_depth,
+                            &mut just_opened_outlook_header,
                             in_li,
                             in_pre,
                             all_bold,
@@ -228,6 +273,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                             &mut pending_links,
                             heading_level,
                             quote_depth,
+                            &mut outlook_tail_quote_depth,
+                            &mut just_opened_outlook_header,
                             in_li,
                             in_pre,
                             all_bold,
@@ -249,6 +296,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                             &mut pending_links,
                             heading_level,
                             quote_depth,
+                            &mut outlook_tail_quote_depth,
+                            &mut just_opened_outlook_header,
                             in_li,
                             in_pre,
                             all_bold,
@@ -269,6 +318,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                             &mut pending_links,
                             heading_level,
                             quote_depth,
+                            &mut outlook_tail_quote_depth,
+                            &mut just_opened_outlook_header,
                             in_li,
                             in_pre,
                             all_bold,
@@ -285,6 +336,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                             &mut pending_links,
                             heading_level,
                             quote_depth,
+                            &mut outlook_tail_quote_depth,
+                            &mut just_opened_outlook_header,
                             in_li,
                             in_pre,
                             all_bold,
@@ -293,7 +346,7 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                         para_has_non_bold = false;
                         in_li = !is_closing;
                     }
-                    "p" | "div" | "section" | "article" | "header" | "footer" | "ul" | "ol" => {
+                    "div" => {
                         let all_bold = para_has_bold && !para_has_non_bold;
                         flush_current(
                             &mut out,
@@ -301,6 +354,43 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                             &mut pending_links,
                             heading_level,
                             quote_depth,
+                            &mut outlook_tail_quote_depth,
+                            &mut just_opened_outlook_header,
+                            in_li,
+                            in_pre,
+                            all_bold,
+                        );
+                        para_has_bold = false;
+                        para_has_non_bold = false;
+                        if is_closing {
+                            if quote_div_depths.last().copied() == Some(div_depth) {
+                                quote_div_depths.pop();
+                                quote_depth = quote_depth.saturating_sub(1);
+                            }
+                            div_depth = div_depth.saturating_sub(1);
+                        } else if !is_self_closing {
+                            div_depth += 1;
+                            if is_outlook_tail_quote_div(attrs) {
+                                outlook_tail_quote_depth =
+                                    outlook_tail_quote_depth.saturating_add(1).min(3);
+                                just_opened_outlook_header = true;
+                                push_block(&mut out, RichBlock::Divider);
+                            } else if is_quote_container_div(attrs) {
+                                quote_div_depths.push(div_depth);
+                                quote_depth = quote_depth.saturating_add(1);
+                            }
+                        }
+                    }
+                    "p" | "section" | "article" | "header" | "footer" | "ul" | "ol" => {
+                        let all_bold = para_has_bold && !para_has_non_bold;
+                        flush_current(
+                            &mut out,
+                            &mut cur_text,
+                            &mut pending_links,
+                            heading_level,
+                            quote_depth,
+                            &mut outlook_tail_quote_depth,
+                            &mut just_opened_outlook_header,
                             in_li,
                             in_pre,
                             all_bold,
@@ -352,6 +442,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                                 &mut pending_links,
                                 heading_level,
                                 quote_depth,
+                                &mut outlook_tail_quote_depth,
+                                &mut just_opened_outlook_header,
                                 in_li,
                                 in_pre,
                                 all_bold,
@@ -406,6 +498,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                                         &mut pending_links,
                                         heading_level,
                                         quote_depth,
+                                        &mut outlook_tail_quote_depth,
+                                        &mut just_opened_outlook_header,
                                         in_li,
                                         in_pre,
                                         all_bold,
@@ -444,6 +538,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                                 &mut pending_links,
                                 heading_level,
                                 quote_depth,
+                                &mut outlook_tail_quote_depth,
+                                &mut just_opened_outlook_header,
                                 in_li,
                                 in_pre,
                                 all_bold,
@@ -535,6 +631,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
         &mut pending_links,
         heading_level,
         quote_depth,
+        &mut outlook_tail_quote_depth,
+        &mut just_opened_outlook_header,
         in_li,
         in_pre,
         all_bold,
@@ -551,93 +649,162 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
     out
 }
 
-/// Parses plain-text emails into rich blocks (detecting `>` quotes, indented code blocks, bullets, and URLs).
+/// Parses plain-text emails into rich blocks (detecting `>` quotes, Outlook/Exchange reply threads,
+/// indented code blocks, bullets, and URLs).
 pub fn parse_plain_blocks(raw_text: &str) -> Vec<RichBlock> {
     let text = truncate_utf8(raw_text, 48_000);
     let mut out: Vec<RichBlock> = Vec::new();
+    let mut tail_quote_depth: u8 = 0;
 
-    for para in text.split("\n\n") {
-        if out.len() >= MAX_BLOCKS {
-            break;
-        }
-        let trimmed = para.trim_end();
-        if trimmed.trim().is_empty() {
-            continue;
-        }
+    let mut plain_buf: Vec<&str> = Vec::new();
+    let mut quote_buf: Vec<String> = Vec::new();
+    let mut quote_buf_depth: u8 = 0;
 
-        // Check if paragraph is a `>` quote block
-        if trimmed.lines().all(|l| l.trim_start().starts_with('>')) {
-            let depth = trimmed
-                .lines()
-                .next()
-                .map(|l| l.trim_start().chars().take_while(|&c| c == '>').count())
-                .unwrap_or(1)
-                .clamp(1, 3) as u8;
-            let stripped: String = trimmed
-                .lines()
-                .map(|l| l.trim_start().trim_start_matches('>').trim_start())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !stripped.trim().is_empty() {
-                for chunk in split_chunks(&stripped, MAX_CHUNK_BYTES) {
-                    push_block(&mut out, RichBlock::Quote { depth, text: chunk });
-                }
-            }
-            continue;
-        }
-
-        // Indented code/metrics block
-        if trimmed.lines().any(|l| l.starts_with("  ")) {
-            for chunk in split_chunks(trimmed, MAX_CHUNK_BYTES) {
-                push_block(&mut out, RichBlock::Code { text: chunk });
-            }
-            continue;
-        }
-
-        // Bullet list lines
-        if trimmed
-            .lines()
-            .all(|l| l.trim_start().starts_with("• ") || l.trim_start().starts_with("- "))
-        {
-            for line in trimmed.lines() {
-                let item = line
-                    .trim_start()
-                    .trim_start_matches("• ")
-                    .trim_start_matches("- ")
-                    .trim();
-                if !item.is_empty() {
+    let flush_quote_buf = |out: &mut Vec<RichBlock>, buf: &mut Vec<String>, depth: &mut u8| {
+        if !buf.is_empty() && *depth > 0 {
+            let joined = buf.join("\n");
+            let trimmed = joined.trim();
+            if !trimmed.is_empty() {
+                for chunk in split_chunks(trimmed, MAX_CHUNK_BYTES) {
                     push_block(
-                        &mut out,
-                        RichBlock::ListItem {
-                            text: item.to_string(),
+                        out,
+                        RichBlock::Quote {
+                            depth: (*depth).clamp(1, 3),
+                            text: chunk,
                         },
                     );
                 }
             }
+            buf.clear();
+            *depth = 0;
+        }
+    };
+
+    let flush_plain_buf =
+        |out: &mut Vec<RichBlock>, buf: &mut Vec<&str>, tail_quote_depth: &mut u8| {
+            if buf.is_empty() || out.len() >= MAX_BLOCKS {
+                buf.clear();
+                return;
+            }
+            let joined = buf.join("\n");
+            buf.clear();
+            let trimmed = joined.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+
+            if is_reply_header_block(trimmed) {
+                *tail_quote_depth = tail_quote_depth.saturating_add(1).min(3);
+                push_block(out, RichBlock::Divider);
+            }
+
+            if *tail_quote_depth > 0 {
+                for chunk in split_chunks(trimmed, MAX_CHUNK_BYTES) {
+                    push_block(
+                        out,
+                        RichBlock::Quote {
+                            depth: *tail_quote_depth,
+                            text: chunk,
+                        },
+                    );
+                }
+                return;
+            }
+
+            // Indented code/metrics block
+            if trimmed.lines().any(|l| l.starts_with("  ")) {
+                for chunk in split_chunks(trimmed, MAX_CHUNK_BYTES) {
+                    push_block(out, RichBlock::Code { text: chunk });
+                }
+                return;
+            }
+
+            // Bullet list lines
+            if trimmed
+                .lines()
+                .all(|l| l.trim_start().starts_with("• ") || l.trim_start().starts_with("- "))
+            {
+                for line in trimmed.lines() {
+                    let item = line
+                        .trim_start()
+                        .trim_start_matches("• ")
+                        .trim_start_matches("- ")
+                        .trim();
+                    if !item.is_empty() {
+                        push_block(
+                            out,
+                            RichBlock::ListItem {
+                                text: item.to_string(),
+                            },
+                        );
+                    }
+                }
+                return;
+            }
+
+            let urls = extract_plain_urls(trimmed);
+            for chunk in split_chunks(trimmed, MAX_CHUNK_BYTES) {
+                push_block(
+                    out,
+                    RichBlock::Paragraph {
+                        text: chunk,
+                        bold: false,
+                    },
+                );
+            }
+            for url in urls {
+                push_block(
+                    out,
+                    RichBlock::Link {
+                        label: shorten_url_label(&url),
+                        url,
+                    },
+                );
+            }
+        };
+
+    for raw_line in text.lines() {
+        if out.len() >= MAX_BLOCKS {
+            break;
+        }
+        let line = raw_line.trim_end();
+        let ltrim = line.trim_start();
+
+        if ltrim.is_empty() {
+            flush_quote_buf(&mut out, &mut quote_buf, &mut quote_buf_depth);
+            flush_plain_buf(&mut out, &mut plain_buf, &mut tail_quote_depth);
             continue;
         }
 
-        let urls = extract_plain_urls(trimmed);
-        for chunk in split_chunks(trimmed, MAX_CHUNK_BYTES) {
-            push_block(
-                &mut out,
-                RichBlock::Paragraph {
-                    text: chunk,
-                    bold: false,
-                },
-            );
+        // Outlook plain-text horizontal underline separator (`________________________________`)
+        if ltrim.len() >= 12 && ltrim.chars().all(|c| c == '_' || c == '-') {
+            flush_quote_buf(&mut out, &mut quote_buf, &mut quote_buf_depth);
+            flush_plain_buf(&mut out, &mut plain_buf, &mut tail_quote_depth);
+            tail_quote_depth = tail_quote_depth.saturating_add(1).min(3);
+            push_block(&mut out, RichBlock::Divider);
+            continue;
         }
-        for url in urls {
-            push_block(
-                &mut out,
-                RichBlock::Link {
-                    label: shorten_url_label(&url),
-                    url,
-                },
-            );
+
+        if ltrim.starts_with('>') {
+            flush_plain_buf(&mut out, &mut plain_buf, &mut tail_quote_depth);
+            let gt_depth = (ltrim.chars().take_while(|&c| c == '>').count() as u8)
+                .saturating_add(tail_quote_depth)
+                .clamp(1, 3);
+            if quote_buf_depth != 0 && quote_buf_depth != gt_depth {
+                flush_quote_buf(&mut out, &mut quote_buf, &mut quote_buf_depth);
+            }
+            quote_buf_depth = gt_depth;
+            let content = ltrim.trim_start_matches('>').trim_start();
+            quote_buf.push(content.to_string());
+            continue;
         }
+
+        flush_quote_buf(&mut out, &mut quote_buf, &mut quote_buf_depth);
+        plain_buf.push(line);
     }
 
+    flush_quote_buf(&mut out, &mut quote_buf, &mut quote_buf_depth);
+    flush_plain_buf(&mut out, &mut plain_buf, &mut tail_quote_depth);
     out
 }
 
@@ -897,7 +1064,136 @@ fn push_block(out: &mut Vec<RichBlock>, block: RichBlock) {
             }
         }
     }
+    // Merge adjacent Quote chunks of identical depth up to MAX_CHUNK_BYTES so multi-paragraph
+    // replies render as cohesive panels rather than tiny fragmented boxes.
+    if let RichBlock::Quote {
+        depth,
+        text: ref new_text,
+    } = block
+    {
+        if let Some(RichBlock::Quote {
+            depth: prev_depth,
+            text: prev_text,
+        }) = out.last_mut()
+        {
+            if *prev_depth == depth && prev_text.len() + new_text.len() + 2 <= MAX_CHUNK_BYTES {
+                prev_text.push_str("\n\n");
+                prev_text.push_str(new_text);
+                return;
+            }
+        }
+    }
     out.push(block);
+}
+
+/// Detects Outlook / OWA / Word-HTML reply/forward header divs whose following sibling blocks
+/// all belong to the quoted message thread.
+fn is_outlook_tail_quote_div(attrs: &str) -> bool {
+    if let Some(id) = extract_attr(attrs, "id") {
+        let lower = id.to_ascii_lowercase();
+        if lower == "divrplyfwdmsg"
+            || lower == "x_divrplyfwdmsg"
+            || lower == "mail-editor-reference-message-container"
+            || lower == "x_mail-editor-reference-message-container"
+        {
+            return true;
+        }
+    }
+    if let Some(class) = extract_attr(attrs, "class") {
+        let lower = class.to_ascii_lowercase();
+        if lower.contains("outlookmessageheader") {
+            return true;
+        }
+    }
+    if let Some(style) = extract_attr(attrs, "style") {
+        let compact: String = style
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        // Classic Outlook Word-HTML reply header bar:
+        // `border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm`
+        if compact.contains("border-top:solid") && compact.contains("padding:3.0pt") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects wrapper `<div>`s used by Gmail, Yahoo, Apple Mail, Thunderbird, Fastmail, and
+/// Outlook inline quotes (`border-left:solid ...`).
+fn is_quote_container_div(attrs: &str) -> bool {
+    if let Some(class) = extract_attr(attrs, "class") {
+        let lower = class.to_ascii_lowercase();
+        if lower.contains("gmail_quote")
+            || lower.contains("yahoo_quoted")
+            || lower.contains("protonmail_quote")
+            || lower.contains("moz-cite-prefix")
+        {
+            return true;
+        }
+    }
+    if let Some(style) = extract_attr(attrs, "style") {
+        let compact: String = style
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if compact.contains("border-left:")
+            && !compact.contains("border-left:none")
+            && !compact.contains("border-left:0")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects text-level reply/forward header blocks (German & English) inside Outlook/Thunderbird mails.
+fn is_reply_header_block(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("-----ursprüngliche nachricht-----")
+        || lower.contains("-----original message-----")
+        || lower.contains("-----weitergeleitete nachricht-----")
+        || lower.contains("-----forwarded message-----")
+        || lower.contains("begin forwarded message:")
+        || lower.contains("anfang der weitergeleiteten nachricht:")
+    {
+        return true;
+    }
+    let has_from = lower.starts_with("von:")
+        || lower.starts_with("from:")
+        || lower.contains("\nvon:")
+        || lower.contains("\nfrom:");
+    let has_date_or_subj = lower.contains("gesendet:")
+        || lower.contains("sent:")
+        || lower.contains("betreff:")
+        || lower.contains("subject:")
+        || lower.contains("datum:");
+    has_from && has_date_or_subj
+}
+
+fn strip_leading_gt_quote(text: &str) -> Option<(u8, String)> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() || !lines.iter().all(|l| l.trim_start().starts_with('>')) {
+        return None;
+    }
+    let depth = lines[0]
+        .trim_start()
+        .chars()
+        .take_while(|&c| c == '>')
+        .count()
+        .clamp(1, 3) as u8;
+    let stripped = lines
+        .into_iter()
+        .map(|l| l.trim_start().trim_start_matches('>').trim_start())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if stripped.trim().is_empty() {
+        None
+    } else {
+        Some((depth, stripped))
+    }
 }
 
 fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
@@ -990,14 +1286,32 @@ fn decode_entity(entity: &str) -> Option<char> {
         "gt" => Some('>'),
         "quot" => Some('"'),
         "apos" | "#39" => Some('\''),
-        "nbsp" => Some(' '),
+        "bdquo" => Some('„'),
+        "ldquo" => Some('“'),
+        "rdquo" => Some('”'),
+        "lsquo" => Some('‘'),
+        "rsquo" => Some('’'),
+        "sbquo" => Some('‚'),
+        "laquo" => Some('«'),
+        "raquo" => Some('»'),
+        "lsaquo" => Some('‹'),
+        "rsaquo" => Some('›'),
+        "nbsp" | "ensp" | "emsp" | "thinsp" => Some(' '),
         "ndash" => Some('–'),
         "mdash" => Some('—'),
         "hellip" => Some('…'),
         "bull" => Some('•'),
+        "middot" => Some('·'),
         "copy" => Some('©'),
         "reg" => Some('®'),
+        "trade" => Some('™'),
         "euro" => Some('€'),
+        "times" => Some('×'),
+        "sect" => Some('§'),
+        "deg" => Some('°'),
+        "plusmn" => Some('±'),
+        "rarr" => Some('→'),
+        "larr" => Some('←'),
         "auml" => Some('ä'),
         "ouml" => Some('ö'),
         "uuml" => Some('ü'),
@@ -1164,6 +1478,49 @@ mod tests {
         assert!(blocks.iter().any(|b| matches!(
             b,
             RichBlock::Link { url, .. } if url == "https://vexel-os.org/docs"
+        )));
+    }
+
+    #[test]
+    fn parses_outlook_and_gmail_html_quotes_and_typographic_entities() {
+        let outlook_html = r#"
+            <html><body>
+              <div class="elementToProof">Passt perfekt, &bdquo;Danke&ldquo;!</div>
+              <div id="appendonsend"></div>
+              <hr/>
+              <div id="divRplyFwdMsg">
+                <b>Von:</b> Kathrin &lt;k@firma.de&gt;<br/>
+                <b>Gesendet:</b> Freitag, 18. Dezember 2026 10:15<br/>
+                <b>Betreff:</b> Teams-Meeting
+              </div>
+              <div>
+                <p class="MsoNormal">Hattest du seinerzeit nicht Teams eingerichtet?</p>
+                <div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm">
+                  <p><b>Von:</b> Marius<br/><b>Gesendet:</b> Donnerstag</p>
+                </div>
+                <p>Alte Antwort von gestern.</p>
+              </div>
+            </body></html>
+        "#;
+        let blocks = parse_html_blocks(outlook_html);
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            RichBlock::Paragraph { text, .. } if text == "Passt perfekt, „Danke“!"
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            RichBlock::Quote { depth: 1, text } if text.contains("Hattest du seinerzeit")
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            RichBlock::Quote { depth: 2, text } if text.contains("Alte Antwort von gestern")
+        )));
+
+        let plain_mixed = "Am 18.12. schrieb Max:\n> Zeile eins\n> Zeile zwei\n\nMeine Antwort";
+        let pblocks = parse_plain_blocks(plain_mixed);
+        assert!(pblocks.iter().any(|b| matches!(
+            b,
+            RichBlock::Quote { depth: 1, text } if text.contains("Zeile eins") && text.contains("Zeile zwei")
         )));
     }
 
