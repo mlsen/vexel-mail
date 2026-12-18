@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::net::TcpStream;
 use std::path::Path;
@@ -75,9 +76,27 @@ impl ImapBackend {
             .build()
             .map_err(|e| CoreError::Backend(format!("TLS init failed: {e}")))?;
 
+        // Build the TCP stream ourselves: `imap::connect` uses a bare `TcpStream::connect`
+        // without timeouts, so a stalled server or a dead NAT path after suspend would block
+        // the single sync worker thread indefinitely.
+        let tcp = open_tcp(host, port)
+            .map_err(|e| CoreError::Backend(format!("IMAP connect {host}:{port} failed: {e}")))?;
         let client = match self.cfg.effective_imap_tls() {
-            TlsMode::ImplicitTls => imap::connect((host, port), host, &tls),
-            TlsMode::StartTls => imap::connect_starttls((host, port), host, &tls),
+            TlsMode::ImplicitTls => {
+                tls.connect(host, tcp)
+                    .map_err(|e| e.to_string())
+                    .and_then(|stream| {
+                        let mut c = imap::Client::new(stream);
+                        c.read_greeting().map_err(|e| e.to_string())?;
+                        Ok(c)
+                    })
+            }
+            TlsMode::StartTls => {
+                let mut c = imap::Client::new(tcp);
+                c.read_greeting()
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| c.secure(host, &tls).map_err(|e| e.to_string()))
+            }
         }
         .map_err(|e| CoreError::Backend(format!("IMAP connect {host}:{port} failed: {e}")))?;
 
@@ -126,8 +145,11 @@ impl ImapBackend {
                 continue;
             }
             let remote_name = mb.name().to_string();
-            let role = classify_imap_folder(&remote_name, mb.attributes());
-            let display_name = display_name_for_folder(&remote_name, role);
+            // Folder names arrive in modified UTF-7 (`Entw&APw-rfe`); decode for
+            // classification & display, keep the raw name for SELECT/MOVE.
+            let decoded_name = decode_modified_utf7(&remote_name);
+            let role = classify_imap_folder(&decoded_name, mb.attributes());
+            let display_name = display_name_for_folder(&decoded_name, role);
             let folder = Folder {
                 id: folder_id_for(&self.cfg.id, &remote_name),
                 account_id: self.cfg.id.clone(),
@@ -209,8 +231,35 @@ impl ImapBackend {
         let mailbox = session
             .select(&folder.remote_name)
             .map_err(|e| CoreError::Backend(format!("IMAP SELECT {}: {e}", folder.remote_name)))?;
+        // UIDs are only meaningful together with UIDVALIDITY: after a server migration or a
+        // recreated folder the same UID can name a different mail, so drop the stale cache.
+        if let Some(validity) = mailbox.uid_validity {
+            match store.folder_uid_validity(&folder.id)? {
+                Some(prev) if prev != validity => {
+                    warn!(
+                        account = %self.cfg.id,
+                        folder = %folder.remote_name,
+                        prev,
+                        validity,
+                        "IMAP UIDVALIDITY changed, dropping cached folder"
+                    );
+                    store.clear_folder_messages(&folder.id)?;
+                    store.set_folder_uid_validity(&folder.id, validity)?;
+                }
+                Some(_) => {}
+                None => store.set_folder_uid_validity(&folder.id, validity)?,
+            }
+        }
+
         let exists = mailbox.exists;
+        let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
         if exists == 0 {
+            // Folder emptied on the server (e.g. Trash emptied in another client).
+            for (uid_s, (msg_id, ..)) in &existing {
+                if uid_s.parse::<u32>().is_ok() {
+                    store.delete_message(msg_id)?;
+                }
+            }
             return Ok(SyncSummary::default());
         }
 
@@ -222,14 +271,21 @@ impl ImapBackend {
             .fetch(&seq_range, "(UID FLAGS)")
             .map_err(|e| CoreError::Backend(format!("IMAP FETCH flags failed: {e}")))?;
 
-        let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
         let mut missing_uids: Vec<u32> = Vec::new();
         let mut summary = SyncSummary::default();
+        let mut server_uids: HashSet<u32> = HashSet::new();
+        let mut min_uid = u32::MAX;
 
         for item in headers.iter() {
             let Some(uid) = item.uid else {
                 continue;
             };
+            min_uid = min_uid.min(uid);
+            if item.flags().iter().any(|f| matches!(f, Flag::Deleted)) {
+                // Flagged for expunge (e.g. by a client in "mark as deleted" mode): treat as gone.
+                continue;
+            }
+            server_uids.insert(uid);
             let uid_s = uid.to_string();
             let (unread, flagged) = parse_imap_flags(item.flags());
             if let Some((msg_id, old_unread, old_flagged, html_synced)) = existing.get(&uid_s) {
@@ -244,7 +300,18 @@ impl ImapBackend {
             }
         }
 
-        // Fetch missing full RFC822 bodies in small batches
+        // Every server UID >= min_uid is in `headers`, so cached UIDs in that range which the
+        // server no longer lists were deleted or moved away by another client.
+        for (uid_s, (msg_id, ..)) in &existing {
+            if let Ok(uid) = uid_s.parse::<u32>() {
+                if uid >= min_uid && !server_uids.contains(&uid) {
+                    store.delete_message(msg_id)?;
+                    summary.updated += 1;
+                }
+            }
+        }
+
+        // Fetch missing full bodies in small batches
         for chunk in missing_uids.chunks(12) {
             let uid_set = chunk
                 .iter()
@@ -252,7 +319,7 @@ impl ImapBackend {
                 .collect::<Vec<_>>()
                 .join(",");
             let fetches = session
-                .uid_fetch(&uid_set, "(UID FLAGS RFC822)")
+                .uid_fetch(&uid_set, "(UID FLAGS BODY.PEEK[])")
                 .map_err(|e| CoreError::Backend(format!("IMAP UID FETCH failed: {e}")))?;
 
             for fetch in fetches.iter() {
@@ -262,6 +329,7 @@ impl ImapBackend {
                 let Some(raw_body) = fetch.body() else {
                     continue;
                 };
+                // BODY.PEEK[] leaves \Seen untouched, so these flags reflect the server state.
                 let (unread, flagged) = parse_imap_flags(fetch.flags());
                 let parsed = parse_rfc822(raw_body);
                 let msg_id = format!("{}:{}:{}", self.cfg.id, folder.id, uid);
@@ -271,7 +339,9 @@ impl ImapBackend {
                     let msg_att_dir = attachments_dir.join(sanitize_filename(&msg_id));
                     let _ = fs::create_dir_all(&msg_att_dir);
                     for (idx, att) in parsed.attachments.into_iter().enumerate() {
-                        let target = msg_att_dir.join(&att.filename);
+                        // Prefix the index: two parts named `image.png` must not overwrite
+                        // each other, and an empty name must not resolve to the directory.
+                        let target = msg_att_dir.join(format!("{idx}-{}", att.filename));
                         let local_path = if fs::write(&target, &att.data).is_ok() {
                             Some(target.to_string_lossy().into_owned())
                         } else {
@@ -371,19 +441,42 @@ impl ImapBackend {
             .select(from_folder)
             .map_err(|e| CoreError::Backend(format!("IMAP SELECT {from_folder}: {e}")))?;
 
-        if session.uid_mv(remote_uid, to_folder).is_err() {
+        let (has_move, has_uidplus) = session
+            .capabilities()
+            .map(|c| (c.has_str("MOVE"), c.has_str("UIDPLUS")))
+            .unwrap_or((false, false));
+
+        let res = if has_move {
+            session
+                .uid_mv(remote_uid, to_folder)
+                .map_err(|e| CoreError::Backend(format!("IMAP UID MOVE failed: {e}")))
+        } else {
+            // Fallback without MOVE: COPY + \Deleted. Only expunge this one UID (UIDPLUS);
+            // a plain EXPUNGE would also purge mails other clients flagged \Deleted on purpose.
+            // Without UIDPLUS the original stays flagged and is hidden by our sync.
             session
                 .uid_copy(remote_uid, to_folder)
-                .map_err(|e| CoreError::Backend(format!("IMAP UID COPY failed: {e}")))?;
-            session
-                .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
-                .map_err(|e| CoreError::Backend(format!("IMAP UID STORE Deleted failed: {e}")))?;
-            session
-                .expunge()
-                .map_err(|e| CoreError::Backend(format!("IMAP EXPUNGE failed: {e}")))?;
-        }
+                .map_err(|e| CoreError::Backend(format!("IMAP UID COPY failed: {e}")))
+                .and_then(|_| {
+                    session
+                        .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
+                        .map(|_| ())
+                        .map_err(|e| {
+                            CoreError::Backend(format!("IMAP UID STORE Deleted failed: {e}"))
+                        })
+                })
+                .and_then(|_| {
+                    if has_uidplus {
+                        session.uid_expunge(remote_uid).map(|_| ()).map_err(|e| {
+                            CoreError::Backend(format!("IMAP UID EXPUNGE failed: {e}"))
+                        })
+                    } else {
+                        Ok(())
+                    }
+                })
+        };
         let _ = session.logout();
-        Ok(())
+        res
     }
 
     /// Sends an outgoing draft via SMTP (TLS on 465 or STARTTLS on 587) and optionally
@@ -391,10 +484,18 @@ impl ImapBackend {
     pub fn send_smtp(&self, draft: &OutgoingDraft, sent_remote_name: Option<&str>) -> Result<()> {
         let smtp_host = self.smtp_host()?;
         let smtp_port = self.cfg.effective_smtp_port();
-        let from_mb: Mailbox = format!("{} <{}>", self.cfg.name, self.cfg.email)
+        let from_addr = self
+            .cfg
+            .email
+            .trim()
             .parse()
-            .or_else(|_| self.cfg.email.parse())
             .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
+        // Mailbox::new quotes/encodes the display name, so names with `,`, `"` or umlauts work.
+        let display = self.cfg.name.trim();
+        let from_mb = Mailbox::new(
+            (!display.is_empty()).then(|| display.to_string()),
+            from_addr,
+        );
 
         let domain = self
             .cfg
@@ -421,9 +522,10 @@ impl ImapBackend {
             builder = builder.to(mb);
         }
         for cc in &draft.cc {
-            if let Ok(mb) = cc.parse::<Mailbox>() {
-                builder = builder.cc(mb);
-            }
+            let mb: Mailbox = cc
+                .parse()
+                .map_err(|e| CoreError::Backend(format!("Ungültige CC-Adresse '{cc}': {e}")))?;
+            builder = builder.cc(mb);
         }
 
         let email = if draft.attachments.is_empty() {
@@ -549,6 +651,8 @@ impl ImapBackend {
         F: Fn(&str) + Send + 'static,
     {
         let mut backoff_secs = 5u64;
+        // The first connect needs no catch-up sync: the app syncs on start/account add.
+        let mut reconnecting = false;
         while !stop.load(Ordering::Relaxed) {
             let backend = match Self::from_config(&cfg, &secrets) {
                 Ok(b) => b,
@@ -561,13 +665,32 @@ impl ImapBackend {
 
             match backend.connect() {
                 Ok(mut session) => {
-                    backoff_secs = 5;
                     if let Err(err) = session.select("INBOX") {
                         warn!(account = %cfg.id, error = %err, "IDLE SELECT INBOX failed");
                         sleep_interruptible(&stop, Duration::from_secs(15));
                         continue;
                     }
+                    let idle_supported = session
+                        .capabilities()
+                        .map(|c| c.has_str("IDLE"))
+                        .unwrap_or(true);
+                    if !idle_supported {
+                        // No push: fall back to a periodic poll instead of never syncing.
+                        let _ = session.logout();
+                        info!(account = %cfg.id, "IMAP server lacks IDLE, polling every 5 min");
+                        sleep_interruptible(&stop, Duration::from_secs(300));
+                        if !stop.load(Ordering::Relaxed) {
+                            on_mailbox_event(&cfg.id);
+                        }
+                        continue;
+                    }
+                    if reconnecting {
+                        // Mail may have arrived while the connection was down.
+                        on_mailbox_event(&cfg.id);
+                    }
+                    reconnecting = true;
                     info!(account = %cfg.id, "IMAP IDLE active on INBOX");
+                    let connected_at = std::time::Instant::now();
 
                     while !stop.load(Ordering::Relaxed) {
                         match session.idle() {
@@ -594,6 +717,14 @@ impl ImapBackend {
                         }
                     }
                     let _ = session.logout();
+                    // A server that accepts and then drops connections must not cause a
+                    // login storm: back off unless the session lived for a while.
+                    if connected_at.elapsed() > Duration::from_secs(300) {
+                        backoff_secs = 5;
+                    } else {
+                        sleep_interruptible(&stop, Duration::from_secs(backoff_secs));
+                        backoff_secs = (backoff_secs * 2).min(120);
+                    }
                 }
                 Err(err) => {
                     warn!(account = %cfg.id, error = %err, backoff_secs, "IMAP IDLE connect failed");
@@ -626,6 +757,53 @@ fn guess_mime_from_filename(name: &str) -> &'static str {
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         _ => "application/octet-stream",
     }
+}
+
+const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Connects with a timeout, sets read/write timeouts and enables TCP keepalive so a dead
+/// connection is detected even while no read timeout is active (the `imap` crate resets the
+/// read timeout to `None` after an IDLE wait).
+fn open_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut last_err = None;
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, IMAP_CONNECT_TIMEOUT) {
+            Ok(tcp) => {
+                tcp.set_read_timeout(Some(IMAP_IO_TIMEOUT))?;
+                tcp.set_write_timeout(Some(IMAP_IO_TIMEOUT))?;
+                enable_keepalive(&tcp);
+                return Ok(tcp);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "host has no addresses")
+    }))
+}
+
+fn enable_keepalive(tcp: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let fd = tcp.as_raw_fd();
+    let set = |level: libc::c_int, name: libc::c_int, val: libc::c_int| {
+        // SAFETY: `fd` is a valid socket owned by `tcp` for the duration of this call and
+        // `val` outlives the call; setsockopt only reads `size_of::<c_int>()` bytes.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4);
 }
 
 fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
@@ -695,6 +873,54 @@ pub fn classify_imap_folder(remote_name: &str, attrs: &[NameAttribute<'_>]) -> F
     }
 }
 
+/// Decodes an IMAP mailbox name from modified UTF-7 (RFC 3501 §5.1.3). Returns the input
+/// unchanged if it is not valid modified UTF-7.
+pub fn decode_modified_utf7(name: &str) -> String {
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    use base64::Engine;
+
+    if !name.contains('&') {
+        return name.to_string();
+    }
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(dash) = after.find('-') else {
+            return name.to_string();
+        };
+        let encoded = &after[..dash];
+        if encoded.is_empty() {
+            out.push('&');
+        } else {
+            let b64: String = encoded
+                .chars()
+                .map(|c| if c == ',' { '/' } else { c })
+                .collect();
+            let Ok(bytes) = STANDARD_NO_PAD.decode(b64.as_bytes()) else {
+                return name.to_string();
+            };
+            if bytes.len() % 2 != 0 {
+                return name.to_string();
+            }
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .collect();
+            match String::from_utf16(&units) {
+                Ok(decoded) => out.push_str(&decoded),
+                Err(_) => return name.to_string(),
+            }
+        }
+        rest = &after[dash + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn display_name_for_folder(remote_name: &str, role: FolderRole) -> String {
     match role {
         FolderRole::Inbox => "Posteingang".into(),
@@ -727,6 +953,23 @@ mod tests {
         assert_eq!(
             classify_imap_folder("CustomOutbox", &[NameAttribute::Custom("\\Sent".into())]),
             FolderRole::Sent
+        );
+    }
+
+    #[test]
+    fn decodes_modified_utf7_folder_names() {
+        assert_eq!(decode_modified_utf7("INBOX"), "INBOX");
+        assert_eq!(decode_modified_utf7("Entw&APw-rfe"), "Entwürfe");
+        assert_eq!(
+            decode_modified_utf7("Gel&APY-schte Elemente"),
+            "Gelöschte Elemente"
+        );
+        assert_eq!(decode_modified_utf7("Tom &- Jerry"), "Tom & Jerry");
+        assert_eq!(decode_modified_utf7("&ZeVnLIqe-"), "日本語");
+        assert_eq!(decode_modified_utf7("broken&xyz"), "broken&xyz");
+        assert_eq!(
+            classify_imap_folder(&decode_modified_utf7("INBOX.Entw&APw-rfe"), &[]),
+            FolderRole::Drafts
         );
     }
 }

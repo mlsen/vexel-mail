@@ -2218,6 +2218,7 @@ dependencies = [
  "chrono",
  "imap",
  "lettre",
+ "libc",
  "mail-parser",
  "native-tls",
  "rusqlite",

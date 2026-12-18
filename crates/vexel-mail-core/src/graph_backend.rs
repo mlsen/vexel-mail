@@ -223,13 +223,15 @@ impl GraphBackend {
             }
         }
 
-        let resp: MailFoldersResponse = graph_get_json(
-            &format!("{GRAPH_BASE}/me/mailFolders?$top=50&$select=id,displayName"),
+        let (all_folders, _): (Vec<GraphFolder>, _) = graph_get_all(
+            &format!("{GRAPH_BASE}/me/mailFolders?$top=100&$select=id,displayName"),
             &self.access_token,
+            false,
+            10,
         )?;
 
         let mut folders = Vec::new();
-        for gf in resp.value {
+        for gf in all_folders {
             let role = well_known_roles
                 .iter()
                 .find(|(id, _)| id == &gf.id)
@@ -302,12 +304,19 @@ impl GraphBackend {
             while let Some(url) = next_url.take() {
                 pages += 1;
                 if pages > 8 {
+                    // Bound the work per tick, but persist the resume point: a `nextLink` is a
+                    // valid continuation, so the next tick picks up exactly here instead of
+                    // replaying the same pages forever.
+                    let _ = store.set_delta_link(&self.cfg.id, &folder.id, &url);
                     break;
                 }
-                let page: MessagesListResponse = match graph_get_json(&url, &self.access_token) {
+                let page: MessagesListResponse = match graph_get_json_status(
+                    &url,
+                    &self.access_token,
+                ) {
                     Ok(p) => p,
-                    Err(err) => {
-                        warn!(folder = %folder.name, error = %err, "delta link expired or invalid, falling back to full page sync");
+                    Err(err) if err.needs_resync() => {
+                        warn!(folder = %folder.name, error = %err.message, "delta token expired, falling back to full page sync");
                         return self.sync_folder_recent(
                             store,
                             attachments_dir,
@@ -315,6 +324,8 @@ impl GraphBackend {
                             max_messages,
                         );
                     }
+                    // Network errors / throttling: keep the delta link and retry next tick.
+                    Err(err) => return Err(err.into()),
                 };
                 for gm in page.value {
                     let msg_id = graph_message_id(&self.cfg.id, &gm.id);
@@ -351,6 +362,29 @@ impl GraphBackend {
     ) -> Result<SyncSummary> {
         let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
         let select = "id,subject,bodyPreview,body,from,toRecipients,receivedDateTime,isRead,flag,hasAttachments";
+
+        // Prime a `@odata.deltaLink` via `$deltatoken=latest` BEFORE the full fetch so mail
+        // arriving while we download is replayed by the first delta round instead of being lost.
+        // Future background ticks then fetch only new, modified or deleted messages.
+        let primed_delta = if matches!(
+            folder.role,
+            FolderRole::Inbox
+                | FolderRole::Sent
+                | FolderRole::Drafts
+                | FolderRole::Archive
+                | FolderRole::Trash
+        ) {
+            let delta_init = format!(
+                "{GRAPH_BASE}/me/mailFolders/{}/messages/delta?$deltatoken=latest&$select={}",
+                folder.remote_name, select
+            );
+            graph_get_json::<MessagesListResponse>(&delta_init, &self.access_token)
+                .ok()
+                .and_then(|resp| resp.delta_link)
+        } else {
+            None
+        };
+
         let url = format!(
             "{GRAPH_BASE}/me/mailFolders/{}/messages?$top={}&$orderby=receivedDateTime%20desc&$select={}",
             folder.remote_name, max_messages, select
@@ -382,23 +416,8 @@ impl GraphBackend {
             }
         }
 
-        // Prime an immediate `@odata.deltaLink` via `$deltatoken=latest` so future background
-        // ticks fetch ONLY newly arrived, modified, or deleted messages!
-        if matches!(
-            folder.role,
-            FolderRole::Inbox | FolderRole::Sent | FolderRole::Drafts | FolderRole::Archive
-        ) {
-            let delta_init = format!(
-                "{GRAPH_BASE}/me/mailFolders/{}/messages/delta?$deltatoken=latest&$select={}",
-                folder.remote_name, select
-            );
-            if let Ok(resp) =
-                graph_get_json::<MessagesListResponse>(&delta_init, &self.access_token)
-            {
-                if let Some(dl) = resp.delta_link {
-                    let _ = store.set_delta_link(&self.cfg.id, &folder.id, &dl);
-                }
-            }
+        if let Some(dl) = primed_delta {
+            store.set_delta_link(&self.cfg.id, &folder.id, &dl)?;
         }
 
         debug!(
@@ -479,7 +498,15 @@ impl GraphBackend {
         let mut attachments = Vec::new();
         let mut invite: Option<MeetingInvite> = None;
         if gm.has_attachments.unwrap_or(false) {
-            if let Ok((atts, parsed_inv)) =
+            // Delta updates (read/flag changes) re-deliver the message; attachments never
+            // change, so reuse the cached ones instead of re-downloading every contentBytes.
+            let cached = store
+                .get_message(&msg_id)?
+                .filter(|m| !m.attachments.is_empty());
+            if let Some(prev) = cached {
+                attachments = prev.attachments;
+                invite = prev.invite;
+            } else if let Ok((atts, parsed_inv)) =
                 self.fetch_and_cache_attachments(&gm.id, &msg_id, attachments_dir)
             {
                 attachments = atts;
@@ -554,7 +581,7 @@ impl GraphBackend {
                         }
                     }
                     let _ = fs::create_dir_all(&dir);
-                    let target = dir.join(&filename);
+                    let target = dir.join(format!("{idx}-{filename}"));
                     if fs::write(&target, &bytes).is_ok() {
                         local_path = Some(target.to_string_lossy().into_owned());
                     }
@@ -591,13 +618,24 @@ impl GraphBackend {
         )
     }
 
-    pub fn move_remote(&self, remote_id: &str, dest_folder_remote_id: &str) -> Result<()> {
+    /// Moves a message on the server and replaces the local row: Graph assigns the moved
+    /// message a new id, so the old one must not be used for further actions.
+    pub fn move_message(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        local_id: &str,
+        remote_id: &str,
+        dest: &Folder,
+    ) -> Result<()> {
         let url = format!("{GRAPH_BASE}/me/messages/{remote_id}/move");
-        graph_post_json(
+        let moved: GraphMessage = graph_post_json_returning(
             &url,
             &self.access_token,
-            &json!({ "destinationId": dest_folder_remote_id }),
-        )
+            &json!({ "destinationId": dest.remote_name }),
+        )?;
+        store.delete_message(local_id)?;
+        self.store_graph_message(store, attachments_dir, dest, moved)
     }
 
     pub fn send_mail(&self, draft: &OutgoingDraft) -> Result<()> {
@@ -671,18 +709,26 @@ impl GraphBackend {
 
     /// Synchronizes calendar events for the window `[now - 14d, now + 60d]` into SQLite.
     pub fn sync_calendar(&self, store: &MailStore) -> Result<usize> {
-        let start = (Utc::now() - Duration::days(14))
-            .format("%Y-%m-%dT00:00:00Z")
-            .to_string();
-        let end = (Utc::now() + Duration::days(60))
-            .format("%Y-%m-%dT23:59:59Z")
-            .to_string();
+        let window_start = (Utc::now() - Duration::days(14))
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap_or_default()
+            .and_utc();
+        let window_end = (Utc::now() + Duration::days(61))
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap_or_default()
+            .and_utc();
+        let start = window_start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let end = window_end.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let url = format!(
             "{GRAPH_BASE}/me/calendarView?startDateTime={start}&endDateTime={end}&$top=120&$orderby=start/dateTime&$select=id,subject,start,end,location,organizer,isAllDay,responseStatus,bodyPreview,onlineMeeting,onlineMeetingUrl"
         );
-        let resp: GraphEventsResponse = graph_get_json_utc(&url, &self.access_token)?;
+        let (items, complete): (Vec<GraphEventItem>, _) =
+            graph_get_all(&url, &self.access_token, true, 10)?;
         let mut count = 0usize;
-        for ge in resp.value {
+        let mut seen = std::collections::HashSet::new();
+        for ge in items {
             let start_at = ge
                 .start
                 .as_ref()
@@ -733,8 +779,17 @@ impl GraphBackend {
                 body_preview: ge.body_preview.unwrap_or_default(),
                 meeting_url,
             };
+            seen.insert(ev.id.clone());
             store.upsert_event(&ev)?;
             count += 1;
+        }
+        if complete {
+            // Events cancelled or deleted on the server vanish from calendarView.
+            let removed =
+                store.prune_remote_events(&self.cfg.id, window_start, window_end, &seen)?;
+            if removed > 0 {
+                debug!(account = %self.cfg.id, removed, "pruned deleted Graph events");
+            }
         }
         info!(account = %self.cfg.id, events = count, "synced Graph calendar events");
         Ok(count)
@@ -801,9 +856,12 @@ impl GraphBackend {
         let url = format!(
             "{GRAPH_BASE}/me/contacts?$top=200&$select=id,displayName,emailAddresses,mobilePhone,businessPhones,companyName,jobTitle,personalNotes"
         );
-        let resp: GraphContactsResponse = graph_get_json(&url, &self.access_token)?;
+        let (items, complete): (Vec<GraphContactItem>, _) =
+            graph_get_all(&url, &self.access_token, false, 20)?;
         let mut count = 0usize;
-        for gc in resp.value {
+        let mut seen = std::collections::HashSet::new();
+        for gc in items {
+            seen.insert(graph_contact_id(&self.cfg.id, &gc.id));
             let email = gc
                 .email_addresses
                 .into_iter()
@@ -841,15 +899,12 @@ impl GraphBackend {
             store.upsert_contact(&ct)?;
             count += 1;
         }
+        if complete {
+            store.prune_graph_contacts(&self.cfg.id, &seen)?;
+        }
         info!(account = %self.cfg.id, contacts = count, "synced Graph contacts");
         Ok(count)
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct GraphEventsResponse {
-    #[serde(default)]
-    value: Vec<GraphEventItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -902,12 +957,6 @@ struct GraphOnlineMeeting {
 }
 
 #[derive(Debug, Deserialize)]
-struct GraphContactsResponse {
-    #[serde(default)]
-    value: Vec<GraphContactItem>,
-}
-
-#[derive(Debug, Deserialize)]
 struct GraphContactItem {
     id: String,
     #[serde(rename = "displayName", default)]
@@ -954,26 +1003,100 @@ fn graph_contact_id(account_id: &str, remote_id: &str) -> String {
     format!("{account_id}:gc-{h:016x}")
 }
 
-fn graph_get_json_utc<T: for<'de> Deserialize<'de>>(url: &str, token: &str) -> Result<T> {
-    let resp = https_agent()?
-        .get(url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Accept", "application/json")
-        .set("Prefer", "outlook.timezone=\"UTC\"")
-        .call();
-    match resp {
-        Ok(ok) => ok
-            .into_json()
-            .map_err(|e| CoreError::Backend(format!("Graph JSON-Fehler: {e}"))),
-        Err(ureq::Error::Status(code, r)) => {
-            let body = r.into_string().unwrap_or_default();
-            Err(CoreError::Backend(format!(
-                "Microsoft Graph HTTP {code}: {}",
-                extract_graph_error(&body)
-            )))
-        }
-        Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
+/// Error of a single Graph request: the HTTP status (if any) is kept so callers can react to
+/// specific codes (e.g. 410 Gone for an expired delta token).
+#[derive(Debug)]
+struct GraphError {
+    status: Option<u16>,
+    message: String,
+}
+
+impl GraphError {
+    /// The delta token can no longer be used and a full resync is required.
+    fn needs_resync(&self) -> bool {
+        self.status == Some(410)
+            || self.message.contains("syncStateNotFound")
+            || self.message.contains("resyncRequired")
+            || self.message.contains("SyncStateInvalid")
     }
+}
+
+impl From<GraphError> for CoreError {
+    fn from(e: GraphError) -> Self {
+        CoreError::Backend(e.message)
+    }
+}
+
+const GRAPH_MAX_ATTEMPTS: u32 = 3;
+const GRAPH_MAX_RETRY_WAIT_SECS: u64 = 30;
+
+/// Sends one Graph request, retrying on throttling (429) and transient 503/504 responses with
+/// the server's `Retry-After` (bounded), as Microsoft asks clients to do.
+fn graph_request(
+    method: &str,
+    url: &str,
+    token: &str,
+    body: Option<&serde_json::Value>,
+    prefer_utc: bool,
+) -> std::result::Result<ureq::Response, GraphError> {
+    let agent = https_agent().map_err(|e| GraphError {
+        status: None,
+        message: e.to_string(),
+    })?;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut req = agent
+            .request(method, url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Accept", "application/json");
+        if prefer_utc {
+            req = req.set("Prefer", "outlook.timezone=\"UTC\"");
+        }
+        let resp = match body {
+            Some(b) => req.set("Content-Type", "application/json").send_json(b),
+            None => req.call(),
+        };
+        match resp {
+            Ok(ok) => return Ok(ok),
+            Err(ureq::Error::Status(code, r)) => {
+                if matches!(code, 429 | 503 | 504) && attempt < GRAPH_MAX_ATTEMPTS {
+                    let wait = r
+                        .header("Retry-After")
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(2u64.pow(attempt))
+                        .min(GRAPH_MAX_RETRY_WAIT_SECS);
+                    warn!(code, wait, "Microsoft Graph throttled, retrying");
+                    std::thread::sleep(std::time::Duration::from_secs(wait));
+                    continue;
+                }
+                let txt = r.into_string().unwrap_or_default();
+                let verb = if method == "GET" {
+                    String::new()
+                } else {
+                    format!("{method} ")
+                };
+                return Err(GraphError {
+                    status: Some(code),
+                    message: format!(
+                        "Microsoft Graph {verb}HTTP {code}: {}",
+                        extract_graph_error(&txt)
+                    ),
+                });
+            }
+            Err(err) => {
+                return Err(GraphError {
+                    status: None,
+                    message: format!("Graph Netzwerkfehler: {err}"),
+                })
+            }
+        }
+    }
+}
+
+fn parse_graph_json<T: for<'de> Deserialize<'de>>(resp: ureq::Response) -> Result<T> {
+    resp.into_json()
+        .map_err(|e| CoreError::Backend(format!("Graph JSON-Fehler: {e}")))
 }
 
 fn graph_post_json_returning<T: for<'de> Deserialize<'de>>(
@@ -981,83 +1104,63 @@ fn graph_post_json_returning<T: for<'de> Deserialize<'de>>(
     token: &str,
     body: &serde_json::Value,
 ) -> Result<T> {
-    let resp = https_agent()?
-        .post(url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Content-Type", "application/json")
-        .send_json(body);
-    match resp {
-        Ok(ok) => ok
-            .into_json()
-            .map_err(|e| CoreError::Backend(format!("Graph JSON-Fehler: {e}"))),
-        Err(ureq::Error::Status(code, r)) => {
-            let txt = r.into_string().unwrap_or_default();
-            Err(CoreError::Backend(format!(
-                "Microsoft Graph POST HTTP {code}: {}",
-                extract_graph_error(&txt)
-            )))
-        }
-        Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
-    }
+    parse_graph_json(graph_request("POST", url, token, Some(body), false)?)
 }
 
 fn graph_get_json<T: for<'de> Deserialize<'de>>(url: &str, token: &str) -> Result<T> {
-    let resp = https_agent()?
-        .get(url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Accept", "application/json")
-        .call();
-    match resp {
-        Ok(ok) => ok
-            .into_json()
-            .map_err(|e| CoreError::Backend(format!("Graph JSON-Fehler: {e}"))),
-        Err(ureq::Error::Status(code, r)) => {
-            let body = r.into_string().unwrap_or_default();
-            Err(CoreError::Backend(format!(
-                "Microsoft Graph HTTP {code}: {}",
-                extract_graph_error(&body)
-            )))
-        }
-        Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
-    }
+    parse_graph_json(graph_request("GET", url, token, None, false)?)
+}
+
+/// Like [`graph_get_json`] but keeps the HTTP status of a failure.
+fn graph_get_json_status<T: for<'de> Deserialize<'de>>(
+    url: &str,
+    token: &str,
+) -> std::result::Result<T, GraphError> {
+    let resp = graph_request("GET", url, token, None, false)?;
+    resp.into_json().map_err(|e| GraphError {
+        status: None,
+        message: format!("Graph JSON-Fehler: {e}"),
+    })
 }
 
 fn graph_patch_json(url: &str, token: &str, body: &serde_json::Value) -> Result<()> {
-    let resp = https_agent()?
-        .request("PATCH", url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Content-Type", "application/json")
-        .send_json(body);
-    match resp {
-        Ok(_) => Ok(()),
-        Err(ureq::Error::Status(code, r)) => {
-            let txt = r.into_string().unwrap_or_default();
-            Err(CoreError::Backend(format!(
-                "Microsoft Graph PATCH HTTP {code}: {}",
-                extract_graph_error(&txt)
-            )))
-        }
-        Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
-    }
+    graph_request("PATCH", url, token, Some(body), false)?;
+    Ok(())
 }
 
 fn graph_post_json(url: &str, token: &str, body: &serde_json::Value) -> Result<()> {
-    let resp = https_agent()?
-        .post(url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Content-Type", "application/json")
-        .send_json(body);
-    match resp {
-        Ok(_) => Ok(()),
-        Err(ureq::Error::Status(code, r)) => {
-            let txt = r.into_string().unwrap_or_default();
-            Err(CoreError::Backend(format!(
-                "Microsoft Graph POST HTTP {code}: {}",
-                extract_graph_error(&txt)
-            )))
-        }
-        Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
+    graph_request("POST", url, token, Some(body), false)?;
+    Ok(())
+}
+
+/// Follows `@odata.nextLink` up to `max_pages` pages and collects all items. The flag tells
+/// whether the listing is complete (no page was left out), i.e. safe to prune against.
+fn graph_get_all<T: for<'de> Deserialize<'de>>(
+    url: &str,
+    token: &str,
+    prefer_utc: bool,
+    max_pages: usize,
+) -> Result<(Vec<T>, bool)> {
+    #[derive(Deserialize)]
+    struct Page<T> {
+        #[serde(default = "Vec::new")]
+        value: Vec<T>,
+        #[serde(rename = "@odata.nextLink", default)]
+        next_link: Option<String>,
     }
+    let mut out = Vec::new();
+    let mut next = Some(url.to_string());
+    let mut pages = 0;
+    while let Some(u) = next.take() {
+        pages += 1;
+        let page: Page<T> = parse_graph_json(graph_request("GET", &u, token, None, prefer_utc)?)?;
+        out.extend(page.value);
+        if page.next_link.is_some() && pages >= max_pages {
+            return Ok((out, false));
+        }
+        next = page.next_link;
+    }
+    Ok((out, true))
 }
 
 fn extract_graph_error(body: &str) -> String {

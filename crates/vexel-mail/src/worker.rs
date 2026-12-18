@@ -39,8 +39,13 @@ pub enum WorkerCmd {
     },
     MoveMessage {
         account_id: String,
+        message_id: String,
+        from_folder_id: String,
         from_remote: String,
+        to_folder_id: String,
         to_remote: String,
+        /// The remote id as it was in the source folder (before the local move marked it
+        /// `PENDING-`).
         remote_uid: String,
     },
     AddImapAccount {
@@ -208,6 +213,12 @@ fn spawn_push_watcher(cfg: AccountConfig, cmd_tx: Sender<WorkerCmd>, stop: Arc<A
         }
         ProtocolKind::ExchangeOnPrem => {}
     }
+}
+
+/// Messages that only exist locally (`LOCAL-`) or whose server-side move is still in flight
+/// (`PENDING-`, old id no longer valid) must not be addressed on the server.
+fn is_local_only_uid(remote_uid: &str) -> bool {
+    remote_uid.starts_with("LOCAL-") || remote_uid.starts_with("PENDING-")
 }
 
 fn slugify_m365_id(email: &str) -> String {
@@ -464,7 +475,7 @@ fn run_worker_loop(
                 remote_uid,
                 read,
             } => {
-                if remote_uid.starts_with("LOCAL-") {
+                if is_local_only_uid(&remote_uid) {
                     continue;
                 }
                 if let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() {
@@ -487,7 +498,7 @@ fn run_worker_loop(
                 remote_uid,
                 flagged,
             } => {
-                if remote_uid.starts_with("LOCAL-") {
+                if is_local_only_uid(&remote_uid) {
                     continue;
                 }
                 if let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() {
@@ -509,29 +520,55 @@ fn run_worker_loop(
 
             WorkerCmd::MoveMessage {
                 account_id,
+                message_id,
+                from_folder_id,
                 from_remote,
+                to_folder_id,
                 to_remote,
                 remote_uid,
             } => {
-                if remote_uid.starts_with("LOCAL-") {
+                if is_local_only_uid(&remote_uid) {
                     continue;
                 }
-                if let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() {
-                    let res = match acc.protocol {
-                        ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
-                            .and_then(|b| b.move_remote(&from_remote, &to_remote, &remote_uid)),
-                        ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
-                            .and_then(|b| b.move_remote(&remote_uid, &to_remote)),
-                        ProtocolKind::ExchangeOnPrem => Ok(()),
-                    };
-                    if let Err(err) = res {
-                        emit(WorkerEvent::Error(format!(
-                            "Verschieben fehlgeschlagen: {err}"
-                        )));
-                    } else {
-                        emit(WorkerEvent::StoreChanged);
-                    }
+                let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() else {
+                    continue;
+                };
+                let dest = store.folder_by_id(&to_folder_id).ok().flatten();
+                let res = match acc.protocol {
+                    ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
+                        .and_then(|b| b.move_remote(&from_remote, &to_remote, &remote_uid))
+                        .map(|()| {
+                            // The server assigned a new UID in the target folder: drop the
+                            // stale row and fetch the moved mail from there.
+                            let _ = store.delete_message(&message_id);
+                            let _ = self_cmd_tx.send(WorkerCmd::SyncFolder {
+                                account_id: acc.id.clone(),
+                                folder_id: to_folder_id.clone(),
+                            });
+                        }),
+                    ProtocolKind::Exchange365 => match dest {
+                        Some(dest) => GraphBackend::from_config(&acc, &secrets).and_then(|b| {
+                            b.move_message(
+                                &store,
+                                &attachments_dir,
+                                &message_id,
+                                &remote_uid,
+                                &dest,
+                            )
+                        }),
+                        None => Err(vexel_mail_core::CoreError::NotFound(to_folder_id.clone())),
+                    },
+                    ProtocolKind::ExchangeOnPrem => Ok(()),
+                };
+                if let Err(err) = res {
+                    // Undo the optimistic local move so the UI matches the server again.
+                    let _ =
+                        store.restore_message_location(&message_id, &from_folder_id, &remote_uid);
+                    emit(WorkerEvent::Error(format!(
+                        "Verschieben fehlgeschlagen: {err}"
+                    )));
                 }
+                emit(WorkerEvent::StoreChanged);
             }
 
             WorkerCmd::AddImapAccount { cfg, password } => {

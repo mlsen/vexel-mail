@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -166,6 +166,9 @@ impl MailStore {
             "ALTER TABLE messages ADD COLUMN html_synced INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = self
+            .conn
+            .execute("ALTER TABLE folders ADD COLUMN uid_validity INTEGER", []);
 
         Ok(())
     }
@@ -372,6 +375,68 @@ impl MailStore {
         )?;
         self.conn
             .execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        Ok(())
+    }
+
+    /// Marks a locally moved message as "remote move in flight": its old IMAP UID / Graph id
+    /// is only valid in the source folder, so further remote actions must not use it until the
+    /// worker has completed the server-side move.
+    pub fn mark_remote_pending(&self, message_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET remote_uid = 'PENDING-' || remote_uid
+             WHERE id = ?1 AND remote_uid NOT LIKE 'LOCAL-%' AND remote_uid NOT LIKE 'PENDING-%'",
+            params![message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Restores a message's folder and remote id, e.g. after a failed server-side move.
+    pub fn restore_message_location(
+        &self,
+        message_id: &str,
+        folder_id: &str,
+        remote_uid: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET folder_id = ?1, remote_uid = ?2 WHERE id = ?3",
+            params![folder_id, remote_uid, message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn folder_uid_validity(&self, folder_id: &str) -> Result<Option<u32>> {
+        let v: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT uid_validity FROM folders WHERE id = ?1",
+                params![folder_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.flatten().map(|v| v as u32))
+    }
+
+    pub fn set_folder_uid_validity(&self, folder_id: &str, uid_validity: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE folders SET uid_validity = ?1 WHERE id = ?2",
+            params![i64::from(uid_validity), folder_id],
+        )?;
+        Ok(())
+    }
+
+    /// Drops every cached message of a folder (e.g. after an IMAP UIDVALIDITY change, when all
+    /// cached UIDs became meaningless).
+    pub fn clear_folder_messages(&self, folder_id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+            params![folder_id],
+        )?;
+        tx.execute(
+            "DELETE FROM messages WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1010,6 +1075,53 @@ impl MailStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Removes synced events of an account overlapping `[from, to)` whose id is not in `keep`
+    /// (cancelled or deleted on the server). Local events (empty `remote_id`) are kept.
+    pub fn prune_remote_events(
+        &self,
+        account_id: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        keep: &HashSet<String>,
+    ) -> Result<usize> {
+        let ids: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM events WHERE account_id = ?1 AND remote_id != ''
+                 AND start_at < ?2 AND end_at > ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![account_id, to.to_rfc3339(), from.to_rfc3339()],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut removed = 0;
+        for id in ids.iter().filter(|id| !keep.contains(*id)) {
+            removed += self
+                .conn
+                .execute("DELETE FROM events WHERE id = ?1", params![id])?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes Graph-synced contacts of an account whose id is not in `keep`.
+    pub fn prune_graph_contacts(&self, account_id: &str, keep: &HashSet<String>) -> Result<usize> {
+        let ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM contacts WHERE account_id = ?1 AND source = 'graph'")?;
+            let rows = stmt.query_map(params![account_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut removed = 0;
+        for id in ids.iter().filter(|id| !keep.contains(*id)) {
+            removed += self
+                .conn
+                .execute("DELETE FROM contacts WHERE id = ?1", params![id])?;
+        }
+        Ok(removed)
     }
 
     pub fn list_events(&self, search: &str) -> Result<Vec<CalendarEvent>> {

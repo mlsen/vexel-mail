@@ -1323,15 +1323,22 @@ impl MailApp {
             .move_message_to_folder(&msg.id, target_folder_id)
             .is_ok()
         {
-            self.reload_from_store();
-            self.set_status(format!("Verschoben nach {}", tf.name));
-            if matches!(
+            let remote = matches!(
                 msg.account_protocol,
                 ProtocolKind::Imap | ProtocolKind::Exchange365
-            ) {
+            );
+            if remote {
+                let _ = self.store.mark_remote_pending(&msg.id);
+            }
+            self.reload_from_store();
+            self.set_status(format!("Verschoben nach {}", tf.name));
+            if remote {
                 self.worker.send(WorkerCmd::MoveMessage {
                     account_id: msg.account_id,
+                    message_id: msg.id,
+                    from_folder_id: msg.folder_id,
                     from_remote,
+                    to_folder_id: tf.id,
                     to_remote: tf.remote_name,
                     remote_uid: msg.remote_uid,
                 });
@@ -1344,32 +1351,36 @@ impl MailApp {
             return;
         };
         let from_remote = self.folder_remote_name(&msg.folder_id);
-        let to_remote = self
+        let dest = self
             .store
             .folder_by_role(&msg.account_id, target_role)
             .ok()
-            .flatten()
-            .map(|f| f.remote_name);
+            .flatten();
 
         if self
             .store
             .move_message_to_role(&msg.id, target_role)
             .is_ok()
         {
-            self.reload_from_store();
-            self.set_status(label);
-            if matches!(
+            let remote = matches!(
                 msg.account_protocol,
                 ProtocolKind::Imap | ProtocolKind::Exchange365
-            ) {
-                if let Some(dest) = to_remote {
-                    self.worker.send(WorkerCmd::MoveMessage {
-                        account_id: msg.account_id,
-                        from_remote,
-                        to_remote: dest,
-                        remote_uid: msg.remote_uid,
-                    });
-                }
+            ) && dest.is_some();
+            if remote {
+                let _ = self.store.mark_remote_pending(&msg.id);
+            }
+            self.reload_from_store();
+            self.set_status(label);
+            if let (true, Some(dest)) = (remote, dest) {
+                self.worker.send(WorkerCmd::MoveMessage {
+                    account_id: msg.account_id,
+                    message_id: msg.id,
+                    from_folder_id: msg.folder_id,
+                    from_remote,
+                    to_folder_id: dest.id,
+                    to_remote: dest.remote_name,
+                    remote_uid: msg.remote_uid,
+                });
             }
         }
     }
