@@ -40,6 +40,7 @@ impl MailStore {
         self.conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
 
@@ -380,6 +381,215 @@ impl MailStore {
         )?;
 
         Ok(())
+    }
+
+    pub fn get_message(&self, message_id: &str) -> Result<Option<Message>> {
+        let row = self
+            .conn
+            .query_row(
+                r#"
+                SELECT
+                    m.id, m.account_id, a.protocol, m.folder_id, f.role, m.remote_uid,
+                    m.sender_name, m.sender_email, m.recipients_json, m.subject,
+                    m.snippet, m.body_text, m.received_at, m.unread, m.flagged, m.invite_json
+                FROM messages m
+                JOIN accounts a ON a.id = m.account_id
+                JOIN folders f ON f.id = m.folder_id
+                WHERE m.id = ?1
+                "#,
+                params![message_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, String>(11)?,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, i32>(13)?,
+                        row.get::<_, i32>(14)?,
+                        row.get::<_, Option<String>>(15)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            id,
+            account_id,
+            proto_s,
+            folder_id,
+            role_s,
+            remote_uid,
+            sender_name,
+            sender_email,
+            recipients_json,
+            subject,
+            snippet,
+            body_text,
+            received_s,
+            unread_i,
+            flagged_i,
+            invite_json,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        let recipients: Vec<String> = serde_json::from_str(&recipients_json).unwrap_or_default();
+        let invite: Option<MeetingInvite> = invite_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let received_at = DateTime::parse_from_rfc3339(&received_s)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let attachments = self.list_attachments(&id)?;
+
+        Ok(Some(Message {
+            id,
+            account_id,
+            account_protocol: ProtocolKind::from_db_str(&proto_s),
+            folder_id,
+            folder_role: FolderRole::from_db_str(&role_s),
+            remote_uid,
+            sender_name,
+            sender_email,
+            recipients,
+            subject,
+            snippet,
+            body_text,
+            received_at,
+            unread: unread_i != 0,
+            flagged: flagged_i != 0,
+            attachments,
+            invite,
+        }))
+    }
+
+    /// Fast list query that avoids loading giant `body_text` columns and avoids N+1 attachment queries.
+    /// Full body & attachment details for the currently open message are loaded via [`Self::get_message`].
+    pub fn query_message_headers(
+        &self,
+        selection: &FolderSelection,
+        filter: ListFilter,
+        search_query: &str,
+    ) -> Result<Vec<(Message, usize)>> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut binds: Vec<String> = Vec::new();
+
+        match selection {
+            FolderSelection::UnifiedInbox => {
+                clauses.push("f.role = 'inbox'".into());
+            }
+            FolderSelection::UnifiedFlagged => {
+                clauses.push("m.flagged = 1".into());
+                clauses.push("f.role != 'trash'".into());
+            }
+            FolderSelection::UnifiedSent => {
+                clauses.push("f.role = 'sent'".into());
+            }
+            FolderSelection::UnifiedDrafts => {
+                clauses.push("f.role = 'drafts'".into());
+            }
+            FolderSelection::UnifiedArchive => {
+                clauses.push("f.role = 'archive'".into());
+            }
+            FolderSelection::UnifiedTrash => {
+                clauses.push("f.role = 'trash'".into());
+            }
+            FolderSelection::AccountInbox(acc_id) => {
+                clauses.push("m.account_id = ?".into());
+                binds.push(acc_id.clone());
+                clauses.push("f.role = 'inbox'".into());
+            }
+            FolderSelection::CustomFolder { folder_id, .. } => {
+                clauses.push("m.folder_id = ?".into());
+                binds.push(folder_id.clone());
+            }
+        }
+
+        match filter {
+            ListFilter::All => {}
+            ListFilter::Unread => clauses.push("m.unread = 1".into()),
+            ListFilter::Flagged => clauses.push("m.flagged = 1".into()),
+        }
+
+        let trimmed = search_query.trim();
+        let fts_query = build_fts_query(trimmed);
+        if let Some(q) = fts_query {
+            clauses.push(
+                "m.id IN (SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?)".into(),
+            );
+            binds.push(q);
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+
+        let sql = format!(
+            r#"
+            SELECT
+                m.id, m.account_id, a.protocol, m.folder_id, f.role, m.remote_uid,
+                m.sender_name, m.sender_email, m.subject, m.snippet,
+                m.received_at, m.unread, m.flagged,
+                (SELECT COUNT(*) FROM attachments att WHERE att.message_id = m.id)
+            FROM messages m
+            JOIN accounts a ON a.id = m.account_id
+            JOIN folders f ON f.id = m.folder_id
+            {where_sql}
+            ORDER BY m.received_at DESC
+            LIMIT 250
+            "#
+        );
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
+            let proto_s: String = row.get(2)?;
+            let role_s: String = row.get(4)?;
+            let received_s: String = row.get(10)?;
+            let received_at = DateTime::parse_from_rfc3339(&received_s)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let att_count = row.get::<_, i64>(13)?.max(0) as usize;
+            Ok((
+                Message {
+                    id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    account_protocol: ProtocolKind::from_db_str(&proto_s),
+                    folder_id: row.get(3)?,
+                    folder_role: FolderRole::from_db_str(&role_s),
+                    remote_uid: row.get(5)?,
+                    sender_name: row.get(6)?,
+                    sender_email: row.get(7)?,
+                    recipients: Vec::new(),
+                    subject: row.get(8)?,
+                    snippet: row.get(9)?,
+                    body_text: String::new(),
+                    received_at,
+                    unread: row.get::<_, i32>(11)? != 0,
+                    flagged: row.get::<_, i32>(12)? != 0,
+                    attachments: Vec::new(),
+                    invite: None,
+                },
+                att_count,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
     }
 
     pub fn query_messages(

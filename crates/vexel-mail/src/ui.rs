@@ -167,8 +167,9 @@ pub struct MailRenderInput<'a> {
     pub counts: &'a MailboxCounts,
     pub selection: &'a FolderSelection,
     pub filter: ListFilter,
-    pub messages: &'a [Message],
+    pub messages: &'a [(Message, usize)],
     pub selected_id: Option<&'a str>,
+    pub selected_message: Option<&'a Message>,
     pub compact: bool,
     pub follow_wm_theme: bool,
     pub syncing: bool,
@@ -179,12 +180,29 @@ pub struct MailRenderInput<'a> {
     pub pointer_pos: (f32, f32),
 }
 
+struct CachedReaderBlock {
+    y_off: f32,
+    height: f32,
+    is_code: bool,
+    text: String,
+}
+
+struct ReaderLayoutCache {
+    message_id: String,
+    body_max_w: i32,
+    scale_tenths: u32,
+    blocks: Vec<CachedReaderBlock>,
+    attachments_y: f32,
+    total_h: f32,
+}
+
 pub struct MailRenderer {
     hits: Vec<(UiRect, UiHit)>,
     pub list_viewport: UiRect,
     pub reader_viewport: UiRect,
     pub list_max_scroll: f32,
     pub reader_max_scroll: f32,
+    reader_cache: Option<ReaderLayoutCache>,
 }
 
 impl MailRenderer {
@@ -195,6 +213,7 @@ impl MailRenderer {
             reader_viewport: UiRect::default(),
             list_max_scroll: 0.0,
             reader_max_scroll: 0.0,
+            reader_cache: None,
         }
     }
 
@@ -751,7 +770,7 @@ impl MailRenderer {
             let cx = list_x + 6.0 * s;
             let cw = list_w - 18.0 * s;
 
-            for msg in input.messages {
+            for (msg, att_count) in input.messages {
                 if cy + card_h >= cards_y && cy <= cards_y + cards_h {
                     let card_rect = UiRect::new(cx, cy, cw, card_h);
                     let selected = input.selected_id == Some(msg.id.as_str());
@@ -880,8 +899,8 @@ impl MailRenderer {
                             s,
                         );
                         let mut bx = cx + pad + chip_w + 6.0 * s;
-                        if !msg.attachments.is_empty() {
-                            let att_lbl = format!("{} Anh.", msg.attachments.len());
+                        if *att_count > 0 {
+                            let att_lbl = format!("{att_count} Anh.");
                             let aw = 46.0 * s;
                             canvas.fill_rounded_rect(bx, line4_y, aw, 14.0 * s, 4.0 * s, c_surface);
                             text.draw_text(
@@ -951,10 +970,7 @@ impl MailRenderer {
         // ===================================================================
         // 4. RIGHT COLUMN: READER PANE
         // ===================================================================
-        let selected_msg = input
-            .selected_id
-            .and_then(|id| input.messages.iter().find(|m| m.id == id))
-            .or_else(|| input.messages.first());
+        let selected_msg = input.selected_message;
 
         let quick_h = (44.0 * s).round();
         let reader_top_h = (body_h - quick_h).max(1.0);
@@ -962,7 +978,7 @@ impl MailRenderer {
 
         if let Some(msg) = selected_msg {
             let pad = (18.0 * s).round();
-            let header_h = (98.0 * s).round();
+            let header_h = (114.0 * s).round();
 
             // Header area
             canvas.fill_rect(reader_x, body_y, reader_w, header_h, c_bg);
@@ -974,20 +990,38 @@ impl MailRenderer {
                 c_border_soft,
             );
 
-            // Action buttons (top-right of header)
-            let act_h = (25.0 * s).round();
-            let act_y = body_y + 13.0 * s;
-            let del_w = (62.0 * s).round();
-            let arch_w = (58.0 * s).round();
-            let unread_w = (76.0 * s).round();
-            let star_w = (28.0 * s).round();
-            let reply_w = (78.0 * s).round();
+            // Row 1: Full-width Subject (no more early truncation!)
+            let subj_max_w = (reader_w - pad * 2.0).max(80.0 * s);
+            text.draw_text_ellipsized(
+                canvas,
+                &msg.subject,
+                (reader_x + pad) as i32,
+                (body_y + 10.0 * s) as i32,
+                subj_max_w as i32,
+                (26.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 15.0 * s,
+                    bold: true,
+                    color: c_text,
+                    ..TextStyle::default()
+                },
+            );
 
-            let del_r = UiRect::new(reader_x + reader_w - pad - del_w, act_y, del_w, act_h);
-            let arch_r = UiRect::new(del_r.x - 5.0 * s - arch_w, act_y, arch_w, act_h);
-            let unread_r = UiRect::new(arch_r.x - 5.0 * s - unread_w, act_y, unread_w, act_h);
-            let star_r = UiRect::new(unread_r.x - 5.0 * s - star_w, act_y, star_w, act_h);
-            let reply_r = UiRect::new(star_r.x - 5.0 * s - reply_w, act_y, reply_w, act_h);
+            // Row 2: Action buttons bar (compact, left-aligned under subject) + protocol & time on right
+            let act_h = (23.0 * s).round();
+            let act_y = body_y + 40.0 * s;
+            let reply_w = (76.0 * s).round();
+            let star_w = (26.0 * s).round();
+            let unread_w = (74.0 * s).round();
+            let arch_w = (54.0 * s).round();
+            let del_w = (60.0 * s).round();
+
+            let reply_r = UiRect::new(reader_x + pad, act_y, reply_w, act_h);
+            let star_r = UiRect::new(reply_r.x + reply_r.w + 5.0 * s, act_y, star_w, act_h);
+            let unread_r = UiRect::new(star_r.x + star_r.w + 5.0 * s, act_y, unread_w, act_h);
+            let arch_r = UiRect::new(unread_r.x + unread_r.w + 5.0 * s, act_y, arch_w, act_h);
+            let del_r = UiRect::new(arch_r.x + arch_r.w + 5.0 * s, act_y, del_w, act_h);
 
             draw_subtle_button(
                 canvas,
@@ -1000,7 +1034,7 @@ impl MailRenderer {
                 c_border_soft,
                 c_text,
                 ui_font,
-                11.5 * s,
+                11.2 * s,
                 s,
             );
             draw_subtle_button(
@@ -1014,7 +1048,7 @@ impl MailRenderer {
                 c_border_soft,
                 if msg.flagged { c_warn } else { c_text_sec },
                 ui_font,
-                13.0 * s,
+                12.5 * s,
                 s,
             );
             draw_subtle_button(
@@ -1028,7 +1062,7 @@ impl MailRenderer {
                 c_border_soft,
                 c_text_sec,
                 ui_font,
-                11.0 * s,
+                10.8 * s,
                 s,
             );
             draw_subtle_button(
@@ -1042,7 +1076,7 @@ impl MailRenderer {
                 c_border_soft,
                 c_text_sec,
                 ui_font,
-                11.0 * s,
+                10.8 * s,
                 s,
             );
             draw_subtle_button(
@@ -1060,7 +1094,7 @@ impl MailRenderer {
                     c_text_sec
                 },
                 ui_font,
-                11.0 * s,
+                10.8 * s,
                 s,
             );
 
@@ -1070,27 +1104,9 @@ impl MailRenderer {
             self.hits.push((arch_r, UiHit::ArchiveBtn));
             self.hits.push((del_r, UiHit::DeleteBtn));
 
-            // Subject
-            let subj_max_w = (reply_r.x - (reader_x + pad) - 12.0 * s).max(80.0 * s);
-            text.draw_text_ellipsized(
-                canvas,
-                &msg.subject,
-                (reader_x + pad) as i32,
-                (body_y + 12.0 * s) as i32,
-                subj_max_w as i32,
-                (26.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 15.0 * s,
-                    bold: true,
-                    color: c_text,
-                    ..TextStyle::default()
-                },
-            );
-
-            // Sender avatar + metadata row
-            let meta_y = body_y + 50.0 * s;
-            let av_sz = 32.0 * s;
+            // Row 3: Sender avatar + metadata row
+            let meta_y = body_y + 72.0 * s;
+            let av_sz = 30.0 * s;
             let proto_col = protocol_color(msg.account_protocol, c_info, c_accent, c_warn);
             canvas.fill_rounded_rect(
                 reader_x + pad,
@@ -1109,7 +1125,7 @@ impl MailRenderer {
                 av_sz as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 11.5 * s,
+                    size: 11.2 * s,
                     bold: true,
                     color: proto_col,
                     align: TextAlign::Center,
@@ -1125,10 +1141,10 @@ impl MailRenderer {
                 sender_x as i32,
                 meta_y as i32,
                 sender_w as i32,
-                (16.0 * s) as i32,
+                (15.0 * s) as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.5 * s,
+                    size: 12.2 * s,
                     bold: true,
                     color: c_text,
                     ..TextStyle::default()
@@ -1140,13 +1156,13 @@ impl MailRenderer {
                 canvas,
                 &addr_line,
                 sender_x as i32,
-                (meta_y + 16.0 * s) as i32,
+                (meta_y + 15.0 * s) as i32,
                 (reader_w - pad * 2.0 - av_sz - 90.0 * s).max(80.0 * s) as i32,
                 (15.0 * s) as i32,
                 TextStyle {
                     font_family: mono_font,
                     monospace: true,
-                    size: 10.5 * s,
+                    size: 10.4 * s,
                     color: c_text_muted,
                     ..TextStyle::default()
                 },
@@ -1160,7 +1176,7 @@ impl MailRenderer {
                 reader_x + reader_w - pad - 36.0 * s,
                 meta_y,
                 36.0 * s,
-                15.0 * s,
+                14.5 * s,
                 msg.account_protocol,
                 c_info,
                 c_accent,
@@ -1172,72 +1188,94 @@ impl MailRenderer {
                 canvas,
                 &ts,
                 (reader_x + reader_w - pad - 76.0 * s) as i32,
-                (meta_y + 17.0 * s) as i32,
+                (meta_y + 16.0 * s) as i32,
                 (76.0 * s) as i32,
                 (15.0 * s) as i32,
                 TextStyle {
                     font_family: mono_font,
                     monospace: true,
-                    size: 10.5 * s,
+                    size: 10.4 * s,
                     color: c_text_muted,
                     align: TextAlign::Right,
                     ..TextStyle::default()
                 },
             );
 
-            // Reader scrollable body
+            // Reader scrollable body (layout cached per message + width + scale!)
             let content_y0 = body_y + header_h;
             let content_h_avail = (reader_top_h - header_h).max(1.0);
             let body_max_w = (reader_w - pad * 2.0 - 10.0 * s).max(120.0 * s) as i32;
+            let scale_tenths = (s * 10.0).round() as u32;
 
-            // Measure total content height first so scrollbar & clamping are exact
-            let mut total_h = 16.0 * s;
-            if msg.invite.is_some() {
-                total_h += 58.0 * s + 14.0 * s;
-            }
-            for para in msg.body_text.split("\n\n") {
-                let is_code = para.lines().any(|l| l.starts_with("  "));
-                let style = if is_code {
-                    TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 11.5 * s,
-                        color: c_text_sec,
-                        ..TextStyle::default()
-                    }
-                } else {
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.8 * s,
-                        color: c_text,
-                        ..TextStyle::default()
-                    }
-                };
-                let ph = text.measure_wrapped_height(
-                    para,
-                    if is_code {
+            let cache_hit = self.reader_cache.as_ref().is_some_and(|c| {
+                c.message_id == msg.id
+                    && c.body_max_w == body_max_w
+                    && c.scale_tenths == scale_tenths
+            });
+
+            if !cache_hit {
+                let mut blocks = Vec::new();
+                let mut cur_y = 14.0 * s;
+                if msg.invite.is_some() {
+                    cur_y += 54.0 * s + 14.0 * s;
+                }
+                for (chunk_text, is_code) in split_body_for_reader(&msg.body_text) {
+                    let style = if is_code {
+                        TextStyle {
+                            font_family: mono_font,
+                            monospace: true,
+                            size: 11.5 * s,
+                            color: c_text_sec,
+                            ..TextStyle::default()
+                        }
+                    } else {
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 12.8 * s,
+                            color: c_text,
+                            ..TextStyle::default()
+                        }
+                    };
+                    let draw_w = if is_code {
                         (body_max_w - (20.0 * s) as i32).max(80)
                     } else {
                         body_max_w
-                    },
-                    1.45,
-                    style,
-                ) as f32;
-                total_h += ph + if is_code { 30.0 * s } else { 14.0 * s };
-            }
-            if !msg.attachments.is_empty() {
-                total_h += 48.0 * s;
+                    };
+                    let ph = text.measure_wrapped_height(&chunk_text, draw_w, 1.45, style) as f32;
+                    let block_h = if is_code { ph + 18.0 * s } else { ph };
+                    blocks.push(CachedReaderBlock {
+                        y_off: cur_y,
+                        height: block_h,
+                        is_code,
+                        text: chunk_text,
+                    });
+                    cur_y += block_h + 12.0 * s;
+                }
+                let attachments_y = cur_y;
+                if !msg.attachments.is_empty() {
+                    cur_y += 48.0 * s;
+                }
+                self.reader_cache = Some(ReaderLayoutCache {
+                    message_id: msg.id.clone(),
+                    body_max_w,
+                    scale_tenths,
+                    blocks,
+                    attachments_y,
+                    total_h: cur_y + 12.0 * s,
+                });
             }
 
+            let layout = self.reader_cache.as_ref().expect("reader_cache populated");
+            let total_h = layout.total_h;
             self.reader_max_scroll = (total_h - content_h_avail).max(0.0);
             let r_scroll = input.reader_scroll.clamp(0.0, self.reader_max_scroll);
 
-            let mut ry = content_y0 + 14.0 * s - r_scroll;
             let rx = reader_x + pad;
             let clip_bottom = content_y0 + content_h_avail;
 
             // Optional Meeting Invite Card
             if let Some(inv) = &msg.invite {
+                let ry = content_y0 + 14.0 * s - r_scroll;
                 let card_h = 54.0 * s;
                 if ry + card_h > content_y0 && ry < clip_bottom {
                     canvas.fill_rounded_rect(rx, ry, body_max_w as f32, card_h, 6.0 * s, c_surface);
@@ -1281,13 +1319,19 @@ impl MailRenderer {
                         },
                     );
                 }
-                ry += card_h + 14.0 * s;
             }
 
-            // Body paragraphs (supports code/monospace blocks cleanly)
-            for para in msg.body_text.split("\n\n") {
-                let is_code = para.lines().any(|l| l.starts_with("  "));
-                let style = if is_code {
+            // Draw ONLY visible body blocks (100% wrapped_cache hits!)
+            for blk in &layout.blocks {
+                let ry = content_y0 + blk.y_off - r_scroll;
+                if ry + blk.height <= content_y0 {
+                    continue;
+                }
+                if ry >= clip_bottom {
+                    break;
+                }
+
+                let style = if blk.is_code {
                     TextStyle {
                         font_family: mono_font,
                         monospace: true,
@@ -1303,57 +1347,54 @@ impl MailRenderer {
                         ..TextStyle::default()
                     }
                 };
-                let draw_w = if is_code {
+                let draw_w = if blk.is_code {
                     (body_max_w - (20.0 * s) as i32).max(80)
                 } else {
                     body_max_w
                 };
-                let ph = text.measure_wrapped_height(para, draw_w, 1.45, style) as f32;
-                let block_h = if is_code { ph + 18.0 * s } else { ph };
 
-                if ry + block_h > content_y0 && ry < clip_bottom {
-                    if is_code {
-                        canvas.fill_rounded_rect(
-                            rx,
-                            ry,
-                            body_max_w as f32,
-                            block_h,
-                            6.0 * s,
-                            c_crust,
+                if blk.is_code {
+                    canvas.fill_rounded_rect(
+                        rx,
+                        ry,
+                        body_max_w as f32,
+                        blk.height,
+                        6.0 * s,
+                        c_crust,
+                    );
+                    canvas.stroke_rounded_rect(
+                        rx,
+                        ry,
+                        body_max_w as f32,
+                        blk.height,
+                        6.0 * s,
+                        1.0,
+                        c_border_soft,
+                    );
+                    let avail_h = (clip_bottom - (ry + 9.0 * s)).max(0.0) as i32;
+                    if avail_h > 4 && ry + 9.0 * s >= content_y0 - 4.0 {
+                        text.draw_text_wrapped(
+                            canvas,
+                            &blk.text,
+                            (rx + 10.0 * s) as i32,
+                            (ry + 9.0 * s) as i32,
+                            draw_w,
+                            avail_h,
+                            1.45,
+                            style,
                         );
-                        canvas.stroke_rounded_rect(
-                            rx,
-                            ry,
-                            body_max_w as f32,
-                            block_h,
-                            6.0 * s,
-                            1.0,
-                            c_border_soft,
+                    }
+                } else if ry >= content_y0 - 4.0 {
+                    let avail_h = (clip_bottom - ry).max(0.0) as i32;
+                    if avail_h > 4 {
+                        text.draw_text_wrapped(
+                            canvas, &blk.text, rx as i32, ry as i32, draw_w, avail_h, 1.45, style,
                         );
-                        let avail_h = (clip_bottom - (ry + 9.0 * s)).max(0.0) as i32;
-                        if avail_h > 4 && ry + 9.0 * s >= content_y0 - 4.0 {
-                            text.draw_text_wrapped(
-                                canvas,
-                                para,
-                                (rx + 10.0 * s) as i32,
-                                (ry + 9.0 * s) as i32,
-                                draw_w,
-                                avail_h,
-                                1.45,
-                                style,
-                            );
-                        }
-                    } else if ry >= content_y0 - 4.0 {
-                        let avail_h = (clip_bottom - ry).max(0.0) as i32;
-                        if avail_h > 4 {
-                            text.draw_text_wrapped(
-                                canvas, para, rx as i32, ry as i32, draw_w, avail_h, 1.45, style,
-                            );
-                        }
                     }
                 }
-                ry += block_h + 12.0 * s;
             }
+
+            let mut ry = content_y0 + layout.attachments_y - r_scroll;
 
             // Attachments chips
             if !msg.attachments.is_empty() && ry + 32.0 * s > content_y0 && ry < clip_bottom {
@@ -2272,6 +2313,70 @@ fn short_theme_name(name: &str) -> &str {
     name.strip_prefix("Catppuccin ").unwrap_or(name)
 }
 
+/// Splits an email body into cache-friendly chunks (<= 650 bytes each) so `TextEngine::wrapped_cache`
+/// hits 100% on scroll/hover and huge emails never block the UI thread.
+fn split_body_for_reader(body: &str) -> Vec<(String, bool)> {
+    const MAX_TOTAL_BYTES: usize = 32_768;
+    const MAX_CHUNK_BYTES: usize = 650;
+
+    let (slice, truncated) = if body.len() > MAX_TOTAL_BYTES {
+        let mut end = MAX_TOTAL_BYTES;
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&body[..end], true)
+    } else {
+        (body, false)
+    };
+
+    let mut out = Vec::new();
+    for para in slice.split("\n\n") {
+        let trimmed = para.trim_end();
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let is_code = trimmed.lines().any(|l| l.starts_with("  "));
+        if trimmed.len() <= MAX_CHUNK_BYTES {
+            out.push((trimmed.to_string(), is_code));
+            continue;
+        }
+        // Split oversized paragraphs into cacheable chunks on line or word boundaries
+        let mut buf = String::new();
+        for line in trimmed.lines() {
+            if !buf.is_empty() && buf.len() + line.len() + 1 > MAX_CHUNK_BYTES {
+                out.push((std::mem::take(&mut buf), is_code));
+            }
+            if line.len() <= MAX_CHUNK_BYTES {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(line);
+            } else {
+                for word in line.split_whitespace() {
+                    if !buf.is_empty() && buf.len() + word.len() + 1 > MAX_CHUNK_BYTES {
+                        out.push((std::mem::take(&mut buf), is_code));
+                    }
+                    if !buf.is_empty() {
+                        buf.push(' ');
+                    }
+                    buf.push_str(word);
+                }
+            }
+        }
+        if !buf.is_empty() {
+            out.push((buf, is_code));
+        }
+    }
+
+    if truncated {
+        out.push((
+            "— Nachricht aus Performance-Gründen nach 32 KB gekürzt —".to_string(),
+            false,
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2289,8 +2394,9 @@ mod tests {
         let counts = store.counts().unwrap();
         let selection = FolderSelection::UnifiedInbox;
         let messages = store
-            .query_messages(&selection, ListFilter::All, "")
+            .query_message_headers(&selection, ListFilter::All, "")
             .unwrap();
+        let selected_msg = store.get_message(&messages[0].0.id).unwrap();
 
         let mut canvas = Canvas::new(1220, 740).unwrap();
         let mut text = TextEngine::new();
@@ -2308,7 +2414,8 @@ mod tests {
             selection: &selection,
             filter: ListFilter::All,
             messages: &messages,
-            selected_id: Some(&messages[0].id),
+            selected_id: Some(&messages[0].0.id),
+            selected_message: selected_msg.as_ref(),
             compact: false,
             follow_wm_theme: false,
             syncing: false,

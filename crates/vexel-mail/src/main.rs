@@ -355,8 +355,9 @@ struct MailApp {
     counts: MailboxCounts,
     selection: FolderSelection,
     filter: ListFilter,
-    messages: Vec<Message>,
+    messages: Vec<(Message, usize)>,
     selected_id: Option<String>,
+    selected_message: Option<Message>,
     compact: bool,
 
     search_input: TextInput,
@@ -380,6 +381,7 @@ struct MailApp {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
     pointer_pos: (f32, f32),
+    hovered_hit: Option<UiHit>,
 }
 
 impl MailApp {
@@ -395,17 +397,21 @@ impl MailApp {
         self.counts = self.store.counts().unwrap_or_default();
         self.messages = self
             .store
-            .query_messages(&self.selection, self.filter, self.search_input.text())
+            .query_message_headers(&self.selection, self.filter, self.search_input.text())
             .unwrap_or_default();
 
         let still_exists = self
             .selected_id
             .as_deref()
-            .is_some_and(|id| self.messages.iter().any(|m| m.id == id));
+            .is_some_and(|id| self.messages.iter().any(|(m, _)| m.id == id));
         if !still_exists {
-            self.selected_id = self.messages.first().map(|m| m.id.clone());
+            self.selected_id = self.messages.first().map(|(m, _)| m.id.clone());
             self.reader_scroll = 0.0;
         }
+        self.selected_message = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| self.store.get_message(id).ok().flatten());
         self.dirty = true;
     }
 
@@ -457,10 +463,7 @@ impl MailApp {
     }
 
     fn selected_message(&self) -> Option<&Message> {
-        self.selected_id
-            .as_deref()
-            .and_then(|id| self.messages.iter().find(|m| m.id == id))
-            .or_else(|| self.messages.first())
+        self.selected_message.as_ref()
     }
 
     fn folder_remote_name(&self, folder_id: &str) -> String {
@@ -478,24 +481,42 @@ impl MailApp {
     }
 
     fn select_message_by_id(&mut self, id: String) {
-        if self.selected_id.as_deref() != Some(id.as_str()) {
-            self.reader_scroll = 0.0;
+        if self.selected_id.as_deref() == Some(id.as_str()) {
+            return;
         }
-        if let Some(msg) = self.messages.iter().find(|m| m.id == id).cloned() {
-            if msg.unread {
+        self.reader_scroll = 0.0;
+
+        // Instant in-memory read state update (no full-list SQLite reload!)
+        let mut imap_mark_read = None;
+        if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == id) {
+            if hdr.unread {
+                hdr.unread = false;
+                if hdr.folder_role == FolderRole::Inbox {
+                    self.counts.unread_inbox = self.counts.unread_inbox.saturating_sub(1);
+                }
                 let _ = self.store.set_unread(&id, false);
-                if msg.account_protocol == ProtocolKind::Imap {
-                    self.worker.send(WorkerCmd::SetRead {
-                        account_id: msg.account_id,
-                        folder_remote: self.folder_remote_name(&msg.folder_id),
-                        remote_uid: msg.remote_uid,
-                        read: true,
-                    });
+                if hdr.account_protocol == ProtocolKind::Imap {
+                    imap_mark_read = Some((
+                        hdr.account_id.clone(),
+                        hdr.folder_id.clone(),
+                        hdr.remote_uid.clone(),
+                    ));
                 }
             }
         }
-        self.selected_id = Some(id);
-        self.reload_from_store();
+        if let Some((account_id, folder_id, remote_uid)) = imap_mark_read {
+            let folder_remote = self.folder_remote_name(&folder_id);
+            self.worker.send(WorkerCmd::SetRead {
+                account_id,
+                folder_remote,
+                remote_uid,
+                read: true,
+            });
+        }
+
+        self.selected_id = Some(id.clone());
+        self.selected_message = self.store.get_message(&id).ok().flatten();
+        self.dirty = true;
     }
 
     fn step_selection(&mut self, delta: isize) {
@@ -505,10 +526,10 @@ impl MailApp {
         let cur = self
             .selected_id
             .as_deref()
-            .and_then(|id| self.messages.iter().position(|m| m.id == id))
+            .and_then(|id| self.messages.iter().position(|(m, _)| m.id == id))
             .unwrap_or(0);
         let next = (cur as isize + delta).clamp(0, (self.messages.len() - 1) as isize) as usize;
-        let id = self.messages[next].id.clone();
+        let id = self.messages[next].0.id.clone();
         self.select_message_by_id(id);
     }
 
@@ -739,7 +760,19 @@ impl MailApp {
             UiHit::FlagBtn => {
                 if let Some(msg) = self.selected_message().cloned() {
                     if let Ok(flagged) = self.store.toggle_flagged(&msg.id) {
-                        self.reload_from_store();
+                        if let Some((hdr, _)) =
+                            self.messages.iter_mut().find(|(m, _)| m.id == msg.id)
+                        {
+                            hdr.flagged = flagged;
+                        }
+                        if let Some(ref mut sel) = self.selected_message {
+                            sel.flagged = flagged;
+                        }
+                        if flagged {
+                            self.counts.flagged_total += 1;
+                        } else {
+                            self.counts.flagged_total = self.counts.flagged_total.saturating_sub(1);
+                        }
                         self.set_status(if flagged {
                             "Nachricht markiert"
                         } else {
@@ -760,7 +793,22 @@ impl MailApp {
                 if let Some(msg) = self.selected_message().cloned() {
                     let next_unread = !msg.unread;
                     if self.store.set_unread(&msg.id, next_unread).is_ok() {
-                        self.reload_from_store();
+                        if let Some((hdr, _)) =
+                            self.messages.iter_mut().find(|(m, _)| m.id == msg.id)
+                        {
+                            hdr.unread = next_unread;
+                        }
+                        if let Some(ref mut sel) = self.selected_message {
+                            sel.unread = next_unread;
+                        }
+                        if msg.folder_role == FolderRole::Inbox {
+                            if next_unread {
+                                self.counts.unread_inbox += 1;
+                            } else {
+                                self.counts.unread_inbox =
+                                    self.counts.unread_inbox.saturating_sub(1);
+                            }
+                        }
                         self.set_status(if next_unread {
                             "Als ungelesen markiert"
                         } else {
@@ -936,6 +984,7 @@ impl MailApp {
                 filter: self.filter,
                 messages: &self.messages,
                 selected_id: self.selected_id.as_deref(),
+                selected_message: self.selected_message.as_ref(),
                 compact: self.compact,
                 follow_wm_theme: self.follow_wm_theme,
                 syncing: self.syncing,
@@ -1393,11 +1442,17 @@ impl PointerHandler for MailApp {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_pos = (px, py);
-                    self.dirty = true;
+                    let next_hover = self.renderer.hit_test(px, py);
+                    if next_hover != self.hovered_hit {
+                        self.hovered_hit = next_hover;
+                        self.dirty = true;
+                    }
                 }
                 PointerEventKind::Leave { .. } => {
                     self.pointer_pos = (-1.0, -1.0);
-                    self.dirty = true;
+                    if self.hovered_hit.take().is_some() {
+                        self.dirty = true;
+                    }
                 }
                 PointerEventKind::Press {
                     button: BTN_LEFT, ..
@@ -1582,6 +1637,7 @@ fn main() {
         filter: ListFilter::All,
         messages: Vec::new(),
         selected_id: None,
+        selected_message: None,
         compact,
         search_input,
         quick_reply_input,
@@ -1601,6 +1657,7 @@ fn main() {
         keyboard: None,
         modifiers: Modifiers::default(),
         pointer_pos: (-1.0, -1.0),
+        hovered_hit: None,
     };
 
     app.reload_from_store();
