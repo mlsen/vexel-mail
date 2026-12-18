@@ -1,19 +1,22 @@
 # VEXEL Mail (`vexel-mail`)
 
-Ein schlanker, nativer E-Mail-Client für Linux (Wayland) in Rust — in der Designsprache von **VEXEL DE** (Catppuccin Frappé/Macchiato/Mocha/Latte, Inter + JetBrains Mono, Classic Three-Pane Layout), aber komplett eigenständig auch auf anderen Wayland-Compositors (KDE, GNOME, Hyprland, Sway, Niri) nutzbar.
+Ein schlanker, nativer E-Mail-, Kalender- & Kontakte-Client für Linux (Wayland) in Rust — in der Designsprache von **VEXEL DE** (Catppuccin Frappé/Macchiato/Mocha/Latte, Inter + JetBrains Mono, Classic Three-Pane Layout), aber komplett eigenständig auch auf anderen Wayland-Compositors (KDE, GNOME, Hyprland, Sway, Niri) nutzbar.
 
-## Architektur
+## Architektur & Features
 
 Strikt getrennt in zwei Crates, damit die UI-Schicht jederzeit austauschbar bleibt:
 
 - **`crates/vexel-mail-core` (UI-frei):**
-  - Modulares `MailBackend`-Trait: IMAP/SMTP inkl. IDLE-Push, Microsoft Graph / Exchange 365 inkl. OAuth2 (PKCE & Device Code) + Delta-Sync, vorbereitet für On-Prem Exchange EWS
-  - Lokaler SQLite-Cache (WAL) inkl. FTS5-Volltextsuche, Rich-HTML-Parser & Attachment-Cache
-  - Konfiguration (`~/.config/vexel-mail/config.toml`), sichere Credential-Ablage (Secret Service / `0600` `secrets.toml` / `password_cmd`) & vorbereitet für spätere Kalender-/Kontakte-Module
+  - **IMAP + SMTP** inkl. `IMAP IDLE` Push, `IMAP APPEND` in Gesendet, CC & Dateianhänge, `.ics`-Termineinladungen
+  - **Microsoft 365 / Exchange 365 (Graph API)** inkl. OAuth2 (Browser-PKCE & Device Code), automatischer Token-Rotation, `@odata.deltaLink`-Sync, **Kalender** (`/me/calendarView`, RSVP, Termin erstellen) & **Kontakte** (`/me/contacts`)
+  - **Lokaler SQLite-Cache (WAL)** inkl. FTS5-Volltextsuche, Rich-HTML-Parser (inkl. Outlook/Gmail/Plain-Text-Quotes & Tracking-Bild-Blocker), Attachment-Cache & automatischer Kontakterkennung aus E-Mails
+  - Sichere Credential-Ablage (System Secret Service / `0600` `~/.config/vexel-mail/secrets.toml` / `password_cmd`)
+  - `mailto:`-URI-Parser (RFC 6068) & vorbereitet für On-Premises Exchange (EWS)
 - **`crates/vexel-mail` (Wayland-UI auf `vexel-ui`):**
-  - Variante-A Three-Pane-Layout (Konten/Ordner · Nachrichtenliste · nativer Rich-HTML-Lesebereich + Quick-Reply + Multi-Line Compose mit Markdown-Formatierung)
-  - Live-Theme-Sync mit `vexel-wm` (und automatischer Fallback auf eingebettete Catppuccin-Themes außerhalb von VEXEL DE)
-  - Tastatur-Shortcuts: `j`/`k` (Navigation), `/` (Suche), `c` (Verfassen), `r` (Antworten), `s` (Markieren), `u` (Ungelesen), `e` (Archiv), `F5` (Sync), `Alt+t` (Theme wechseln)
+  - **Mail:** Variante-A Three-Pane-Layout, Ungelesen-Zähler pro Konto & Ordner, nativer Rich-HTML-Lesebereich mit Datenschutz-Banner für blockierte externe Bilder, interaktive Termineinladungen, Verschieben in beliebige Ordner, Antworten mit Zitat, Allen antworten, Weiterleiten, Absender-Umschalter, CC, Dateianhänge, Kontakt-Autocomplete, Signaturen & Kontenverwaltung
+  - **Kalender:** Monats-Mini-Kalender, Tages-Agenda, Detailansicht mit RSVP (`Zusagen`/`Vorbehalt`/`Ablehnen`), Teams/Zoom/Meet-Beitrittsbutton & `+ Termin`-Dialog
+  - **Kontakte:** Adressbuch (M365, Lokal & automatisch aus Mails erkannt), Schnellsuche, Detailansicht mit Direkt-Mail & `+ Kontakt`-Dialog
+  - **Shortcuts:** `Alt+1/2/3` (Mail/Kalender/Kontakte), `j`/`k` (Navigation), `/` (Suche), `c` (Verfassen), `r` (Antworten), `a` (Allen antworten), `f` (Weiterleiten), `m` (Ordner), `s` (Markieren), `u` (Ungelesen), `e` (Archiv), `d` (Löschen), `F5` (Sync), `Alt+t` (Theme)
 
 ## Exchange 365 / Microsoft 365 einrichten (Entra ID)
 
@@ -27,9 +30,11 @@ Da `vexel-mail` keine fest einprogrammierten App-Secrets enthält, registrierst 
    - `User.Read`
    - `Mail.ReadWrite`
    - `Mail.Send`
-5. **Anwendungs-ID (Client-ID)** und optional **Verzeichnis-ID (Tenant-ID)** in `vexel-mail` unter **`+ Konto` → `Exchange 365`** oder per CLI eingeben.
+   - `Calendars.ReadWrite` *(für Kalender & RSVP)*
+   - `Contacts.Read` *(für M365-Kontakte)*
+5. **Client-ID** und optional **Tenant-ID** in `vexel-mail` unter **`Konten` → `Exchange 365`** oder per CLI eingeben.
 
-## Entwicklung & Start
+## Entwicklung, Packaging & Desktop-Integration
 
 ```bash
 # Entwicklungs-Shell mit Rust, Wayland-Libs & Fonts
@@ -39,22 +44,22 @@ nix develop
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Starten (Standard: Catppuccin Frappé bzw. aktives VEXEL-DE-Theme)
-cargo run --release -p vexel-mail
+# Release bauen & starten
+cargo build --release -p vexel-mail
+./target/release/vexel-mail
 
-# Mit speziellem Theme außerhalb von VEXEL DE
-cargo run --release -p vexel-mail -- --theme mocha
+# Desktop-Integration (.desktop, SVG-Icon & mailto:-Handler) im Benutzerprofil installieren
+./target/release/vexel-mail desktop install
 
-# IMAP/SMTP-Konto direkt per CLI anlegen & testen
+# Direkt aus einem mailto:-Link starten
+./target/release/vexel-mail "mailto:name@firma.de?subject=Hallo&body=Moin!"
+
+# Konten per CLI verwalten
 vexel-mail account add --email name@mailbox.org
-vexel-mail account add --email name@mailbox.org --password-cmd "pass show mail/mailbox"
-
-# Exchange 365 Konto per CLI anlegen (Browser-PKCE oder Device-Code z. B. in VMs/headless)
-vexel-mail account add-m365 --client-id <CLIENT_ID> --tenant-id <TENANT_ID_ODER_common>
 vexel-mail account add-m365 --client-id <CLIENT_ID> --tenant-id <TENANT_ID> --device-code
-
-# Konten auflisten, testen, entfernen
 vexel-mail account list
 vexel-mail account test <ACCOUNT_ID>
 vexel-mail account remove <ACCOUNT_ID>
 ```
+
+Für NixOS / Home-Manager / `vexel-de` stellt das Flake `vexel-mail.lib.mkPackage { inherit pkgs vexelDeSrc; }` (siehe [nix/package.nix](nix/package.nix)) inkl. `.desktop`-Datei, SVG-Icon und `LD_LIBRARY_PATH`-Wrapper bereit.

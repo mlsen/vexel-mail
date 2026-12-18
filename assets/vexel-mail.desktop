@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=VEXEL Mail
+GenericName=E-Mail, Kalender & Kontakte
+Comment=Schlanker nativer Wayland E-Mail-Client (IMAP, Exchange 365)
+Exec=vexel-mail %u
+Icon=vexel-mail
+Terminal=false
+Categories=Network;Email;Office;Calendar;ContactManagement;
+MimeType=x-scheme-handler/mailto;
+StartupWMClass=vexel-mail
+Keywords=mail;email;imap;exchange;m365;calendar;contacts;vexel;

@@ -1,5 +1,5 @@
 {
-  description = "VEXEL Mail — Lightweight Wayland Mail Client in Rust (IMAP, Exchange 365, On-Prem EWS)";
+  description = "VEXEL Mail — Lightweight Wayland Mail, Calendar & Contacts Client in Rust (IMAP, Exchange 365)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -11,6 +11,19 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      # Reusable Nix package builder for NixOS / Home-Manager / vexel-de integration:
+      #   vexel-mail.lib.mkPackage { inherit pkgs; vexelDeSrc = inputs.vexel-de; }
+      lib.mkPackage = { pkgs, vexelDeSrc }: import ./nix/package.nix { inherit pkgs vexelDeSrc; };
+
+      packages = forAllSystems (pkgs: {
+        desktop-assets = pkgs.runCommand "vexel-mail-desktop-assets" { } ''
+          install -Dm644 ${./assets/vexel-mail.desktop} \
+            $out/share/applications/vexel-mail.desktop
+          install -Dm644 ${./assets/vexel-mail.svg} \
+            $out/share/icons/hicolor/scalable/apps/vexel-mail.svg
+        '';
+      });
+
       devShells = forAllSystems (pkgs:
         let
           runtimeLibs = with pkgs; [
@@ -34,6 +47,8 @@
               pkg-config
               git
               sqlite
+              xdg-utils
+              desktop-file-utils
               inter
               jetbrains-mono
             ] ++ runtimeLibs;
