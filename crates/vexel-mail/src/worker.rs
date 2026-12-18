@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 use vexel_mail_core::{
-    fetch_profile, login_pkce_loopback, poll_device_code, save_token_bundle, start_device_code,
-    AccountConfig, AppConfig, CredentialStore, FolderRole, GraphBackend, ImapBackend, MailStore,
+    delete_token_bundle, fetch_profile, login_pkce_loopback, poll_device_code, save_token_bundle,
+    start_device_code, AccountConfig, AppConfig, CalendarEvent, Contact, CredentialStore,
+    EventResponseStatus, FolderRole, GraphBackend, ImapBackend, MailStore, NewEventDraft,
     OutgoingDraft, ProtocolKind, SecretStorageKind,
 };
 
@@ -54,6 +55,22 @@ pub enum WorkerCmd {
         tenant_id: String,
         client_id: String,
     },
+    SyncCalendarAndContacts,
+    CreateEvent(NewEventDraft),
+    RespondEvent {
+        account_id: String,
+        event_id: String,
+        remote_id: String,
+        status: EventResponseStatus,
+    },
+    SaveContact(Contact),
+    DeleteContact(String),
+    RemoveAccount(String),
+    SaveAccountSettings {
+        account_id: String,
+        name: String,
+        signature: Option<String>,
+    },
     CancelOAuthLogin,
     Shutdown,
 }
@@ -66,6 +83,7 @@ pub enum WorkerEvent {
         fetched: usize,
     },
     MailSent(String),
+    Info(String),
     M365AuthPrompt {
         title: String,
         url: String,
@@ -75,6 +93,7 @@ pub enum WorkerEvent {
         cfg: Box<AccountConfig>,
         summary: String,
     },
+    AccountRemoved(String),
     Error(String),
     StoreChanged,
 }
@@ -283,6 +302,16 @@ fn run_worker_loop(
                         }
                     }
                 }
+                let _ = store.harvest_contacts_from_messages();
+                // Best-effort Graph Calendar & Contacts sync (non-fatal if Entra scopes not yet granted)
+                for acc in &syncable {
+                    if acc.protocol == ProtocolKind::Exchange365 {
+                        if let Ok(gb) = GraphBackend::from_config(acc, &secrets) {
+                            let _ = gb.sync_calendar(&store);
+                            let _ = gb.sync_contacts(&store);
+                        }
+                    }
+                }
                 if !had_err || total_fetched > 0 || total_updated > 0 {
                     emit(WorkerEvent::SyncFinished {
                         summary: format!(
@@ -318,6 +347,7 @@ fn run_worker_loop(
                 };
                 match res {
                     Ok(s) => {
+                        let _ = store.harvest_contacts_from_messages();
                         emit(WorkerEvent::SyncFinished {
                             summary: format!(
                                 "{} aktuell · {} neu, {} aktualisiert",
@@ -660,6 +690,201 @@ fn run_worker_loop(
                         emit(WorkerEvent::Error(format!(
                             "M365 Login fehlgeschlagen: {err}"
                         )));
+                    }
+                }
+            }
+
+            WorkerCmd::SyncCalendarAndContacts => {
+                emit(WorkerEvent::SyncStarted(
+                    "Synchronisiere Kalender & Kontakte...".into(),
+                ));
+                let _ = store.harvest_contacts_from_messages();
+                let mut total_events = 0usize;
+                let mut total_contacts = 0usize;
+                let mut scope_hint = false;
+                for acc in &accounts {
+                    if acc.protocol == ProtocolKind::Exchange365 {
+                        match GraphBackend::from_config(acc, &secrets) {
+                            Ok(gb) => {
+                                match gb.sync_calendar(&store) {
+                                    Ok(n) => total_events += n,
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        if msg.contains("403") || msg.contains("AccessDenied") {
+                                            scope_hint = true;
+                                        }
+                                        warn!(account = %acc.id, error = %err, "Graph calendar sync failed");
+                                    }
+                                }
+                                match gb.sync_contacts(&store) {
+                                    Ok(n) => total_contacts += n,
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        if msg.contains("403") || msg.contains("AccessDenied") {
+                                            scope_hint = true;
+                                        }
+                                        warn!(account = %acc.id, error = %err, "Graph contacts sync failed");
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!(account = %acc.id, error = %err, "Graph auth failed for calendar/contacts");
+                            }
+                        }
+                    }
+                }
+                let summary = if scope_hint {
+                    format!(
+                        "Termine: {total_events} · Kontakte: {total_contacts} (Tipp: Für M365 Kalender/Kontakte Entra-Scopes Calendars.ReadWrite & Contacts.Read vergeben + neu verbinden)"
+                    )
+                } else {
+                    format!(
+                        "Kalender & Kontakte aktuell · {total_events} Termine, {total_contacts} Kontakte"
+                    )
+                };
+                emit(WorkerEvent::SyncFinished {
+                    summary,
+                    fetched: 0,
+                });
+            }
+
+            WorkerCmd::CreateEvent(draft) => {
+                if let Some(acc) = accounts.iter().find(|a| a.id == draft.account_id).cloned() {
+                    if acc.protocol == ProtocolKind::Exchange365 {
+                        emit(WorkerEvent::SyncStarted("Erstelle M365-Termin...".into()));
+                        match GraphBackend::from_config(&acc, &secrets)
+                            .and_then(|gb| gb.create_event(&store, &draft))
+                        {
+                            Ok(ev) => {
+                                emit(WorkerEvent::StoreChanged);
+                                emit(WorkerEvent::Info(format!(
+                                    "Termin '{}' in Exchange 365 erstellt",
+                                    ev.title
+                                )));
+                                continue;
+                            }
+                            Err(err) => {
+                                warn!(account = %acc.id, error = %err, "Graph create_event failed, falling back to local");
+                                emit(WorkerEvent::Error(format!(
+                                    "M365-Terminfehler (lokal gespeichert): {err}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                let local_ev = CalendarEvent {
+                    id: format!("local-evt-{}", uuid::Uuid::new_v4()),
+                    account_id: draft.account_id,
+                    remote_id: String::new(),
+                    title: draft.title.trim().to_string(),
+                    start_at: draft.start_at,
+                    end_at: draft.end_at,
+                    location: draft.location.trim().to_string(),
+                    organizer_name: "Ich".into(),
+                    organizer_email: String::new(),
+                    is_all_day: false,
+                    response_status: EventResponseStatus::Organizer,
+                    body_preview: draft.body,
+                    meeting_url: None,
+                };
+                if let Err(err) = store.upsert_event(&local_ev) {
+                    emit(WorkerEvent::Error(format!("Terminfehler: {err}")));
+                } else {
+                    emit(WorkerEvent::StoreChanged);
+                    emit(WorkerEvent::Info(format!(
+                        "Termin '{}' lokal gespeichert",
+                        local_ev.title
+                    )));
+                }
+            }
+
+            WorkerCmd::RespondEvent {
+                account_id,
+                event_id,
+                remote_id,
+                status,
+            } => {
+                let _ = store.update_event_response(&event_id, status);
+                emit(WorkerEvent::StoreChanged);
+                if !remote_id.is_empty() {
+                    if let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() {
+                        if acc.protocol == ProtocolKind::Exchange365 {
+                            match GraphBackend::from_config(&acc, &secrets)
+                                .and_then(|gb| gb.respond_to_event(&remote_id, status))
+                            {
+                                Ok(()) => emit(WorkerEvent::Info(format!(
+                                    "Antwort gesendet: {}",
+                                    status.label_de()
+                                ))),
+                                Err(err) => {
+                                    emit(WorkerEvent::Error(format!("RSVP fehlgeschlagen: {err}")))
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                emit(WorkerEvent::Info(format!(
+                    "Termin-Status: {}",
+                    status.label_de()
+                )));
+            }
+
+            WorkerCmd::SaveContact(ct) => {
+                if let Err(err) = store.upsert_contact(&ct) {
+                    emit(WorkerEvent::Error(format!("Kontaktfehler: {err}")));
+                } else {
+                    emit(WorkerEvent::StoreChanged);
+                    emit(WorkerEvent::Info(format!(
+                        "Kontakt '{}' gespeichert",
+                        ct.display_name
+                    )));
+                }
+            }
+
+            WorkerCmd::DeleteContact(id) => {
+                if let Err(err) = store.delete_contact(&id) {
+                    emit(WorkerEvent::Error(format!(
+                        "Kontakt löschen fehlgeschlagen: {err}"
+                    )));
+                } else {
+                    emit(WorkerEvent::StoreChanged);
+                    emit(WorkerEvent::Info("Kontakt entfernt".into()));
+                }
+            }
+
+            WorkerCmd::RemoveAccount(account_id) => {
+                let mut app_cfg = AppConfig::load_or_default();
+                app_cfg.remove_account_config(&account_id);
+                let _ = app_cfg.save_default();
+                secrets.delete_password(&account_id);
+                delete_token_bundle(&secrets, &account_id);
+                let _ = store.remove_account(&account_id);
+                accounts.retain(|a| a.id != account_id);
+                emit(WorkerEvent::AccountRemoved(account_id));
+            }
+
+            WorkerCmd::SaveAccountSettings {
+                account_id,
+                name,
+                signature,
+            } => {
+                let mut app_cfg = AppConfig::load_or_default();
+                if let Some(acc) = app_cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+                    if !name.trim().is_empty() {
+                        acc.name = name.trim().to_string();
+                    }
+                    acc.signature = signature.filter(|s| !s.trim().is_empty());
+                    let updated = acc.clone();
+                    if let Err(err) = app_cfg.save_default() {
+                        emit(WorkerEvent::Error(format!("Config-Fehler: {err}")));
+                    } else {
+                        let _ = store.upsert_account(&updated.to_account());
+                        if let Some(local) = accounts.iter_mut().find(|a| a.id == account_id) {
+                            *local = updated;
+                        }
+                        emit(WorkerEvent::StoreChanged);
+                        emit(WorkerEvent::Info("Kontoeinstellungen gespeichert".into()));
                     }
                 }
             }
