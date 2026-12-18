@@ -621,6 +621,9 @@ struct MailApp {
     messages: Vec<(Message, usize)>,
     selected_id: Option<String>,
     selected_message: Option<Message>,
+    /// List index of the selection when it was last seen in `messages`; used to pick the
+    /// neighbour after the selected mail left the list (deleted, archived, filtered out).
+    selected_idx: usize,
     events: Vec<CalendarEvent>,
     selected_event_id: Option<String>,
     cal_year: i32,
@@ -662,6 +665,14 @@ struct MailApp {
 }
 
 impl MailApp {
+    fn any_modal_open(&self) -> bool {
+        self.compose.open
+            || self.account_modal.open
+            || self.move_modal.open
+            || self.event_modal.open
+            || self.contact_modal.open
+    }
+
     fn set_status(&mut self, msg: impl Into<String>) {
         self.status_msg = msg.into();
         self.status_until = Some(Instant::now() + Duration::from_secs(5));
@@ -674,23 +685,55 @@ impl MailApp {
         self.account_unread = self.store.account_unread_counts().unwrap_or_default();
         self.folders = self.store.list_folders().unwrap_or_default();
         self.counts = self.store.counts().unwrap_or_default();
+        if let Some(idx) = self.selected_list_position() {
+            self.selected_idx = idx;
+        }
         self.messages = self
             .store
             .query_message_headers(&self.selection, self.filter, self.search_input.text())
             .unwrap_or_default();
 
-        let still_exists = self
-            .selected_id
-            .as_deref()
-            .is_some_and(|id| self.messages.iter().any(|(m, _)| m.id == id));
-        if !still_exists {
-            self.selected_id = self.messages.first().map(|(m, _)| m.id.clone());
-            self.reader_scroll = 0.0;
-        }
-        self.selected_message = self
+        let had_selection = self.selected_id.is_some();
+        let fresh = self
             .selected_id
             .as_deref()
             .and_then(|id| self.store.get_message(id).ok().flatten());
+        match self.selected_list_position() {
+            Some(idx) => {
+                self.selected_idx = idx;
+                self.selected_message = fresh;
+            }
+            None => {
+                // The selected mail left the list. If it still sits in the same folder it was
+                // merely filtered out (e.g. read under the "Ungelesen" filter by a background
+                // sync): keep showing it instead of silently switching the reader to another
+                // mail. Otherwise (deleted, archived, moved) select its neighbour, not the top.
+                let gone = match (&fresh, &self.selected_message) {
+                    (Some(new), Some(old)) => new.folder_id != old.folder_id,
+                    _ => true,
+                };
+                if !gone && self.search_input.text().is_empty() {
+                    self.selected_message = fresh;
+                } else {
+                    // Search narrowed the list: start at its top; a removed mail: neighbour.
+                    let idx = if gone { self.selected_idx } else { 0 }
+                        .min(self.messages.len().saturating_sub(1));
+                    self.selected_id = self.messages.get(idx).map(|(m, _)| m.id.clone());
+                    self.selected_idx = idx;
+                    self.reader_scroll = 0.0;
+                    self.quick_reply_input.clear();
+                    self.selected_message = self
+                        .selected_id
+                        .as_deref()
+                        .and_then(|id| self.store.get_message(id).ok().flatten());
+                    if had_selection && gone {
+                        // Moving on to the neighbour after delete/archive reads it, like a
+                        // click would; the initial auto-selection on a view switch does not.
+                        self.mark_selected_read();
+                    }
+                }
+            }
+        }
 
         let search_q = self.search_input.text();
         self.events = self
@@ -784,6 +827,7 @@ impl MailApp {
                     self.account_modal.error_msg = None;
                     self.focus = FocusTarget::None;
                     self.selection = FolderSelection::AccountInbox(cfg.id);
+                    self.reset_selection();
                     self.reload_from_store();
                     self.set_status(summary);
                 }
@@ -795,6 +839,7 @@ impl MailApp {
                         self.account_modal.manage_signature.clear();
                     }
                     self.selection = FolderSelection::UnifiedInbox;
+                    self.reset_selection();
                     self.reload_from_store();
                     self.set_status(format!("Konto '{acc_id}' entfernt"));
                 }
@@ -831,12 +876,45 @@ impl MailApp {
             .unwrap_or_else(|| "INBOX".into())
     }
 
+    /// Forget the current selection on an explicit view change (folder, filter, account) so
+    /// the reload shows the first mail of the new list.
+    fn reset_selection(&mut self) {
+        self.selected_id = None;
+        self.selected_message = None;
+        self.selected_idx = 0;
+        self.quick_reply_input.clear();
+    }
+
+    fn selected_list_position(&self) -> Option<usize> {
+        let id = self.selected_id.as_deref()?;
+        self.messages.iter().position(|(m, _)| m.id == id)
+    }
+
     fn select_message_by_id(&mut self, id: String) {
         if self.selected_id.as_deref() == Some(id.as_str()) {
             return;
         }
         self.reader_scroll = 0.0;
+        // A half-typed quick reply belongs to the previous mail; never send it to this one.
+        self.quick_reply_input.clear();
+        if self.focus == FocusTarget::QuickReply {
+            self.focus = FocusTarget::None;
+        }
+        self.selected_id = Some(id);
+        if let Some(idx) = self.selected_list_position() {
+            self.selected_idx = idx;
+        }
+        self.mark_selected_read();
+        let id = self.selected_id.clone().unwrap_or_default();
+        self.selected_message = self.store.get_message(&id).ok().flatten();
+        self.dirty = true;
+    }
 
+    /// Marks the selected mail read locally (in memory + store) and on the server.
+    fn mark_selected_read(&mut self) {
+        let Some(id) = self.selected_id.clone() else {
+            return;
+        };
         // Instant in-memory read state update (no full-list SQLite reload!)
         let mut imap_mark_read = None;
         if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == id) {
@@ -844,6 +922,9 @@ impl MailApp {
                 hdr.unread = false;
                 if hdr.folder_role == FolderRole::Inbox {
                     self.counts.unread_inbox = self.counts.unread_inbox.saturating_sub(1);
+                    if let Some(n) = self.account_unread.get_mut(&hdr.account_id) {
+                        *n = n.saturating_sub(1);
+                    }
                 }
                 let _ = self.store.set_unread(&id, false);
                 if matches!(
@@ -867,22 +948,22 @@ impl MailApp {
                 read: true,
             });
         }
-
-        self.selected_id = Some(id.clone());
-        self.selected_message = self.store.get_message(&id).ok().flatten();
-        self.dirty = true;
+        if let Some(msg) = self.selected_message.as_mut().filter(|m| m.id == id) {
+            msg.unread = false;
+        }
     }
 
     fn step_selection(&mut self, delta: isize) {
         if self.messages.is_empty() {
             return;
         }
-        let cur = self
-            .selected_id
-            .as_deref()
-            .and_then(|id| self.messages.iter().position(|(m, _)| m.id == id))
-            .unwrap_or(0);
-        let next = (cur as isize + delta).clamp(0, (self.messages.len() - 1) as isize) as usize;
+        let next = match self.selected_list_position() {
+            Some(cur) => cur as isize + delta,
+            // Selection was filtered out of the list: continue from where it used to be.
+            None if delta > 0 => self.selected_idx as isize,
+            None => self.selected_idx as isize + delta,
+        };
+        let next = next.clamp(0, (self.messages.len() - 1) as isize) as usize;
         let id = self.messages[next].0.id.clone();
         self.select_message_by_id(id);
         self.ensure_list_index_visible(next);
@@ -1311,8 +1392,10 @@ impl MailApp {
         self.worker.send(WorkerCmd::SaveContact(ct));
     }
 
-    fn move_selected_to_folder(&mut self, target_folder_id: &str) {
-        let Some(msg) = self.selected_message().cloned() else {
+    fn move_message_to_folder(&mut self, message_id: &str, target_folder_id: &str) {
+        // Move exactly the mail the dialog was opened for, even if a background sync changed
+        // the selection meanwhile.
+        let Some(msg) = self.store.get_message(message_id).ok().flatten() else {
             return;
         };
         let from_remote = self.folder_remote_name(&msg.folder_id);
@@ -1362,6 +1445,19 @@ impl MailApp {
             .folder_by_role(&msg.account_id, target_role)
             .ok()
             .flatten();
+        let Some(dest_folder) = dest.as_ref() else {
+            let what = match target_role {
+                FolderRole::Trash => "Papierkorb",
+                FolderRole::Archive => "Archiv",
+                _ => "Zielordner",
+            };
+            self.set_status(format!("Kein {what}-Ordner für dieses Konto gefunden"));
+            return;
+        };
+        if dest_folder.id == msg.folder_id {
+            self.set_status(format!("Bereits in {}", dest_folder.name));
+            return;
+        }
 
         if self
             .store
@@ -1393,6 +1489,7 @@ impl MailApp {
 
     fn handle_hit(&mut self, hit: UiHit) {
         match hit {
+            UiHit::ModalBackdrop => {}
             UiHit::SetMode(m) => {
                 self.mode = m;
                 self.focus = FocusTarget::None;
@@ -1481,11 +1578,13 @@ impl MailApp {
                 self.list_scroll = 0.0;
                 self.reader_scroll = 0.0;
                 self.focus = FocusTarget::None;
+                self.reset_selection();
                 self.reload_from_store();
             }
             UiHit::SetFilter(flt) => {
                 self.filter = flt;
                 self.list_scroll = 0.0;
+                self.reset_selection();
                 self.reload_from_store();
             }
             UiHit::SelectMessage(id) => {
@@ -1509,7 +1608,8 @@ impl MailApp {
             }
             UiHit::MoveToFolder(folder_id) => {
                 self.move_modal.open = false;
-                self.move_selected_to_folder(&folder_id);
+                let message_id = self.move_modal.message_id.clone();
+                self.move_message_to_folder(&message_id, &folder_id);
             }
             UiHit::FlagBtn => {
                 if let Some(msg) = self.selected_message().cloned() {
@@ -2521,7 +2621,19 @@ impl MailApp {
             return;
         }
 
-        // Global power-user shortcuts when no text input is focused
+        // Global power-user shortcuts when no text input is focused. Single-letter shortcuts
+        // only fire without Ctrl/Alt/Super (Ctrl+C must not open compose, Ctrl+D not delete).
+        let plain = !ctrl && !alt && !self.modifiers.logo;
+        if !plain
+            && !(alt && !ctrl && matches!(keysym, Keysym::_1 | Keysym::_2 | Keysym::_3 | Keysym::t))
+            && !matches!(keysym, Keysym::F5 | Keysym::Down | Keysym::Up)
+        {
+            if ctrl && matches!(keysym, Keysym::f | Keysym::F) {
+                self.focus = FocusTarget::Search;
+                self.dirty = true;
+            }
+            return;
+        }
         match keysym {
             Keysym::_1 if alt => self.handle_hit(UiHit::SetMode(AppMode::Mail)),
             Keysym::_2 if alt => self.handle_hit(UiHit::SetMode(AppMode::Calendar)),
@@ -2768,6 +2880,10 @@ impl KeyboardHandler for MailApp {
         _: u32,
         event: KeyEvent,
     ) {
+        // Whether this key goes to a text field / dialog, decided BEFORE handling it: a
+        // single-letter shortcut that opens compose (c, r, …) must not auto-repeat into the
+        // freshly focused field, and holding `d`/`e` must never delete/archive a mail per repeat.
+        let typing = self.any_modal_open() || self.focus != FocusTarget::None;
         self.handle_key_input(event.keysym, event.utf8.as_deref());
         let is_list_nav = self.focus == FocusTarget::None
             && !self.compose.open
@@ -2790,7 +2906,8 @@ impl KeyboardHandler for MailApp {
         if is_list_nav && !self.modifiers.ctrl && !self.modifiers.alt {
             self.key_repeater.clear();
             self.nav_repeater.on_press(event.keysym);
-        } else if ((!self.modifiers.ctrl && !self.modifiers.alt) || ctrl_nav_repeatable)
+        } else if typing
+            && ((!self.modifiers.ctrl && !self.modifiers.alt) || ctrl_nav_repeatable)
             && is_repeatable_keysym(event.keysym)
         {
             self.nav_repeater.clear();
@@ -3072,6 +3189,7 @@ fn main() {
         messages: Vec::new(),
         selected_id: None,
         selected_message: None,
+        selected_idx: 0,
         events: Vec::new(),
         selected_event_id: None,
         cal_year: today_now.year(),

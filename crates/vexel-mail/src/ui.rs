@@ -160,6 +160,9 @@ pub enum UiHit {
     ContactFieldCompany,
     ContactFieldJobTitle,
     ContactFieldNotes,
+    /// Full-window catcher pushed under every modal so clicks on the scrim never reach the
+    /// (dimmed) UI underneath, e.g. "Löschen" in the reader while composing.
+    ModalBackdrop,
 }
 
 #[derive(Debug, Clone)]
@@ -272,9 +275,17 @@ impl MultiLineBody {
         self.lines.join("\n")
     }
 
+    /// Clamps a (row, col) position to the current text (row in range, col on a char
+    /// boundary): edits that bypass `delete_selection` can leave a stale anchor behind, which
+    /// must never be used to slice the lines.
+    fn clamp_pos(&self, (row, col): (usize, usize)) -> (usize, usize) {
+        let row = row.min(self.lines.len().saturating_sub(1));
+        (row, clamp_char_boundary(&self.lines[row], col))
+    }
+
     pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
-        let anc = self.anchor?;
-        let cur = (self.row, self.col);
+        let anc = self.clamp_pos(self.anchor?);
+        let cur = self.clamp_pos((self.row, self.col));
         if anc == cur {
             None
         } else if anc < cur {
@@ -302,6 +313,8 @@ impl MultiLineBody {
 
     pub fn delete_selection(&mut self) -> bool {
         let Some(((r0, c0), (r1, c1))) = self.selection_range() else {
+            // An empty selection (anchor == cursor) must not survive the following edit.
+            self.anchor = None;
             return false;
         };
         if r0 == r1 {
@@ -2807,6 +2820,8 @@ impl MailRenderer {
         // 6. COMPOSE MODAL OVERLAY
         // ===================================================================
         if compose.open {
+            self.hits
+                .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
             let mw = (540.0 * s).min(w - 32.0 * s);
             let mh = (380.0 * s).min(h - 52.0 * s);
             let mx0 = (w - mw - 18.0 * s).max(16.0 * s);
@@ -3498,6 +3513,8 @@ impl MailRenderer {
         // 7. ADD ACCOUNT MODAL OVERLAY (IMAP / SMTP + EXCHANGE 365)
         // ===================================================================
         if account_modal.open {
+            self.hits
+                .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
             let err_h = if let Some(ref err) = account_modal.error_msg {
                 let measured = text.measure_wrapped_height(
                     err,
@@ -4197,6 +4214,10 @@ impl MailRenderer {
         // ===================================================================
         // 8. MOVE-TO-FOLDER, NEW EVENT & NEW CONTACT MODALS
         // ===================================================================
+        if move_modal.open || event_modal.open || contact_modal.open {
+            self.hits
+                .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
+        }
         if move_modal.open {
             render_move_folder_modal(
                 canvas,
@@ -4760,6 +4781,25 @@ fn draw_rich_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_body_survives_empty_selection_then_backspace() {
+        // Shift+End at the end of the line leaves anchor == cursor; Backspace then shortened
+        // the line below the stale anchor and the next insert panicked in `drain`.
+        let mut body = MultiLineBody::new();
+        body.insert_str("abc");
+        body.move_right(false, true);
+        body.handle_key(vexel_ui::InputKey::BackSpace, None, false, false, false);
+        body.insert_str("x");
+        assert_eq!(body.text(), "abx");
+        assert!(body.selected_text().is_none());
+
+        // A stale anchor beyond the text is clamped instead of slicing out of bounds.
+        body.anchor = Some((5, 99));
+        assert!(body.selected_text().is_none());
+        body.insert_str("y");
+        assert_eq!(body.text(), "abxy");
+    }
     use crate::theme::default_fallback_theme;
     use vexel_mail_core::{seed_demo_data_if_empty, MailStore};
 
