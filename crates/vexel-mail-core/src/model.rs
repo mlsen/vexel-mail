@@ -117,12 +117,62 @@ impl Attachment {
     }
 }
 
-/// Optional calendar invite summary attached to a mail (bridge for future CalendarBackend).
+/// Response state for calendar events & meeting invites.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventResponseStatus {
+    #[default]
+    None,
+    Accepted,
+    Tentative,
+    Declined,
+    Organizer,
+}
+
+impl EventResponseStatus {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Accepted => "accepted",
+            Self::Tentative => "tentative",
+            Self::Declined => "declined",
+            Self::Organizer => "organizer",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "accepted" => Self::Accepted,
+            "tentativelyaccepted" | "tentative" => Self::Tentative,
+            "declined" => Self::Declined,
+            "organizer" => Self::Organizer,
+            _ => Self::None,
+        }
+    }
+
+    pub fn label_de(self) -> &'static str {
+        match self {
+            Self::None => "Offen",
+            Self::Accepted => "Zugesagt",
+            Self::Tentative => "Vorbehalt",
+            Self::Declined => "Abgelehnt",
+            Self::Organizer => "Organisator",
+        }
+    }
+}
+
+/// Optional calendar invite summary attached to a mail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeetingInvite {
     pub title: String,
     pub when_label: String,
     pub location: String,
+    #[serde(default)]
+    pub event_id: Option<String>,
+    #[serde(default)]
+    pub meeting_url: Option<String>,
+    #[serde(default)]
+    pub status: EventResponseStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +240,230 @@ pub struct OutgoingDraft {
     pub subject: String,
     pub body_text: String,
     pub in_reply_to: Option<String>,
+    /// Local filesystem paths of files attached to this outgoing draft.
+    #[serde(default)]
+    pub attachments: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEvent {
+    pub id: String,
+    pub account_id: String,
+    pub remote_id: String,
+    pub title: String,
+    pub start_at: DateTime<Utc>,
+    pub end_at: DateTime<Utc>,
+    pub location: String,
+    pub organizer_name: String,
+    pub organizer_email: String,
+    pub is_all_day: bool,
+    pub response_status: EventResponseStatus,
+    pub body_preview: String,
+    #[serde(default)]
+    pub meeting_url: Option<String>,
+}
+
+impl CalendarEvent {
+    pub fn formatted_day_header(&self) -> String {
+        let local = self.start_at.with_timezone(&Local);
+        let today = Local::now().date_naive();
+        let d = local.date_naive();
+        let diff = d.signed_duration_since(today).num_days();
+        let wday = match local.format("%u").to_string().as_str() {
+            "1" => "Mo",
+            "2" => "Di",
+            "3" => "Mi",
+            "4" => "Do",
+            "5" => "Fr",
+            "6" => "Sa",
+            _ => "So",
+        };
+        let date_s = local.format("%d.%m.%Y");
+        match diff {
+            0 => format!("Heute · {wday}, {date_s}"),
+            1 => format!("Morgen · {wday}, {date_s}"),
+            -1 => format!("Gestern · {wday}, {date_s}"),
+            _ => format!("{wday}, {date_s}"),
+        }
+    }
+
+    pub fn formatted_time_range(&self) -> String {
+        if self.is_all_day {
+            return "Ganztägig".into();
+        }
+        let s = self.start_at.with_timezone(&Local);
+        let e = self.end_at.with_timezone(&Local);
+        format!("{} – {}", s.format("%H:%M"), e.format("%H:%M"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewEventDraft {
+    pub account_id: String,
+    pub title: String,
+    pub start_at: DateTime<Utc>,
+    pub end_at: DateTime<Utc>,
+    pub location: String,
+    pub attendees: Vec<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactSource {
+    Graph,
+    #[default]
+    Local,
+    Harvested,
+}
+
+impl ContactSource {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Graph => "graph",
+            Self::Local => "local",
+            Self::Harvested => "harvested",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "graph" => Self::Graph,
+            "harvested" => Self::Harvested,
+            _ => Self::Local,
+        }
+    }
+
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Graph => "M365",
+            Self::Local => "Lokal",
+            Self::Harvested => "Mail",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contact {
+    pub id: String,
+    pub account_id: String,
+    pub remote_id: String,
+    pub display_name: String,
+    pub email: String,
+    pub phone: String,
+    pub company: String,
+    pub job_title: String,
+    pub notes: String,
+    pub source: ContactSource,
+}
+
+impl Contact {
+    pub fn initials(&self) -> String {
+        let mut chars = self
+            .display_name
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        if chars.is_empty() {
+            chars = self
+                .email
+                .chars()
+                .take(2)
+                .collect::<String>()
+                .to_uppercase();
+        }
+        chars
+    }
+}
+
+/// Parsed `mailto:` URI intent (RFC 6068) for OS desktop integration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailtoIntent {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+}
+
+/// Parses a `mailto:alice@example.com?subject=Hallo&cc=bob@example.com&body=Text` URI.
+pub fn parse_mailto_uri(raw: &str) -> Option<MailtoIntent> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("mailto:") {
+        return None;
+    }
+    let rest = &trimmed["mailto:".len()..];
+    let (addr_part, query_part) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+
+    let mut intent = MailtoIntent::default();
+    let decoded_addr = percent_decode(addr_part);
+    for a in decoded_addr.split([',', ';']) {
+        let s = a.trim();
+        if !s.is_empty() {
+            intent.to.push(s.to_string());
+        }
+    }
+
+    if let Some(q) = query_part {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let val = percent_decode(v);
+            match k.to_ascii_lowercase().as_str() {
+                "to" => {
+                    for a in val.split([',', ';']) {
+                        let s = a.trim();
+                        if !s.is_empty() && !intent.to.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+                            intent.to.push(s.to_string());
+                        }
+                    }
+                }
+                "cc" => {
+                    for a in val.split([',', ';']) {
+                        let s = a.trim();
+                        if !s.is_empty() {
+                            intent.cc.push(s.to_string());
+                        }
+                    }
+                }
+                "subject" => intent.subject = val,
+                "body" => intent.body = val,
+                _ => {}
+            }
+        }
+    }
+    Some(intent)
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

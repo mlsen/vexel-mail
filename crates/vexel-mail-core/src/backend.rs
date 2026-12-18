@@ -2,7 +2,8 @@ use chrono::{Duration, Utc};
 
 use crate::error::Result;
 use crate::model::{
-    Account, Attachment, Folder, FolderRole, MeetingInvite, Message, OutgoingDraft, ProtocolKind,
+    Account, Attachment, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder,
+    FolderRole, MeetingInvite, Message, OutgoingDraft, ProtocolKind,
 };
 use crate::store::MailStore;
 
@@ -168,6 +169,9 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 title: "Architektur-Review Q1 · Teams Meeting".into(),
                 when_label: "Do, 20. Dez · 10:00 – 10:45 CET".into(),
                 location: "Raum B2 / Online".into(),
+                event_id: Some("evt-demo-1".into()),
+                meeting_url: Some("https://teams.microsoft.com/l/meetup-join/demo".into()),
+                status: EventResponseStatus::None,
             }),
         },
         Message {
@@ -308,6 +312,89 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
 
     for msg in &messages {
         store.upsert_message(msg)?;
+    }
+
+    // Seed demo calendar events
+    let demo_events = [
+        CalendarEvent {
+            id: "evt-demo-1".into(),
+            account_id: "acc-m365".into(),
+            remote_id: "AAMkEVT1".into(),
+            title: "Architektur-Review Q1 · Teams Meeting".into(),
+            start_at: now + Duration::hours(2),
+            end_at: now + Duration::hours(3),
+            location: "Raum B2 / Microsoft Teams".into(),
+            organizer_name: "Anna Weber".into(),
+            organizer_email: "a.weber@acme-corp.de".into(),
+            is_all_day: false,
+            response_status: EventResponseStatus::Accepted,
+            body_preview: "Agenda: M365 Graph Delta-Sync, Entra ID Scopes & Release Q1.".into(),
+            meeting_url: Some("https://teams.microsoft.com/l/meetup-join/demo".into()),
+        },
+        CalendarEvent {
+            id: "evt-demo-2".into(),
+            account_id: "acc-m365".into(),
+            remote_id: "AAMkEVT2".into(),
+            title: "Sprint Planning & VEXEL DE Sync".into(),
+            start_at: now + Duration::days(1) + Duration::hours(1),
+            end_at: now + Duration::days(1) + Duration::hours(2),
+            location: "Online (Teams)".into(),
+            organizer_name: "Marius Lück".into(),
+            organizer_email: "ml@firma.de".into(),
+            is_all_day: false,
+            response_status: EventResponseStatus::Organizer,
+            body_preview: "Planung der nächsten Meilensteine für vexel-mail und vexel-de.".into(),
+            meeting_url: Some("https://teams.microsoft.com/l/meetup-join/demo-2".into()),
+        },
+        CalendarEvent {
+            id: "evt-demo-3".into(),
+            account_id: "acc-imap".into(),
+            remote_id: "LOCAL-EVT-3".into(),
+            title: "Kaffee mit Lukas (NixOS Flake)".into(),
+            start_at: now + Duration::days(3) + Duration::hours(4),
+            end_at: now + Duration::days(3) + Duration::hours(5),
+            location: "Rösterei Mitte".into(),
+            organizer_name: "Lukas Hartmann".into(),
+            organizer_email: "lukas@mailbox.org".into(),
+            is_all_day: false,
+            response_status: EventResponseStatus::Tentative,
+            body_preview: "Home-Manager Modul & Wayland Desktop-Integration besprechen.".into(),
+            meeting_url: None,
+        },
+    ];
+    for ev in &demo_events {
+        store.upsert_event(ev)?;
+    }
+
+    // Seed demo contacts
+    let demo_contacts = [
+        Contact {
+            id: "ct-demo-1".into(),
+            account_id: "acc-m365".into(),
+            remote_id: "AAMkCT1".into(),
+            display_name: "Anna Weber".into(),
+            email: "a.weber@acme-corp.de".into(),
+            phone: "+49 30 555 0192".into(),
+            company: "ACME Corp GmbH".into(),
+            job_title: "Principal Architect".into(),
+            notes: "Exchange 365 & Cloud-Migration".into(),
+            source: ContactSource::Graph,
+        },
+        Contact {
+            id: "ct-demo-2".into(),
+            account_id: "acc-imap".into(),
+            remote_id: "LOCAL-CT2".into(),
+            display_name: "Lukas Hartmann".into(),
+            email: "lukas@mailbox.org".into(),
+            phone: "+49 170 555 4210".into(),
+            company: "Open Source".into(),
+            job_title: "Systems Engineer".into(),
+            notes: "NixOS & Wayland".into(),
+            source: ContactSource::Local,
+        },
+    ];
+    for ct in &demo_contacts {
+        store.upsert_contact(ct)?;
     }
 
     Ok(true)

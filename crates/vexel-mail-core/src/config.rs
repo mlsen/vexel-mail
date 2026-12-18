@@ -40,6 +40,8 @@ pub struct AccountConfig {
     pub tenant_id: Option<String>,
     #[serde(default)]
     pub client_id: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
 }
 
 impl AccountConfig {
@@ -78,6 +80,7 @@ impl AccountConfig {
             smtp_tls: Some(smtp_tls),
             tenant_id: None,
             client_id: None,
+            signature: None,
         }
     }
 
@@ -109,6 +112,7 @@ impl AccountConfig {
                 tenant
             }),
             client_id: Some(client_id.into()),
+            signature: None,
         }
     }
 

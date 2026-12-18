@@ -8,7 +8,7 @@ use std::time::Duration;
 use imap::extensions::idle::WaitOutcome;
 use imap::types::{Flag, NameAttribute};
 use lettre::message::header::ContentType;
-use lettre::message::{Mailbox, MultiPart};
+use lettre::message::{Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message as LettreMessage, SmtpTransport, Transport};
 use native_tls::{TlsConnector, TlsStream};
@@ -309,7 +309,7 @@ impl ImapBackend {
                     unread,
                     flagged,
                     attachments: saved_attachments,
-                    invite: None,
+                    invite: parsed.invite,
                 };
                 store.upsert_message(&msg)?;
                 summary.fetched += 1;
@@ -426,23 +426,57 @@ impl ImapBackend {
             }
         }
 
-        let email = if has_markdown_formatting(&draft.body_text) {
-            let html = markdown_to_email_html(&draft.body_text);
-            builder
-                .multipart(MultiPart::alternative_plain_html(
+        let email = if draft.attachments.is_empty() {
+            if has_markdown_formatting(&draft.body_text) {
+                let html = markdown_to_email_html(&draft.body_text);
+                builder
+                    .multipart(MultiPart::alternative_plain_html(
+                        draft.body_text.clone(),
+                        html,
+                    ))
+                    .map_err(|e| {
+                        CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
+                    })?
+            } else {
+                builder
+                    .header(ContentType::TEXT_PLAIN)
+                    .body(draft.body_text.clone())
+                    .map_err(|e| {
+                        CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
+                    })?
+            }
+        } else {
+            let mut mixed = if has_markdown_formatting(&draft.body_text) {
+                let html = markdown_to_email_html(&draft.body_text);
+                MultiPart::mixed().multipart(MultiPart::alternative_plain_html(
                     draft.body_text.clone(),
                     html,
                 ))
-                .map_err(|e| {
-                    CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
-                })?
-        } else {
-            builder
-                .header(ContentType::TEXT_PLAIN)
-                .body(draft.body_text.clone())
-                .map_err(|e| {
-                    CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
-                })?
+            } else {
+                MultiPart::mixed().singlepart(SinglePart::plain(draft.body_text.clone()))
+            };
+            for path_str in &draft.attachments {
+                let p = Path::new(path_str);
+                let data = fs::read(p).map_err(|e| {
+                    CoreError::Backend(format!(
+                        "Anhang '{path_str}' konnte nicht gelesen werden: {e}"
+                    ))
+                })?;
+                let fname = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(sanitize_filename)
+                    .unwrap_or_else(|| "anhang.bin".into());
+                let ct_str = guess_mime_from_filename(&fname);
+                let ct = ContentType::parse(ct_str)
+                    .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
+                mixed = mixed.singlepart(LettreAttachment::new(fname).body(data, ct));
+            }
+            builder.multipart(mixed).map_err(|e| {
+                CoreError::Backend(format!(
+                    "E-Mail mit Anhang konnte nicht erstellt werden: {e}"
+                ))
+            })?
         };
 
         let raw_rfc822 = email.formatted();
@@ -568,6 +602,29 @@ impl ImapBackend {
                 }
             }
         }
+    }
+}
+
+fn guess_mime_from_filename(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "ics" => "text/calendar",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
     }
 }
 

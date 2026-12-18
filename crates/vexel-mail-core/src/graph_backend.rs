@@ -3,7 +3,7 @@ use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::{debug, info, warn};
@@ -13,8 +13,11 @@ use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
 use crate::graph_auth::{ensure_valid_access_token, https_agent};
 use crate::mime::{html_to_reader_text, sanitize_filename};
-use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, ProtocolKind};
-use crate::rich_html::{has_markdown_formatting, markdown_to_email_html};
+use crate::model::{
+    Attachment, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder, FolderRole,
+    MeetingInvite, Message, NewEventDraft, OutgoingDraft, ProtocolKind,
+};
+use crate::rich_html::{has_markdown_formatting, markdown_to_email_html, parse_ics_invite};
 use crate::secrets::CredentialStore;
 use crate::store::MailStore;
 
@@ -456,9 +459,13 @@ impl GraphBackend {
             .is_some_and(|f| f.flag_status.eq_ignore_ascii_case("flagged"));
 
         let mut attachments = Vec::new();
+        let mut invite: Option<MeetingInvite> = None;
         if gm.has_attachments.unwrap_or(false) {
-            if let Ok(atts) = self.fetch_and_cache_attachments(&gm.id, &msg_id, attachments_dir) {
+            if let Ok((atts, parsed_inv)) =
+                self.fetch_and_cache_attachments(&gm.id, &msg_id, attachments_dir)
+            {
                 attachments = atts;
+                invite = parsed_inv;
             }
         }
 
@@ -484,7 +491,7 @@ impl GraphBackend {
             unread,
             flagged,
             attachments,
-            invite: None,
+            invite,
         };
         store.upsert_message(&msg)
     }
@@ -494,10 +501,11 @@ impl GraphBackend {
         remote_msg_id: &str,
         local_msg_id: &str,
         attachments_dir: &Path,
-    ) -> Result<Vec<Attachment>> {
+    ) -> Result<(Vec<Attachment>, Option<MeetingInvite>)> {
         let url = format!("{GRAPH_BASE}/me/messages/{remote_msg_id}/attachments");
         let resp: AttachmentsResponse = graph_get_json(&url, &self.access_token)?;
         let mut out = Vec::new();
+        let mut invite: Option<MeetingInvite> = None;
         let dir = attachments_dir.join(sanitize_filename(local_msg_id));
 
         for (idx, ga) in resp.value.into_iter().enumerate() {
@@ -519,6 +527,14 @@ impl GraphBackend {
             if let Some(b64) = ga.content_bytes {
                 if let Ok(bytes) = BASE64_STD.decode(b64.trim()) {
                     size_bytes = bytes.len() as u64;
+                    if invite.is_none()
+                        && (mime_type.eq_ignore_ascii_case("text/calendar")
+                            || filename.to_ascii_lowercase().ends_with(".ics"))
+                    {
+                        if let Ok(ics_str) = std::str::from_utf8(&bytes) {
+                            invite = parse_ics_invite(ics_str);
+                        }
+                    }
                     let _ = fs::create_dir_all(&dir);
                     let target = dir.join(&filename);
                     if fs::write(&target, &bytes).is_ok() {
@@ -539,7 +555,7 @@ impl GraphBackend {
                 local_path,
             });
         }
-        Ok(out)
+        Ok((out, invite))
     }
 
     pub fn set_read_remote(&self, remote_id: &str, read: bool) -> Result<()> {
@@ -587,23 +603,383 @@ impl GraphBackend {
             ("Text", draft.body_text.clone())
         };
 
-        let payload = json!({
-            "message": {
-                "subject": draft.subject.trim(),
-                "body": {
-                    "contentType": content_type,
-                    "content": content
-                },
-                "toRecipients": to_recipients,
-                "ccRecipients": cc_recipients
+        let mut graph_attachments: Vec<serde_json::Value> = Vec::new();
+        for path_str in &draft.attachments {
+            let p = Path::new(path_str);
+            let bytes = fs::read(p).map_err(|e| {
+                CoreError::Backend(format!(
+                    "Anhang '{path_str}' konnte nicht gelesen werden: {e}"
+                ))
+            })?;
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(sanitize_filename)
+                .unwrap_or_else(|| "anhang.bin".into());
+            graph_attachments.push(json!({
+                "@odata.type": "#microsoft.graph.fileAttachment",
+                "name": fname,
+                "contentBytes": BASE64_STD.encode(&bytes)
+            }));
+        }
+
+        let mut msg_obj = json!({
+            "subject": draft.subject.trim(),
+            "body": {
+                "contentType": content_type,
+                "content": content
             },
+            "toRecipients": to_recipients,
+            "ccRecipients": cc_recipients
+        });
+        if !graph_attachments.is_empty() {
+            msg_obj["attachments"] = serde_json::Value::Array(graph_attachments);
+        }
+
+        let payload = json!({
+            "message": msg_obj,
             "saveToSentItems": true
         });
 
         let url = format!("{GRAPH_BASE}/me/sendMail");
         graph_post_json(&url, &self.access_token, &payload)?;
-        info!(account = %self.cfg.id, to = ?draft.to, "Exchange 365 Graph mail sent");
+        info!(account = %self.cfg.id, to = ?draft.to, attachments = draft.attachments.len(), "Exchange 365 Graph mail sent");
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Microsoft Graph Calendar & Contacts
+    // -----------------------------------------------------------------------
+
+    /// Synchronizes calendar events for the window `[now - 14d, now + 60d]` into SQLite.
+    pub fn sync_calendar(&self, store: &MailStore) -> Result<usize> {
+        let start = (Utc::now() - Duration::days(14))
+            .format("%Y-%m-%dT00:00:00Z")
+            .to_string();
+        let end = (Utc::now() + Duration::days(60))
+            .format("%Y-%m-%dT23:59:59Z")
+            .to_string();
+        let url = format!(
+            "{GRAPH_BASE}/me/calendarView?startDateTime={start}&endDateTime={end}&$top=120&$orderby=start/dateTime&$select=id,subject,start,end,location,organizer,isAllDay,responseStatus,bodyPreview,onlineMeeting,onlineMeetingUrl"
+        );
+        let resp: GraphEventsResponse = graph_get_json_utc(&url, &self.access_token)?;
+        let mut count = 0usize;
+        for ge in resp.value {
+            let start_at = ge
+                .start
+                .as_ref()
+                .and_then(|d| parse_graph_datetime(&d.date_time))
+                .unwrap_or_else(Utc::now);
+            let end_at = ge
+                .end
+                .as_ref()
+                .and_then(|d| parse_graph_datetime(&d.date_time))
+                .unwrap_or_else(|| start_at + Duration::hours(1));
+            let (org_name, org_email) = ge
+                .organizer
+                .and_then(|o| o.email_address)
+                .map(|ea| {
+                    let email = ea.address.unwrap_or_default();
+                    let name = ea
+                        .name
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| email.clone());
+                    (name, email)
+                })
+                .unwrap_or_default();
+            let meeting_url = ge
+                .online_meeting
+                .and_then(|m| m.join_url)
+                .or(ge.online_meeting_url)
+                .filter(|u| !u.trim().is_empty());
+            let status = ge
+                .response_status
+                .and_then(|r| r.response)
+                .map(|s| EventResponseStatus::from_db_str(&s))
+                .unwrap_or(EventResponseStatus::None);
+            let ev = CalendarEvent {
+                id: graph_event_id(&self.cfg.id, &ge.id),
+                account_id: self.cfg.id.clone(),
+                remote_id: ge.id,
+                title: ge
+                    .subject
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "(Ohne Titel)".into()),
+                start_at,
+                end_at,
+                location: ge.location.and_then(|l| l.display_name).unwrap_or_default(),
+                organizer_name: org_name,
+                organizer_email: org_email,
+                is_all_day: ge.is_all_day.unwrap_or(false),
+                response_status: status,
+                body_preview: ge.body_preview.unwrap_or_default(),
+                meeting_url,
+            };
+            store.upsert_event(&ev)?;
+            count += 1;
+        }
+        info!(account = %self.cfg.id, events = count, "synced Graph calendar events");
+        Ok(count)
+    }
+
+    pub fn create_event(&self, store: &MailStore, draft: &NewEventDraft) -> Result<CalendarEvent> {
+        let attendees: Vec<serde_json::Value> = draft
+            .attendees
+            .iter()
+            .map(|addr| {
+                json!({
+                    "emailAddress": { "address": addr },
+                    "type": "required"
+                })
+            })
+            .collect();
+        let payload = json!({
+            "subject": draft.title.trim(),
+            "body": { "contentType": "Text", "content": draft.body },
+            "start": { "dateTime": draft.start_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" },
+            "end": { "dateTime": draft.end_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" },
+            "location": { "displayName": draft.location.trim() },
+            "attendees": attendees
+        });
+        let url = format!("{GRAPH_BASE}/me/events");
+        let created: GraphEventItem =
+            graph_post_json_returning(&url, &self.access_token, &payload)?;
+        let ev = CalendarEvent {
+            id: graph_event_id(&self.cfg.id, &created.id),
+            account_id: self.cfg.id.clone(),
+            remote_id: created.id,
+            title: draft.title.trim().to_string(),
+            start_at: draft.start_at,
+            end_at: draft.end_at,
+            location: draft.location.trim().to_string(),
+            organizer_name: self.cfg.name.clone(),
+            organizer_email: self.cfg.email.clone(),
+            is_all_day: false,
+            response_status: EventResponseStatus::Organizer,
+            body_preview: draft.body.clone(),
+            meeting_url: created.online_meeting.and_then(|m| m.join_url),
+        };
+        store.upsert_event(&ev)?;
+        Ok(ev)
+    }
+
+    pub fn respond_to_event(
+        &self,
+        remote_event_id: &str,
+        status: EventResponseStatus,
+    ) -> Result<()> {
+        let action = match status {
+            EventResponseStatus::Accepted => "accept",
+            EventResponseStatus::Tentative => "tentativelyAccept",
+            EventResponseStatus::Declined => "decline",
+            _ => return Ok(()),
+        };
+        let url = format!("{GRAPH_BASE}/me/events/{remote_event_id}/{action}");
+        graph_post_json(&url, &self.access_token, &json!({ "sendResponse": true }))
+    }
+
+    /// Synchronizes personal contacts (`GET /me/contacts`) into SQLite.
+    pub fn sync_contacts(&self, store: &MailStore) -> Result<usize> {
+        let url = format!(
+            "{GRAPH_BASE}/me/contacts?$top=200&$select=id,displayName,emailAddresses,mobilePhone,businessPhones,companyName,jobTitle,personalNotes"
+        );
+        let resp: GraphContactsResponse = graph_get_json(&url, &self.access_token)?;
+        let mut count = 0usize;
+        for gc in resp.value {
+            let email = gc
+                .email_addresses
+                .into_iter()
+                .filter_map(|e| e.address)
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or_default();
+            let display_name = gc
+                .display_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| email.clone());
+            if display_name.is_empty() && email.is_empty() {
+                continue;
+            }
+            let phone = gc
+                .mobile_phone
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    gc.business_phones
+                        .into_iter()
+                        .find(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_default();
+            let ct = Contact {
+                id: graph_contact_id(&self.cfg.id, &gc.id),
+                account_id: self.cfg.id.clone(),
+                remote_id: gc.id,
+                display_name,
+                email,
+                phone,
+                company: gc.company_name.unwrap_or_default(),
+                job_title: gc.job_title.unwrap_or_default(),
+                notes: gc.personal_notes.unwrap_or_default(),
+                source: ContactSource::Graph,
+            };
+            store.upsert_contact(&ct)?;
+            count += 1;
+        }
+        info!(account = %self.cfg.id, contacts = count, "synced Graph contacts");
+        Ok(count)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphEventsResponse {
+    #[serde(default)]
+    value: Vec<GraphEventItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphEventItem {
+    id: String,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    start: Option<GraphDateTime>,
+    #[serde(default)]
+    end: Option<GraphDateTime>,
+    #[serde(default)]
+    location: Option<GraphLocation>,
+    #[serde(default)]
+    organizer: Option<GraphRecipient>,
+    #[serde(rename = "isAllDay", default)]
+    is_all_day: Option<bool>,
+    #[serde(rename = "responseStatus", default)]
+    response_status: Option<GraphResponseStatus>,
+    #[serde(rename = "bodyPreview", default)]
+    body_preview: Option<String>,
+    #[serde(rename = "onlineMeeting", default)]
+    online_meeting: Option<GraphOnlineMeeting>,
+    #[serde(rename = "onlineMeetingUrl", default)]
+    online_meeting_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphDateTime {
+    #[serde(rename = "dateTime", default)]
+    date_time: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphLocation {
+    #[serde(rename = "displayName", default)]
+    display_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphResponseStatus {
+    #[serde(default)]
+    response: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphOnlineMeeting {
+    #[serde(rename = "joinUrl", default)]
+    join_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphContactsResponse {
+    #[serde(default)]
+    value: Vec<GraphContactItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphContactItem {
+    id: String,
+    #[serde(rename = "displayName", default)]
+    display_name: Option<String>,
+    #[serde(rename = "emailAddresses", default)]
+    email_addresses: Vec<GraphEmailAddress>,
+    #[serde(rename = "mobilePhone", default)]
+    mobile_phone: Option<String>,
+    #[serde(rename = "businessPhones", default)]
+    business_phones: Vec<String>,
+    #[serde(rename = "companyName", default)]
+    company_name: Option<String>,
+    #[serde(rename = "jobTitle", default)]
+    job_title: Option<String>,
+    #[serde(rename = "personalNotes", default)]
+    personal_notes: Option<String>,
+}
+
+fn parse_graph_datetime(raw: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let clean = raw.split('.').next().unwrap_or(raw).trim_end_matches('Z');
+    NaiveDateTime::parse_from_str(clean, "%Y-%m-%dT%H:%M:%S")
+        .ok()
+        .map(|ndt| DateTime::from_naive_utc_and_offset(ndt, Utc))
+}
+
+fn graph_event_id(account_id: &str, remote_id: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in remote_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{account_id}:ge-{h:016x}")
+}
+
+fn graph_contact_id(account_id: &str, remote_id: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in remote_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{account_id}:gc-{h:016x}")
+}
+
+fn graph_get_json_utc<T: for<'de> Deserialize<'de>>(url: &str, token: &str) -> Result<T> {
+    let resp = https_agent()?
+        .get(url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/json")
+        .set("Prefer", "outlook.timezone=\"UTC\"")
+        .call();
+    match resp {
+        Ok(ok) => ok
+            .into_json()
+            .map_err(|e| CoreError::Backend(format!("Graph JSON-Fehler: {e}"))),
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            Err(CoreError::Backend(format!(
+                "Microsoft Graph HTTP {code}: {}",
+                extract_graph_error(&body)
+            )))
+        }
+        Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
+    }
+}
+
+fn graph_post_json_returning<T: for<'de> Deserialize<'de>>(
+    url: &str,
+    token: &str,
+    body: &serde_json::Value,
+) -> Result<T> {
+    let resp = https_agent()?
+        .post(url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .send_json(body);
+    match resp {
+        Ok(ok) => ok
+            .into_json()
+            .map_err(|e| CoreError::Backend(format!("Graph JSON-Fehler: {e}"))),
+        Err(ureq::Error::Status(code, r)) => {
+            let txt = r.into_string().unwrap_or_default();
+            Err(CoreError::Backend(format!(
+                "Microsoft Graph POST HTTP {code}: {}",
+                extract_graph_error(&txt)
+            )))
+        }
+        Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
     }
 }
 

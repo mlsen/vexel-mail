@@ -1,6 +1,9 @@
 use chrono::{DateTime, TimeZone, Utc};
 use mail_parser::{MessageParser, MimeHeaders};
 
+use crate::model::MeetingInvite;
+use crate::rich_html::parse_ics_invite;
+
 #[derive(Debug, Clone)]
 pub struct ParsedAttachment {
     pub filename: String,
@@ -19,6 +22,7 @@ pub struct ParsedMail {
     pub body_html: Option<String>,
     pub received_at: DateTime<Utc>,
     pub attachments: Vec<ParsedAttachment>,
+    pub invite: Option<MeetingInvite>,
 }
 
 pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
@@ -34,6 +38,7 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
             body_html: None,
             received_at: Utc::now(),
             attachments: vec![],
+            invite: None,
         };
     };
 
@@ -90,6 +95,7 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
     let snippet = make_snippet(&body_text);
 
     let mut attachments = Vec::new();
+    let mut invite: Option<MeetingInvite> = None;
     for (idx, part) in parsed.attachments().enumerate() {
         let filename = part
             .attachment_name()
@@ -103,10 +109,19 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
                 None => ct.c_type.to_string(),
             })
             .unwrap_or_else(|| "application/octet-stream".into());
+        let data = part.contents().to_vec();
+        if invite.is_none()
+            && (mime_type.eq_ignore_ascii_case("text/calendar")
+                || filename.to_ascii_lowercase().ends_with(".ics"))
+        {
+            if let Ok(ics_str) = std::str::from_utf8(&data) {
+                invite = parse_ics_invite(ics_str);
+            }
+        }
         attachments.push(ParsedAttachment {
             filename,
             mime_type,
-            data: part.contents().to_vec(),
+            data,
         });
     }
 
@@ -120,6 +135,7 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         body_html,
         received_at,
         attachments,
+        invite,
     }
 }
 

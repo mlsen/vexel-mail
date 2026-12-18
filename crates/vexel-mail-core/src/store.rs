@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Account, Attachment, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,
-    MeetingInvite, Message, OutgoingDraft, ProtocolKind,
+    Account, Attachment, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder,
+    FolderRole, FolderSelection, ListFilter, MailboxCounts, MeetingInvite, Message, OutgoingDraft,
+    ProtocolKind,
 };
 
 pub const DEMO_ACCOUNT_IDS: &[&str] = &["acc-m365", "acc-imap", "acc-ews"];
@@ -112,6 +113,41 @@ impl MailStore {
                 delta_link TEXT NOT NULL,
                 PRIMARY KEY (account_id, folder_id)
             );
+
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                remote_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                start_at TEXT NOT NULL,
+                end_at TEXT NOT NULL,
+                location TEXT NOT NULL DEFAULT '',
+                organizer_name TEXT NOT NULL DEFAULT '',
+                organizer_email TEXT NOT NULL DEFAULT '',
+                is_all_day INTEGER NOT NULL DEFAULT 0,
+                response_status TEXT NOT NULL DEFAULT 'none',
+                body_preview TEXT NOT NULL DEFAULT '',
+                meeting_url TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_events_start
+                ON events(start_at ASC);
+
+            CREATE TABLE IF NOT EXISTS contacts (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                remote_id TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                phone TEXT NOT NULL DEFAULT '',
+                company TEXT NOT NULL DEFAULT '',
+                job_title TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'local'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_contacts_email
+                ON contacts(email COLLATE NOCASE);
             "#,
         )?;
 
@@ -896,6 +932,306 @@ impl MailStore {
         Ok(())
     }
 
+    pub fn move_message_to_folder(&self, message_id: &str, target_folder_id: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
+            params![target_folder_id, message_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(message_id.into()));
+        }
+        Ok(())
+    }
+
+    pub fn account_unread_counts(&self) -> Result<HashMap<String, usize>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT m.account_id, COUNT(*)
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            WHERE f.role = 'inbox' AND m.unread = 1
+            GROUP BY m.account_id
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as usize,
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (acc_id, cnt) = r?;
+            out.insert(acc_id, cnt);
+        }
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // Calendar Events
+    // -----------------------------------------------------------------------
+
+    pub fn upsert_event(&self, ev: &CalendarEvent) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO events (
+                id, account_id, remote_id, title, start_at, end_at, location,
+                organizer_name, organizer_email, is_all_day, response_status,
+                body_preview, meeting_url
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(id) DO UPDATE SET
+                remote_id = excluded.remote_id,
+                title = excluded.title,
+                start_at = excluded.start_at,
+                end_at = excluded.end_at,
+                location = excluded.location,
+                organizer_name = excluded.organizer_name,
+                organizer_email = excluded.organizer_email,
+                is_all_day = excluded.is_all_day,
+                response_status = excluded.response_status,
+                body_preview = excluded.body_preview,
+                meeting_url = excluded.meeting_url
+            "#,
+            params![
+                ev.id,
+                ev.account_id,
+                ev.remote_id,
+                ev.title,
+                ev.start_at.to_rfc3339(),
+                ev.end_at.to_rfc3339(),
+                ev.location,
+                ev.organizer_name,
+                ev.organizer_email,
+                i32::from(ev.is_all_day),
+                ev.response_status.as_db_str(),
+                ev.body_preview,
+                ev.meeting_url,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_events(&self, search: &str) -> Result<Vec<CalendarEvent>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, account_id, remote_id, title, start_at, end_at, location,
+                   organizer_name, organizer_email, is_all_day, response_status,
+                   body_preview, meeting_url
+            FROM events
+            ORDER BY start_at ASC
+            LIMIT 300
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let start_s: String = row.get(4)?;
+            let end_s: String = row.get(5)?;
+            let status_s: String = row.get(10)?;
+            Ok(CalendarEvent {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                remote_id: row.get(2)?,
+                title: row.get(3)?,
+                start_at: DateTime::parse_from_rfc3339(&start_s)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                end_at: DateTime::parse_from_rfc3339(&end_s)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                location: row.get(6)?,
+                organizer_name: row.get(7)?,
+                organizer_email: row.get(8)?,
+                is_all_day: row.get::<_, i32>(9)? != 0,
+                response_status: EventResponseStatus::from_db_str(&status_s),
+                body_preview: row.get(11)?,
+                meeting_url: row.get(12)?,
+            })
+        })?;
+        let needle = search.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        for r in rows {
+            let ev = r?;
+            if needle.is_empty()
+                || ev.title.to_ascii_lowercase().contains(&needle)
+                || ev.location.to_ascii_lowercase().contains(&needle)
+                || ev.organizer_name.to_ascii_lowercase().contains(&needle)
+                || ev.body_preview.to_ascii_lowercase().contains(&needle)
+            {
+                out.push(ev);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn update_event_response(&self, event_id: &str, status: EventResponseStatus) -> Result<()> {
+        self.conn.execute(
+            "UPDATE events SET response_status = ?1 WHERE id = ?2",
+            params![status.as_db_str(), event_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_event(&self, event_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM events WHERE id = ?1", params![event_id])?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Contacts (Graph + Local + Auto-Harvested from Messages)
+    // -----------------------------------------------------------------------
+
+    pub fn upsert_contact(&self, ct: &Contact) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO contacts (
+                id, account_id, remote_id, display_name, email, phone,
+                company, job_title, notes, source
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(id) DO UPDATE SET
+                remote_id = excluded.remote_id,
+                display_name = excluded.display_name,
+                email = excluded.email,
+                phone = excluded.phone,
+                company = excluded.company,
+                job_title = excluded.job_title,
+                notes = excluded.notes,
+                source = excluded.source
+            "#,
+            params![
+                ct.id,
+                ct.account_id,
+                ct.remote_id,
+                ct.display_name,
+                ct.email,
+                ct.phone,
+                ct.company,
+                ct.job_title,
+                ct.notes,
+                ct.source.as_db_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_contacts(&self, query: &str) -> Result<Vec<Contact>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, account_id, remote_id, display_name, email, phone,
+                   company, job_title, notes, source
+            FROM contacts
+            ORDER BY
+                CASE source WHEN 'graph' THEN 0 WHEN 'local' THEN 1 ELSE 2 END,
+                LOWER(display_name),
+                LOWER(email)
+            LIMIT 400
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let src_s: String = row.get(9)?;
+            Ok(Contact {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                remote_id: row.get(2)?,
+                display_name: row.get(3)?,
+                email: row.get(4)?,
+                phone: row.get(5)?,
+                company: row.get(6)?,
+                job_title: row.get(7)?,
+                notes: row.get(8)?,
+                source: ContactSource::from_db_str(&src_s),
+            })
+        })?;
+        let needle = query.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        for r in rows {
+            let ct = r?;
+            if needle.is_empty()
+                || ct.display_name.to_ascii_lowercase().contains(&needle)
+                || ct.email.to_ascii_lowercase().contains(&needle)
+                || ct.company.to_ascii_lowercase().contains(&needle)
+                || ct.phone.to_ascii_lowercase().contains(&needle)
+            {
+                out.push(ct);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_contact(&self, contact_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM contacts WHERE id = ?1", params![contact_id])?;
+        Ok(())
+    }
+
+    /// Populates `Harvested` contacts from synced mail senders so Contacts & Compose Autocomplete
+    /// work immediately even on IMAP-only accounts or without Graph `Contacts.Read` consent.
+    pub fn harvest_contacts_from_messages(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT DISTINCT account_id, sender_name, sender_email
+            FROM messages
+            WHERE sender_email LIKE '%@%'
+              AND LOWER(sender_email) NOT LIKE 'noreply%'
+              AND LOWER(sender_email) NOT LIKE 'no-reply%'
+              AND LOWER(sender_email) NOT LIKE 'do-not-reply%'
+              AND LOWER(sender_email) NOT LIKE 'donotreply%'
+              AND LOWER(sender_email) NOT LIKE 'mailer-daemon%'
+            ORDER BY received_at DESC
+            LIMIT 200
+            "#,
+        )?;
+        let candidates: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let mut added = 0usize;
+        for (account_id, name, email) in candidates {
+            let clean_email = email.trim().to_ascii_lowercase();
+            if clean_email.is_empty() {
+                continue;
+            }
+            let exists: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM contacts WHERE LOWER(email) = ?1)",
+                    params![clean_email],
+                    |r| r.get::<_, i32>(0),
+                )
+                .unwrap_or(0)
+                != 0;
+            if exists {
+                continue;
+            }
+            let display_name = if name.trim().is_empty() {
+                clean_email
+                    .split('@')
+                    .next()
+                    .unwrap_or(&clean_email)
+                    .to_string()
+            } else {
+                name.trim().to_string()
+            };
+            let id = format!("harvest-{clean_email}");
+            self.upsert_contact(&Contact {
+                id,
+                account_id,
+                remote_id: String::new(),
+                display_name,
+                email: clean_email,
+                phone: String::new(),
+                company: String::new(),
+                job_title: String::new(),
+                notes: "Automatisch aus E-Mails erkannt".into(),
+                source: ContactSource::Harvested,
+            })?;
+            added += 1;
+        }
+        Ok(added)
+    }
+
     pub fn record_sent_draft(&self, draft: &OutgoingDraft) -> Result<Message> {
         let account = self
             .list_accounts()?
@@ -1085,9 +1421,26 @@ mod tests {
                 subject: "Re: Architektur-Review".into(),
                 body_text: "Passt, bis Donnerstag!".into(),
                 in_reply_to: Some("msg-1".into()),
+                attachments: vec![],
             })
             .unwrap();
         assert_eq!(sent.folder_role, FolderRole::Sent);
         assert_eq!(store.counts().unwrap().sent_total, 1);
+
+        // Events & Contacts roundtrip
+        let events = store.list_events("").unwrap();
+        assert_eq!(events.len(), 3);
+        store
+            .update_event_response("evt-demo-1", EventResponseStatus::Tentative)
+            .unwrap();
+        assert_eq!(
+            store.list_events("Architektur").unwrap()[0].response_status,
+            EventResponseStatus::Tentative
+        );
+
+        let harvested = store.harvest_contacts_from_messages().unwrap();
+        assert!(harvested >= 1);
+        let contacts = store.list_contacts("lukas").unwrap();
+        assert!(!contacts.is_empty());
     }
 }

@@ -4,6 +4,8 @@
 //! into clean, lightweight `RichBlock` elements while stripping `<style>`, `<script>`,
 //! hidden preheader spam (`display:none`), and zero-width padding characters.
 
+use crate::model::{EventResponseStatus, MeetingInvite};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RichBlock {
     Heading { level: u8, text: String },
@@ -1015,6 +1017,161 @@ fn push_html_escaped_char(out: &mut String, ch: char) {
     }
 }
 
+/// Counts external HTTP(S) images embedded in an HTML email (skipping 1x1 tracking pixels),
+/// so the reader can show a privacy notice without leaking IP/open tracking.
+pub fn count_external_images(raw_html: &str) -> usize {
+    let html = truncate_utf8(raw_html, MAX_HTML_INPUT_BYTES);
+    let lower = html.to_ascii_lowercase();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while let Some(pos) = lower[i..].find("<img") {
+        let abs = i + pos;
+        let Some(rel_end) = html[abs..].find('>') else {
+            break;
+        };
+        let tag = &html[abs + 4..abs + rel_end];
+        if let Some(src) = extract_attr(tag, "src") {
+            let s = src.trim().to_ascii_lowercase();
+            if (s.starts_with("https://") || s.starts_with("http://"))
+                && !is_tiny_tracking_pixel(tag)
+            {
+                count += 1;
+            }
+        }
+        i = abs + rel_end + 1;
+    }
+    count
+}
+
+fn is_tiny_tracking_pixel(attrs: &str) -> bool {
+    let w = extract_attr(attrs, "width").map(str::trim);
+    let h = extract_attr(attrs, "height").map(str::trim);
+    matches!(w, Some("0" | "1" | "0px" | "1px")) || matches!(h, Some("0" | "1" | "0px" | "1px"))
+}
+
+/// Parses an iCalendar (`.ics` / `text/calendar`) payload into a compact `MeetingInvite`.
+pub fn parse_ics_invite(ics: &str) -> Option<MeetingInvite> {
+    // Unfold RFC 5545 folded lines (CRLF/LF followed by space or tab)
+    let unfolded = ics
+        .replace("\r\n ", "")
+        .replace("\r\n\t", "")
+        .replace("\n ", "")
+        .replace("\n\t", "");
+
+    let mut in_vevent = false;
+    let mut summary = String::new();
+    let mut location = String::new();
+    let mut dtstart = String::new();
+    let mut dtend = String::new();
+    let mut meeting_url: Option<String> = None;
+
+    for raw_line in unfolded.lines() {
+        let line = raw_line.trim();
+        let upper = line.to_ascii_uppercase();
+        if upper == "BEGIN:VEVENT" {
+            in_vevent = true;
+            continue;
+        }
+        if upper == "END:VEVENT" {
+            break;
+        }
+        if !in_vevent {
+            continue;
+        }
+        let Some((key_raw, val_raw)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key_raw.split(';').next().unwrap_or("").to_ascii_uppercase();
+        let val = val_raw
+            .replace("\\n", " ")
+            .replace("\\,", ",")
+            .replace("\\;", ";")
+            .trim()
+            .to_string();
+        match key.as_str() {
+            "SUMMARY" if summary.is_empty() => summary = val,
+            "LOCATION" if location.is_empty() => {
+                if meeting_url.is_none() && looks_like_meeting_url(&val) {
+                    meeting_url = Some(val.clone());
+                }
+                location = val;
+            }
+            "DTSTART" if dtstart.is_empty() => dtstart = val,
+            "DTEND" if dtend.is_empty() => dtend = val,
+            "URL" | "X-MICROSOFT-SKYPETEAMSMEETINGURL" if meeting_url.is_none() => {
+                if val.starts_with("https://") || val.starts_with("http://") {
+                    meeting_url = Some(val);
+                }
+            }
+            "DESCRIPTION" if meeting_url.is_none() => {
+                for u in extract_plain_urls(&val) {
+                    if looks_like_meeting_url(&u) {
+                        meeting_url = Some(u);
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if summary.is_empty() && dtstart.is_empty() {
+        return None;
+    }
+
+    let when_label = format_ics_when(&dtstart, &dtend);
+    Some(MeetingInvite {
+        title: if summary.is_empty() {
+            "Termineinladung".into()
+        } else {
+            summary
+        },
+        when_label,
+        location: if location.is_empty() {
+            "Online / kein Ort".into()
+        } else {
+            location
+        },
+        event_id: None,
+        meeting_url,
+        status: EventResponseStatus::None,
+    })
+}
+
+fn looks_like_meeting_url(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && (lower.contains("teams.microsoft.com")
+            || lower.contains("zoom.us")
+            || lower.contains("meet.google.com")
+            || lower.contains("webex.com")
+            || lower.contains("jitsi"))
+}
+
+fn format_ics_when(start: &str, end: &str) -> String {
+    let fmt_one = |raw: &str| -> Option<(String, String)> {
+        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 12 {
+            let date = format!("{}.{}.{}", &digits[6..8], &digits[4..6], &digits[0..4]);
+            let time = format!("{}:{}", &digits[8..10], &digits[10..12]);
+            Some((date, time))
+        } else if digits.len() >= 8 {
+            let date = format!("{}.{}.{}", &digits[6..8], &digits[4..6], &digits[0..4]);
+            Some((date, String::new()))
+        } else {
+            None
+        }
+    };
+    match (fmt_one(start), fmt_one(end)) {
+        (Some((d1, t1)), Some((_, t2))) if !t1.is_empty() && !t2.is_empty() => {
+            format!("{d1} · {t1} – {t2}")
+        }
+        (Some((d1, t1)), _) if !t1.is_empty() => format!("{d1} · {t1}"),
+        (Some((d1, _)), _) => format!("{d1} · Ganztägig"),
+        _ => "Termin".into(),
+    }
+}
+
 /// Produces a standalone UTF-8 HTML document with `<script>` stripped for safe viewing via "Browser".
 pub fn sanitize_html_for_browser(subject: &str, raw_html: &str) -> String {
     let mut cleaned = String::with_capacity(raw_html.len() + 256);
@@ -1522,6 +1679,32 @@ mod tests {
             b,
             RichBlock::Quote { depth: 1, text } if text.contains("Zeile eins") && text.contains("Zeile zwei")
         )));
+    }
+
+    #[test]
+    fn parses_ics_invite_and_counts_external_images() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Weekly Sync\r\nDTSTART:20261220T090000Z\r\nDTEND:20261220T094500Z\r\nLOCATION:Raum 4\r\nX-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.microsoft.com/l/meetup-join/abc\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let inv = parse_ics_invite(ics).unwrap();
+        assert_eq!(inv.title, "Weekly Sync");
+        assert_eq!(inv.location, "Raum 4");
+        assert_eq!(inv.when_label, "20.12.2026 · 09:00 – 09:45");
+        assert!(inv
+            .meeting_url
+            .as_deref()
+            .unwrap()
+            .contains("teams.microsoft.com"));
+
+        let html = r#"<img src="https://cdn.example.com/banner.png" width="600"><img src="https://track.example.com/p.gif" width="1" height="1"><img src="cid:inline1">"#;
+        assert_eq!(count_external_images(html), 1);
+
+        let mailto = crate::model::parse_mailto_uri(
+            "mailto:alice@example.com,bob@example.com?cc=carol@example.com&subject=Hallo%20Welt&body=Zeile1%0AZeile2",
+        )
+        .unwrap();
+        assert_eq!(mailto.to, vec!["alice@example.com", "bob@example.com"]);
+        assert_eq!(mailto.cc, vec!["carol@example.com"]);
+        assert_eq!(mailto.subject, "Hallo Welt");
+        assert_eq!(mailto.body, "Zeile1\nZeile2");
     }
 
     #[test]

@@ -16,7 +16,8 @@ use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
 use crate::secrets::{CredentialStore, SecretStorageKind};
 
-pub const GRAPH_SCOPES: &str = "offline_access User.Read Mail.ReadWrite Mail.Send";
+pub const GRAPH_SCOPES: &str =
+    "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.Read";
 
 /// Shared HTTPS-capable `ureq::Agent` backed by `native-tls` (system CA store + connection pooling).
 pub(crate) fn https_agent() -> Result<&'static ureq::Agent> {
@@ -386,11 +387,11 @@ pub fn ensure_valid_access_token(cfg: &AccountConfig, secrets: &CredentialStore)
 
     debug!(account = %cfg.id, "refreshing Microsoft Graph OAuth2 token");
     let url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
+    // Omit `scope` on refresh so existing tokens granted before Calendar/Contacts scopes keep refreshing seamlessly.
     let resp = https_agent()?.post(&url).send_form(&[
         ("client_id", client_id),
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_tok),
-        ("scope", GRAPH_SCOPES),
     ]);
     let mut refreshed = parse_token_response(resp)?;
     if refreshed.refresh_token.is_none() {
