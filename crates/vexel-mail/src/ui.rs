@@ -999,6 +999,10 @@ struct CachedReaderBlock {
 
 struct ReaderLayoutCache {
     message_id: String,
+    /// Cheap content fingerprint: a sync that fills in the body/invite/attachments of the open
+    /// mail must invalidate the layout, not only a different message id.
+    content_key: (usize, usize, bool, usize),
+    external_images: usize,
     has_html: bool,
     body_max_w: i32,
     scale_tenths: u32,
@@ -1531,6 +1535,7 @@ impl MailRenderer {
             let filter_h = (32.0 * s).round();
 
             // Mail list cards area (drawn BEFORE opaque filter bar & toolbar so scrolled cards clip cleanly underneath!)
+            let list_hits_start = self.hits.len();
             let cards_y = body_y + filter_h;
             let cards_h = (body_h - filter_h).max(1.0);
             self.list_viewport = UiRect::new(list_x, cards_y, list_w - 1.0, cards_h);
@@ -1767,6 +1772,10 @@ impl MailRenderer {
                 sb.render(canvas, false, false, theme);
             }
 
+            // Half-scrolled cards are painted over by the filter bar; their hit rects must not
+            // reach under it either.
+            clip_hits_to(&mut self.hits, list_hits_start, self.list_viewport);
+
             // Opaque Filter Bar drawn AFTER scrolled mail cards (clips top overflow cleanly!)
             canvas.fill_rect(list_x, body_y, list_w - 1.0, filter_h, c_surface);
             canvas.fill_rect(
@@ -1850,14 +1859,22 @@ impl MailRenderer {
                 let header_h = (114.0 * s).round();
 
                 // Reader scrollable body FIRST (opaque Reader Header & Quick Reply drawn AFTER so scrolled blocks clip cleanly!)
+                let reader_hits_start = self.hits.len();
                 let content_y0 = body_y + header_h;
                 let content_h_avail = (reader_top_h - header_h).max(1.0);
                 let body_max_w = (reader_w - pad * 2.0 - 10.0 * s).max(120.0 * s) as i32;
                 let scale_tenths = (s * 10.0).round() as u32;
                 let has_html = msg.body_html.is_some();
 
+                let content_key = (
+                    msg.body_text.len(),
+                    msg.body_html.as_deref().map_or(0, str::len),
+                    msg.invite.is_some(),
+                    msg.attachments.len(),
+                );
                 let cache_hit = self.reader_cache.as_ref().is_some_and(|c| {
                     c.message_id == msg.id
+                        && c.content_key == content_key
                         && c.has_html == has_html
                         && c.body_max_w == body_max_w
                         && c.scale_tenths == scale_tenths
@@ -1871,11 +1888,13 @@ impl MailRenderer {
                     if msg.invite.is_some() {
                         cur_y += 76.0 * s + 12.0 * s;
                     }
-                    if msg
+                    // Counting scans up to 1 MiB of HTML: do it once per layout, not per frame.
+                    let external_images = msg
                         .body_html
                         .as_deref()
-                        .is_some_and(|h| count_external_images(h) > 0)
-                    {
+                        .map(count_external_images)
+                        .unwrap_or(0);
+                    if external_images > 0 {
                         cur_y += 30.0 * s + 10.0 * s;
                     }
                     let block_count = parsed_blocks.len();
@@ -1918,6 +1937,8 @@ impl MailRenderer {
                     }
                     self.reader_cache = Some(ReaderLayoutCache {
                         message_id: msg.id.clone(),
+                        content_key,
+                        external_images,
                         has_html,
                         body_max_w,
                         scale_tenths,
@@ -2044,11 +2065,7 @@ impl MailRenderer {
                 }
 
                 // Blocked External Images Privacy Banner
-                let blocked_imgs = msg
-                    .body_html
-                    .as_deref()
-                    .map(count_external_images)
-                    .unwrap_or(0);
+                let blocked_imgs = self.reader_cache.as_ref().map_or(0, |c| c.external_images);
                 if blocked_imgs > 0 {
                     let bh = 30.0 * s;
                     if banner_y + bh > content_y0 && banner_y < clip_bottom {
@@ -2228,6 +2245,14 @@ impl MailRenderer {
                 ) {
                     sb.render(canvas, false, false, theme);
                 }
+
+                // Links/RSVP buttons scrolled under the header or the quick-reply bar must not be
+                // clickable through them.
+                clip_hits_to(
+                    &mut self.hits,
+                    reader_hits_start,
+                    UiRect::new(reader_x, content_y0, reader_w, content_h_avail),
+                );
 
                 // Opaque Reader Header drawn AFTER scrolled body (clips top scroll overflow cleanly!)
                 canvas.fill_rect(reader_x, body_y, reader_w, header_h, c_bg);
@@ -4230,6 +4255,18 @@ impl MailRenderer {
             );
         }
     }
+}
+
+/// Intersects every hit rect pushed since `start` with `viewport`, dropping the invisible ones.
+pub(crate) fn clip_hits_to(hits: &mut Vec<(UiRect, UiHit)>, start: usize, viewport: UiRect) {
+    let tail = hits.split_off(start.min(hits.len()));
+    hits.extend(tail.into_iter().filter_map(|(r, hit)| {
+        let x0 = r.x.max(viewport.x);
+        let y0 = r.y.max(viewport.y);
+        let x1 = (r.x + r.w).min(viewport.x + viewport.w);
+        let y1 = (r.y + r.h).min(viewport.y + viewport.h);
+        (x1 > x0 && y1 > y0).then(|| (UiRect::new(x0, y0, x1 - x0, y1 - y0), hit))
+    }));
 }
 
 #[allow(clippy::too_many_arguments)]
