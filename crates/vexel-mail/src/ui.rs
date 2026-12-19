@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use vexel_mail_core::discover::Discovery;
-use vexel_mail_core::i18n::t;
+use vexel_mail_core::i18n::{t, tf, tn, tnf};
 use vexel_mail_core::{
     count_external_images, parse_message_blocks, Account, AccountConfig, AutoReplyStatus,
     CalendarEvent, Contact, EventResponseStatus, Folder, FolderRole, FolderSelection, ListFilter,
@@ -1107,14 +1107,16 @@ impl ComposeState {
         }
         // The whole body: forwarding a silently truncated mail (old cap: 1600 chars) is worse
         // than a long compose buffer.
-        text.push_str(&format!(
-            "\n\n-------- Weitergeleitete Nachricht --------\nVon: {}\nDatum: {}\nAn: {}\nBetreff: {}\n\n{}",
-            msg.sender_display(),
-            msg.formatted_datetime(),
-            msg.recipients.join(", "),
-            msg.subject,
-            msg.body_text.trim_end()
-        ));
+        let header = tf(
+            "mail.ui.compose.forward_header",
+            &[
+                ("from", &msg.sender_display()),
+                ("date", &msg.formatted_datetime()),
+                ("to", &msg.recipients.join(", ")),
+                ("subject", &msg.subject),
+            ],
+        );
+        text.push_str(&format!("\n\n{header}\n\n{}", msg.body_text.trim_end()));
         self.body.insert_str(&text);
         // Forward the attachments that are available locally.
         self.attachments = msg
@@ -1194,12 +1196,14 @@ impl ComposeState {
             .trim_matches(|c: char| c == '>' || c.is_whitespace())
             .is_empty()
         {
-            tail.push_str(&format!(
-                "\n\nAm {} schrieb {}:\n{}",
-                msg.formatted_datetime(),
-                msg.sender_display(),
-                excerpt
-            ));
+            let intro = tf(
+                "mail.ui.compose.quote_header",
+                &[
+                    ("date", &msg.formatted_datetime()),
+                    ("name", &msg.sender_display()),
+                ],
+            );
+            tail.push_str(&format!("\n\n{intro}\n{excerpt}"));
         }
         if !tail.is_empty() {
             self.body.insert_str(&tail);
@@ -1592,7 +1596,7 @@ impl MailRenderer {
             sy = draw_section_label(
                 canvas,
                 text,
-                "POSTFÄCHER",
+                &t("mail.ui.sidebar.mailboxes"),
                 sx,
                 sy,
                 sw,
@@ -1626,8 +1630,18 @@ impl MailRenderer {
                     (input.counts.drafts_total > 0).then_some(input.counts.drafts_total),
                     false,
                 ),
-                (t("mail.folder.archive"), FolderSelection::UnifiedArchive, None, false),
-                (t("mail.folder.trash"), FolderSelection::UnifiedTrash, None, false),
+                (
+                    t("mail.folder.archive"),
+                    FolderSelection::UnifiedArchive,
+                    None,
+                    false,
+                ),
+                (
+                    t("mail.folder.trash"),
+                    FolderSelection::UnifiedTrash,
+                    None,
+                    false,
+                ),
             ];
 
             for (label, sel, badge, accent_badge) in unified_items {
@@ -1713,7 +1727,7 @@ impl MailRenderer {
                 let bw = badge_width(&label, 22.0, s);
                 text.draw_text_ellipsized(
                     canvas,
-                    "Postausgang",
+                    &t("mail.ui.sidebar.outbox"),
                     (rect.x + 8.0 * s) as i32,
                     rect.y as i32,
                     (rect.w - 18.0 * s - bw) as i32,
@@ -1751,7 +1765,17 @@ impl MailRenderer {
             }
 
             sy += 10.0 * s;
-            sy = draw_section_label(canvas, text, "KONTEN", sx, sy, sw, c_text_muted, ui_font, s);
+            sy = draw_section_label(
+                canvas,
+                text,
+                &t("mail.ui.sidebar.accounts"),
+                sx,
+                sy,
+                sw,
+                c_text_muted,
+                ui_font,
+                s,
+            );
 
             for acc in input.accounts {
                 let sel = FolderSelection::AccountInbox(acc.id.clone());
@@ -1856,7 +1880,7 @@ impl MailRenderer {
                 sy = draw_section_label(
                     canvas,
                     text,
-                    "ORDNER",
+                    &t("mail.ui.sidebar.folders"),
                     sx,
                     sy,
                     sw,
@@ -1870,7 +1894,7 @@ impl MailRenderer {
                     let hov = mr.contains(mx, my);
                     text.draw_text(
                         canvas,
-                        "Verwalten",
+                        &t("mail.ui.sidebar.manage"),
                         mr.x as i32,
                         mr.y as i32,
                         (mr.w - 6.0 * s) as i32,
@@ -1989,9 +2013,9 @@ impl MailRenderer {
             // current search on the server (mails that were never synced).
             let searching = !search_input.text().trim().is_empty();
             let footer = if searching {
-                Some(("Auf dem Server suchen  ↵", UiHit::SearchServer))
+                Some((t("mail.ui.list.search_server"), UiHit::SearchServer))
             } else if *input.selection != FolderSelection::UnifiedFlagged && input.can_load_older {
-                Some(("Ältere Nachrichten laden", UiHit::LoadOlder))
+                Some((t("mail.ui.list.load_older"), UiHit::LoadOlder))
             } else {
                 None
             };
@@ -2008,17 +2032,17 @@ impl MailRenderer {
 
             if input.messages.is_empty() {
                 let empty_lbl = if searching {
-                    "Keine Treffer"
+                    t("mail.ui.list.no_results")
                 } else {
                     match input.filter {
-                        ListFilter::Unread => "Keine ungelesenen Nachrichten",
-                        ListFilter::Flagged => "Keine markierten Nachrichten",
-                        ListFilter::All => "Keine Nachrichten in diesem Ordner",
+                        ListFilter::Unread => t("mail.ui.list.empty_unread"),
+                        ListFilter::Flagged => t("mail.ui.list.empty_flagged"),
+                        ListFilter::All => t("mail.ui.list.empty_folder"),
                     }
                 };
                 text.draw_text(
                     canvas,
-                    empty_lbl,
+                    &empty_lbl,
                     list_x as i32,
                     (cards_y + 32.0 * s) as i32,
                     list_w as i32,
@@ -2231,7 +2255,7 @@ impl MailRenderer {
                                 bx += dot + 5.0 * s + name_w + 10.0 * s;
                             }
                             if *att_count > 0 {
-                                let att_lbl = format!("{att_count} Anh.");
+                                let att_lbl = tn("mail.ui.list.attachments", *att_count);
                                 let aw = 46.0 * s;
                                 canvas.fill_rounded_rect(
                                     bx,
@@ -2300,7 +2324,7 @@ impl MailRenderer {
                         canvas,
                         text,
                         r,
-                        label,
+                        &label,
                         r.contains(mx, my),
                         c_surface,
                         c_hover,
@@ -2345,9 +2369,17 @@ impl MailRenderer {
             let mut fx = list_x + 8.0 * s;
             let fy = body_y + (filter_h - 21.0 * s) * 0.5;
             for (lbl, flt, pw) in [
-                ("Alle", ListFilter::All, 40.0 * s),
-                ("Ungelesen", ListFilter::Unread, 72.0 * s),
-                ("Markiert", ListFilter::Flagged, 60.0 * s),
+                (t("mail.ui.list.filter_all"), ListFilter::All, 40.0 * s),
+                (
+                    t("mail.ui.list.filter_unread"),
+                    ListFilter::Unread,
+                    72.0 * s,
+                ),
+                (
+                    t("mail.ui.list.filter_flagged"),
+                    ListFilter::Flagged,
+                    60.0 * s,
+                ),
             ] {
                 let rect = UiRect::new(fx, fy, pw, 21.0 * s);
                 let active = input.filter == flt;
@@ -2365,7 +2397,7 @@ impl MailRenderer {
                 }
                 text.draw_text(
                     canvas,
-                    lbl,
+                    &lbl,
                     rect.x as i32,
                     rect.y as i32,
                     rect.w as i32,
@@ -2383,10 +2415,7 @@ impl MailRenderer {
                 fx += pw + 4.0 * s;
             }
 
-            let count_lbl = match input.messages.len() {
-                1 => "1 Mail".to_string(),
-                n => format!("{n} Mails"),
-            };
+            let count_lbl = tn("mail.ui.list.count", input.messages.len());
             let count_style = TextStyle {
                 font_family: ui_font,
                 size: 10.5 * s,
@@ -2396,13 +2425,16 @@ impl MailRenderer {
             };
             // Only when it doesn't collide with the filter pills (narrow list column).
             let count_right = list_x + list_w - 8.0 * s;
-            if count_right - text.measure_width(&count_lbl, count_style) > fx + 4.0 * s {
+            let count_w = text.measure_width(&count_lbl, count_style);
+            if count_right - count_w > fx + 4.0 * s {
+                // At least the old 70 px box; wider for longer texts ("1,234 messages").
+                let box_w = (count_w + 4.0 * s).max(70.0 * s);
                 text.draw_text(
                     canvas,
                     &count_lbl,
-                    (count_right - 70.0 * s) as i32,
+                    (count_right - box_w) as i32,
                     body_y as i32,
-                    (70.0 * s) as i32,
+                    box_w as i32,
                     filter_h as i32,
                     count_style,
                 );
@@ -2442,7 +2474,7 @@ impl MailRenderer {
                 let cy = body_y + (body_h * 0.32).max(40.0 * s);
                 text.draw_text(
                     canvas,
-                    &format!("{n} Nachrichten ausgewählt"),
+                    &tn("mail.ui.selection.selected", n),
                     reader_x as i32,
                     cy as i32,
                     reader_w as i32,
@@ -2458,7 +2490,7 @@ impl MailRenderer {
                 );
                 text.draw_text(
                     canvas,
-                    "Strg-Klick: einzeln  ·  Umschalt-Klick / Umschalt+↑↓: Bereich  ·  Strg+A: alle  ·  Esc: aufheben",
+                    &t("mail.ui.selection.hint"),
                     reader_x as i32,
                     (cy + 28.0 * s) as i32,
                     reader_w as i32,
@@ -2471,34 +2503,42 @@ impl MailRenderer {
                         ..TextStyle::default()
                     },
                 );
-                let actions: [(&str, UiHit, Color); 7] = [
-                    ("Archivieren  e", UiHit::ArchiveBtn, c_text),
-                    ("Löschen  d", UiHit::DeleteBtn, c_err),
-                    ("Verschieben…  m", UiHit::MoveBtn, c_text),
+                let actions: [(String, UiHit, Color); 7] = [
+                    (t("mail.ui.selection.archive"), UiHit::ArchiveBtn, c_text),
+                    (t("mail.ui.selection.delete"), UiHit::DeleteBtn, c_err),
+                    (t("mail.ui.selection.move"), UiHit::MoveBtn, c_text),
                     (
                         if unread_any {
-                            "Als gelesen  u"
+                            t("mail.ui.selection.mark_read")
                         } else {
-                            "Als ungelesen  u"
+                            t("mail.ui.selection.mark_unread")
                         },
                         UiHit::ToggleUnreadBtn,
                         c_text,
                     ),
                     (
                         if flagged_all {
-                            "Stern entfernen  s"
+                            t("mail.ui.selection.unflag")
                         } else {
-                            "Stern setzen  s"
+                            t("mail.ui.selection.flag")
                         },
                         UiHit::FlagBtn,
                         c_text,
                     ),
                     (
-                        if spam_all { "Kein Spam  !" } else { "Spam  !" },
+                        if spam_all {
+                            t("mail.ui.selection.not_spam")
+                        } else {
+                            t("mail.ui.selection.spam")
+                        },
                         UiHit::SpamBtn,
                         c_text,
                     ),
-                    ("Auswahl aufheben", UiHit::ClearSelection, c_text_sec),
+                    (
+                        t("mail.ui.selection.clear"),
+                        UiHit::ClearSelection,
+                        c_text_sec,
+                    ),
                 ];
                 let bw = 150.0 * s;
                 let bh = 28.0 * s;
@@ -2519,7 +2559,7 @@ impl MailRenderer {
                         canvas,
                         text,
                         r,
-                        label,
+                        &label,
                         r.contains(mx, my),
                         c_bg,
                         c_hover,
@@ -2678,7 +2718,7 @@ impl MailRenderer {
                         );
                         text.draw_text_ellipsized(
                             canvas,
-                            &format!("Termin: {}", inv.title),
+                            &tf("mail.ui.reader.invite_title", &[("title", &inv.title)]),
                             (rx + 12.0 * s) as i32,
                             (banner_y + 7.0 * s) as i32,
                             (body_max_w as f32 - 24.0 * s) as i32,
@@ -2724,11 +2764,26 @@ impl MailRenderer {
                         };
                         if let Some(ref ev_id) = inv.event_id {
                             for (lbl, short, st, col) in [
-                                ("✓ Zusagen", "✓", EventResponseStatus::Accepted, c_ok),
-                                ("? Vorbehalt", "?", EventResponseStatus::Tentative, c_warn),
-                                ("✕ Ablehnen", "✕", EventResponseStatus::Declined, c_err),
+                                (
+                                    t("mail.ui.reader.accept"),
+                                    "✓",
+                                    EventResponseStatus::Accepted,
+                                    c_ok,
+                                ),
+                                (
+                                    t("mail.ui.reader.tentative"),
+                                    "?",
+                                    EventResponseStatus::Tentative,
+                                    c_warn,
+                                ),
+                                (
+                                    t("mail.ui.reader.decline"),
+                                    "✕",
+                                    EventResponseStatus::Declined,
+                                    c_err,
+                                ),
                             ] {
-                                let lbl = if compact { short } else { lbl };
+                                let lbl = if compact { short } else { lbl.as_str() };
                                 let bw = if compact { 32.0 * s } else { 78.0 * s };
                                 let r = UiRect::new(bx, by, bw, bh);
                                 let active = inv.status == st;
@@ -2755,10 +2810,10 @@ impl MailRenderer {
                             canvas.fill_rounded_rect(jr.x, jr.y, jr.w, jr.h, 4.0 * s, c_accent);
                             text.draw_text(
                                 canvas,
-                                if join_w < 90.0 * s {
-                                    "↗"
+                                &if join_w < 90.0 * s {
+                                    "↗".to_string()
                                 } else {
-                                    "Beitreten ↗"
+                                    t("mail.ui.reader.join")
                                 },
                                 jr.x as i32,
                                 jr.y as i32,
@@ -2813,11 +2868,11 @@ impl MailRenderer {
                         let btn_w = if crypto.wrapped { 112.0 * s } else { 0.0 };
                         let label = if crypto.wrapped {
                             if crypto.encrypted {
-                                format!("🔒 Verschlüsselte Nachricht ({})", crypto.kind.label())
+                                tf("mail.ui.reader.encrypted", &[("kind", crypto.kind.label())])
                             } else {
-                                format!(
-                                    "Signierte Nachricht ({}), Inhalt eingepackt",
-                                    crypto.kind.label()
+                                tf(
+                                    "mail.ui.reader.signed_wrapped",
+                                    &[("kind", crypto.kind.label())],
                                 )
                             }
                         } else {
@@ -2848,10 +2903,10 @@ impl MailRenderer {
                                 canvas,
                                 text,
                                 br,
-                                if crypto.encrypted {
-                                    "Entschlüsseln"
+                                &if crypto.encrypted {
+                                    t("mail.ui.reader.decrypt")
                                 } else {
-                                    "Inhalt öffnen"
+                                    t("mail.ui.reader.open_content")
                                 },
                                 br.contains(mx, my),
                                 c_bg,
@@ -2891,11 +2946,7 @@ impl MailRenderer {
                             c_info.with_alpha(70),
                         );
                         let open_w = 124.0 * s;
-                        let label = if blocked_imgs == 1 {
-                            "🛡 1 externes Bild zum Datenschutz blockiert".to_string()
-                        } else {
-                            format!("🛡 {blocked_imgs} externe Bilder zum Datenschutz blockiert")
-                        };
+                        let label = tn("mail.ui.reader.blocked_images", blocked_imgs);
                         text.draw_text_ellipsized(
                             canvas,
                             &label,
@@ -2920,7 +2971,7 @@ impl MailRenderer {
                             canvas,
                             text,
                             br,
-                            "Im Browser laden ↗",
+                            &t("mail.ui.reader.load_in_browser"),
                             br.contains(mx, my),
                             c_bg,
                             c_info.with_alpha(36),
@@ -3002,7 +3053,7 @@ impl MailRenderer {
                         })
                         .collect();
                     if local_count >= 2 {
-                        chips.push(("↓ Alle speichern".to_string(), None));
+                        chips.push((t("mail.ui.reader.save_all"), None));
                     }
                     for (lbl, idx) in chips {
                         let local = idx
@@ -3110,7 +3161,7 @@ impl MailRenderer {
                     if cy + 22.0 * s > content_y0 && cy < clip_bottom {
                         text.draw_text(
                             canvas,
-                            &format!("KONVERSATION · {} weitere", input.conversation.len()),
+                            &tn("mail.ui.reader.conversation", input.conversation.len()),
                             rx as i32,
                             cy as i32,
                             body_max_w,
@@ -3142,7 +3193,10 @@ impl MailRenderer {
                             );
                             let own = other.folder_role == FolderRole::Sent;
                             let who = if own {
-                                format!("Du → {}", other.recipients.join(", "))
+                                tf(
+                                    "mail.ui.reader.you_to",
+                                    &[("recipients", &other.recipients.join(", "))],
+                                )
                             } else {
                                 other.sender_name.clone()
                             };
@@ -3256,16 +3310,45 @@ impl MailRenderer {
                 let act_y = body_y + 40.0 * s;
                 let gap = 4.0 * s;
                 // (label, width, priority: lower = kept longer, hit, label color, font size)
-                let actions: [(&str, f32, u8, UiHit, Color, f32); 10] = [
+                // The widths fit the German labels; the English ones are all shorter.
+                let actions: [(String, f32, u8, UiHit, Color, f32); 10] = [
                     if msg.folder_role == FolderRole::Drafts {
-                        ("Bearbeiten", 72.0, 0, UiHit::EditDraft, c_accent, 10.8)
+                        (
+                            t("mail.ui.reader.edit"),
+                            72.0,
+                            0,
+                            UiHit::EditDraft,
+                            c_accent,
+                            10.8,
+                        )
                     } else {
-                        ("Antworten", 68.0, 0, UiHit::ReplyBtn, c_text, 10.8)
+                        (
+                            t("mail.ui.reader.reply"),
+                            68.0,
+                            0,
+                            UiHit::ReplyBtn,
+                            c_text,
+                            10.8,
+                        )
                     },
-                    ("Allen antworten", 96.0, 6, UiHit::ReplyAllBtn, c_text, 10.8),
-                    ("Weiterleiten", 78.0, 4, UiHit::ForwardBtn, c_text, 10.8),
                     (
-                        if msg.flagged { "★" } else { "☆" },
+                        t("mail.ui.reader.reply_all"),
+                        96.0,
+                        6,
+                        UiHit::ReplyAllBtn,
+                        c_text,
+                        10.8,
+                    ),
+                    (
+                        t("mail.ui.reader.forward"),
+                        78.0,
+                        4,
+                        UiHit::ForwardBtn,
+                        c_text,
+                        10.8,
+                    ),
+                    (
+                        if msg.flagged { "★" } else { "☆" }.to_string(),
                         24.0,
                         3,
                         UiHit::FlagBtn,
@@ -3273,22 +3356,68 @@ impl MailRenderer {
                         12.2,
                     ),
                     (
-                        if msg.unread { "Gelesen" } else { "Ungelesen" },
+                        if msg.unread {
+                            t("mail.ui.reader.mark_read")
+                        } else {
+                            t("mail.ui.reader.mark_unread")
+                        },
                         64.0,
                         7,
                         UiHit::ToggleUnreadBtn,
                         c_text_sec,
                         10.5,
                     ),
-                    ("Archivieren", 72.0, 1, UiHit::ArchiveBtn, c_text_sec, 10.5),
-                    ("Verschieben ▾", 88.0, 5, UiHit::MoveBtn, c_text_sec, 10.5),
-                    ("Löschen", 52.0, 2, UiHit::DeleteBtn, c_text_sec, 10.5),
+                    (
+                        t("mail.ui.reader.archive"),
+                        72.0,
+                        1,
+                        UiHit::ArchiveBtn,
+                        c_text_sec,
+                        10.5,
+                    ),
+                    (
+                        t("mail.ui.reader.move"),
+                        88.0,
+                        5,
+                        UiHit::MoveBtn,
+                        c_text_sec,
+                        10.5,
+                    ),
+                    (
+                        t("mail.ui.reader.delete"),
+                        52.0,
+                        2,
+                        UiHit::DeleteBtn,
+                        c_text_sec,
+                        10.5,
+                    ),
                     if msg.folder_role == FolderRole::Spam {
-                        ("Kein Spam", 66.0, 3, UiHit::SpamBtn, c_text_sec, 10.5)
+                        (
+                            t("mail.ui.reader.not_spam"),
+                            66.0,
+                            3,
+                            UiHit::SpamBtn,
+                            c_text_sec,
+                            10.5,
+                        )
                     } else {
-                        ("Spam", 44.0, 8, UiHit::SpamBtn, c_text_sec, 10.5)
+                        (
+                            t("mail.ui.reader.spam"),
+                            44.0,
+                            8,
+                            UiHit::SpamBtn,
+                            c_text_sec,
+                            10.5,
+                        )
                     },
-                    ("Drucken", 58.0, 9, UiHit::PrintBtn, c_text_sec, 10.5),
+                    (
+                        t("mail.ui.reader.print"),
+                        58.0,
+                        9,
+                        UiHit::PrintBtn,
+                        c_text_sec,
+                        10.5,
+                    ),
                 ];
                 // Not offered: answering/reading state/spam for a draft, spam for sent mail.
                 let offered = |hit: &UiHit| match msg.folder_role {
@@ -3353,7 +3482,7 @@ impl MailRenderer {
                             canvas,
                             text,
                             html_r,
-                            "Browser ↗",
+                            &t("mail.ui.reader.browser"),
                             html_r.contains(mx, my),
                             c_surface,
                             c_info.with_alpha(36),
@@ -3421,10 +3550,10 @@ impl MailRenderer {
                 // Long recipient lists (mailing lists, all-hands) were joined and shaped in full
                 // every frame; show the first few and a count.
                 let to_str = if msg.recipients.len() > 3 {
-                    format!(
-                        "{} +{} weitere",
-                        msg.recipients[..3].join(", "),
-                        msg.recipients.len() - 3
+                    tnf(
+                        "mail.ui.reader.recipients_more",
+                        msg.recipients.len() - 3,
+                        &[("recipients", &msg.recipients[..3].join(", "))],
                     )
                 } else {
                     msg.recipients.join(", ")
@@ -3511,14 +3640,10 @@ impl MailRenderer {
                     let input_w = (reader_w - pad * 2.0 - send_w - 8.0 * s).max(80.0 * s);
 
                     quick_reply_input.focused = input.focus == FocusTarget::QuickReply;
-                    let qr_placeholder = if msg.is_own_mail() {
-                        format!(
-                            "Schnellantwort {}...",
-                            msg.list_party().replacen("An:", "an", 1)
-                        )
-                    } else {
-                        format!("Schnellantwort an {}...", msg.sender_name)
-                    };
+                    let qr_placeholder = tf(
+                        "mail.ui.reader.quick_reply",
+                        &[("name", &quick_reply_party(msg))],
+                    );
                     let qr_res = quick_reply_input.render(
                         canvas,
                         text,
@@ -3546,7 +3671,7 @@ impl MailRenderer {
                     );
                     text.draw_text(
                         canvas,
-                        "Senden",
+                        &t("mail.ui.reader.send"),
                         send_r.x as i32,
                         send_r.y as i32,
                         send_r.w as i32,
@@ -3566,7 +3691,7 @@ impl MailRenderer {
                 self.reader_max_scroll = 0.0;
                 text.draw_text(
                     canvas,
-                    "Keine Nachricht ausgewählt",
+                    &t("mail.ui.reader.nothing_selected"),
                     reader_x as i32,
                     (body_y + body_h * 0.45) as i32,
                     reader_w as i32,
@@ -3594,9 +3719,9 @@ impl MailRenderer {
         let mut cursor_x = pad_x;
 
         let (primary_lbl, primary_hit) = match input.mode {
-            AppMode::Mail => ("+ Verfassen", UiHit::ComposeBtn),
-            AppMode::Calendar => ("+ Termin", UiHit::NewEventBtn),
-            AppMode::Contacts => ("+ Kontakt", UiHit::NewContactBtn),
+            AppMode::Mail => (t("mail.ui.toolbar.compose"), UiHit::ComposeBtn),
+            AppMode::Calendar => (t("mail.ui.toolbar.new_event"), UiHit::NewEventBtn),
+            AppMode::Contacts => (t("mail.ui.toolbar.new_contact"), UiHit::NewContactBtn),
         };
         let compose_w = (92.0 * s).round();
         let compose_rect = UiRect::new(cursor_x, btn_y, compose_w, btn_h);
@@ -3610,7 +3735,7 @@ impl MailRenderer {
         );
         text.draw_text(
             canvas,
-            primary_lbl,
+            &primary_lbl,
             compose_rect.x as i32,
             compose_rect.y as i32,
             compose_rect.w as i32,
@@ -3629,9 +3754,17 @@ impl MailRenderer {
 
         // Mode Switcher Segmented Pill (Mail | Kalender | Kontakte)
         let mode_items = [
-            ("Mail", AppMode::Mail, 46.0 * s),
-            ("Kalender", AppMode::Calendar, 68.0 * s),
-            ("Kontakte", AppMode::Contacts, 68.0 * s),
+            (t("mail.ui.toolbar.mode_mail"), AppMode::Mail, 46.0 * s),
+            (
+                t("mail.ui.toolbar.mode_calendar"),
+                AppMode::Calendar,
+                68.0 * s,
+            ),
+            (
+                t("mail.ui.toolbar.mode_contacts"),
+                AppMode::Contacts,
+                68.0 * s,
+            ),
         ];
         let seg_total_w: f32 = mode_items.iter().map(|(_, _, mw)| *mw).sum::<f32>() + 4.0 * s;
         canvas.fill_rounded_rect(cursor_x, btn_y, seg_total_w, btn_h, 5.0 * s, c_bg);
@@ -3655,7 +3788,7 @@ impl MailRenderer {
             }
             text.draw_text(
                 canvas,
-                lbl,
+                &lbl,
                 r.x as i32,
                 r.y as i32,
                 r.w as i32,
@@ -3699,11 +3832,11 @@ impl MailRenderer {
             .push((set_rect, UiHit::SettingsOpen(SettingsPage::General)));
 
         let sync_lbl = if input.syncing {
-            "Synchronisiere …".to_string()
-        } else if let Some(t) = input.last_sync {
-            format!("Aktualisiert {t}")
+            t("mail.ui.toolbar.syncing")
+        } else if let Some(when) = input.last_sync {
+            tf("mail.ui.toolbar.updated", &[("time", when)])
         } else {
-            "Abrufen".to_string()
+            t("mail.ui.toolbar.fetch")
         };
         let sync_style = TextStyle {
             font_family: ui_font,
@@ -3759,9 +3892,9 @@ impl MailRenderer {
 
         search_input.focused = input.focus == FocusTarget::Search;
         let search_placeholder = match input.mode {
-            AppMode::Mail => "Mails durchsuchen",
-            AppMode::Calendar => "Termine filtern",
-            AppMode::Contacts => "Kontakte suchen",
+            AppMode::Mail => t("mail.ui.toolbar.search_mail"),
+            AppMode::Calendar => t("mail.ui.toolbar.filter_events"),
+            AppMode::Contacts => t("mail.ui.toolbar.search_contacts"),
         };
         let search_res = search_input.render(
             canvas,
@@ -3772,7 +3905,7 @@ impl MailRenderer {
             btn_h,
             s,
             theme,
-            search_placeholder,
+            &search_placeholder,
             11.8 * s,
             None,
         );
@@ -3809,7 +3942,7 @@ impl MailRenderer {
 
         let status_owned;
         let left_status = if let Some(url) = input.hovered_url {
-            status_owned = format!("Link öffnen: {url}");
+            status_owned = tf("mail.ui.status.open_link", &[("url", url)]);
             status_owned.as_str()
         } else if input.status_msg.is_empty() {
             // Idle: what the current view holds, not which libraries are loaded.
@@ -3832,7 +3965,7 @@ impl MailRenderer {
         // Shortcuts of the current view; the left status text gets whatever room they leave
         // (both used to claim >50 % of the width and overlapped on long status messages).
         // The full list lives in Einstellungen › Tastenkürzel.
-        let right_hints = "Tastenkürzel: ?";
+        let right_hints = t("mail.ui.status.shortcuts");
         let hints_style = TextStyle {
             font_family: ui_font,
             size: 10.4 * s,
@@ -3840,7 +3973,7 @@ impl MailRenderer {
             align: TextAlign::Right,
             ..TextStyle::default()
         };
-        let hints_w = text.measure_width(right_hints, hints_style);
+        let hints_w = text.measure_width(&right_hints, hints_style);
         let show_hints = hints_w < w * 0.55;
         let left_w = if show_hints {
             w - hints_w - 60.0 * s
@@ -3874,7 +4007,7 @@ impl MailRenderer {
         if show_hints {
             text.draw_text(
                 canvas,
-                right_hints,
+                &right_hints,
                 (w * 0.40) as i32,
                 st_y as i32,
                 (w * 0.60 - 10.0 * s) as i32,
@@ -3891,7 +4024,7 @@ impl MailRenderer {
                 color: c_text,
                 ..TextStyle::default()
             };
-            let btn_lbl = "Rückgängig  Strg+Z";
+            let btn_lbl = t("mail.ui.status.undo");
             let btn_style = TextStyle {
                 font_family: ui_font,
                 size: 12.0 * s,
@@ -3901,7 +4034,7 @@ impl MailRenderer {
                 ..TextStyle::default()
             };
             let lw = text.measure_width(label, label_style);
-            let bw = text.measure_width(btn_lbl, btn_style) + 20.0 * s;
+            let bw = text.measure_width(&btn_lbl, btn_style) + 20.0 * s;
             let th = 36.0 * s;
             let tw = (lw + bw + 44.0 * s).min(w - 24.0 * s);
             let tx = ((w - tw) * 0.5).round();
@@ -3923,7 +4056,7 @@ impl MailRenderer {
             }
             text.draw_text(
                 canvas,
-                btn_lbl,
+                &btn_lbl,
                 br.x as i32,
                 br.y as i32,
                 br.w as i32,
@@ -3969,7 +4102,7 @@ impl MailRenderer {
 
             text.draw_text(
                 canvas,
-                "Neue Nachricht",
+                &t("mail.ui.compose.title"),
                 (mx0 + 12.0 * s) as i32,
                 my0 as i32,
                 (mw - 50.0 * s) as i32,
@@ -4020,7 +4153,7 @@ impl MailRenderer {
             // Von row (read-only account display)
             text.draw_text(
                 canvas,
-                "Von",
+                &t("mail.ui.compose.from"),
                 (mx0 + 12.0 * s) as i32,
                 fy as i32,
                 lbl_w as i32,
@@ -4078,7 +4211,7 @@ impl MailRenderer {
             // An field
             text.draw_text(
                 canvas,
-                "An",
+                &t("mail.ui.compose.to"),
                 (mx0 + 12.0 * s) as i32,
                 fy as i32,
                 lbl_w as i32,
@@ -4100,7 +4233,7 @@ impl MailRenderer {
                 field_h,
                 s,
                 theme,
-                "empfaenger@domain.de",
+                &t("mail.ui.compose.to_placeholder"),
                 12.0 * s,
                 None,
             );
@@ -4137,7 +4270,7 @@ impl MailRenderer {
                 field_h,
                 s,
                 theme,
-                "optional: kopie@domain.de",
+                &t("mail.ui.compose.cc_placeholder"),
                 11.8 * s,
                 None,
             );
@@ -4174,7 +4307,7 @@ impl MailRenderer {
                 field_h,
                 s,
                 theme,
-                "optional: blindkopie@domain.de",
+                &t("mail.ui.compose.bcc_placeholder"),
                 11.8 * s,
                 None,
             );
@@ -4189,7 +4322,7 @@ impl MailRenderer {
             // Betreff field
             text.draw_text(
                 canvas,
-                "Betreff",
+                &t("mail.ui.compose.subject"),
                 (mx0 + 12.0 * s) as i32,
                 fy as i32,
                 lbl_w as i32,
@@ -4211,7 +4344,7 @@ impl MailRenderer {
                 field_h,
                 s,
                 theme,
-                "Betreff...",
+                &t("mail.ui.compose.subject_placeholder"),
                 12.0 * s,
                 None,
             );
@@ -4227,11 +4360,21 @@ impl MailRenderer {
             let fmt_h = 22.0 * s;
             let mut fbx = mx0 + 12.0 * s;
             for (lbl, fmt, fw, bold) in [
-                ("B", ComposeFormat::Bold, 24.0 * s, true),
-                ("I", ComposeFormat::Italic, 24.0 * s, false),
-                ("</>", ComposeFormat::Code, 34.0 * s, false),
-                ("• Liste", ComposeFormat::List, 52.0 * s, false),
-                ("> Zitat", ComposeFormat::Quote, 52.0 * s, false),
+                ("B".to_string(), ComposeFormat::Bold, 24.0 * s, true),
+                ("I".to_string(), ComposeFormat::Italic, 24.0 * s, false),
+                ("</>".to_string(), ComposeFormat::Code, 34.0 * s, false),
+                (
+                    t("mail.ui.compose.list"),
+                    ComposeFormat::List,
+                    52.0 * s,
+                    false,
+                ),
+                (
+                    t("mail.ui.compose.quote"),
+                    ComposeFormat::Quote,
+                    52.0 * s,
+                    false,
+                ),
             ] {
                 let r = UiRect::new(fbx, fy, fw, fmt_h);
                 let hov = r.contains(mx, my);
@@ -4246,7 +4389,7 @@ impl MailRenderer {
                 canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 4.0 * s, 1.0, c_border_soft);
                 text.draw_text(
                     canvas,
-                    lbl,
+                    &lbl,
                     r.x as i32,
                     r.y as i32,
                     r.w as i32,
@@ -4273,7 +4416,7 @@ impl MailRenderer {
                 canvas,
                 text,
                 att_btn_r,
-                "📎 Anhang",
+                &t("mail.ui.compose.attach"),
                 att_btn_r.contains(mx, my),
                 c_surface,
                 c_accent_soft,
@@ -4290,7 +4433,7 @@ impl MailRenderer {
                 canvas,
                 text,
                 img_btn_r,
-                "🖼 Bild",
+                &t("mail.ui.compose.image"),
                 img_btn_r.contains(mx, my),
                 c_surface,
                 c_accent_soft,
@@ -4362,14 +4505,18 @@ impl MailRenderer {
                     .collect();
                 if chips.is_empty() {
                     chips.push((
-                        "keine Vorschläge".into(),
+                        t("mail.ui.compose.no_suggestions"),
                         UiHit::ComposeFieldBody,
                         c_text_muted,
                     ));
                 }
                 // Priority when room is short: best suggestion, then "learn", then the rest;
                 // shown in reading order (suggestions first).
-                chips.push((format!("„{word}“ lernen"), UiHit::SpellAddWord, c_text_sec));
+                chips.push((
+                    tf("mail.ui.compose.learn_word", &[("word", &word)]),
+                    UiHit::SpellAddWord,
+                    c_text_sec,
+                ));
                 let learn_idx = chips.len() - 1;
                 let mut priority: Vec<usize> = (0..chips.len()).collect();
                 if learn_idx > 1 {
@@ -4455,7 +4602,7 @@ impl MailRenderer {
                     24.0 * s,
                     s,
                     theme,
-                    "Dateipfad (z. B. ~/Dokumente/rechnung.pdf) + Enter",
+                    &t("mail.ui.compose.attach_path_placeholder"),
                     11.0 * s,
                     None,
                 );
@@ -4465,7 +4612,7 @@ impl MailRenderer {
                     canvas,
                     text,
                     ok_r,
-                    "Anhängen",
+                    &t("mail.ui.compose.attach_confirm"),
                     ok_r.contains(mx, my),
                     c_surface,
                     c_accent_soft,
@@ -4593,7 +4740,7 @@ impl MailRenderer {
             if compose.body.is_empty() {
                 text.draw_text_ellipsized(
                     canvas,
-                    "Nachricht schreiben... (Enter = neue Zeile, Ctrl+Enter = Senden)",
+                    &t("mail.ui.compose.body_placeholder"),
                     (body_rect.x + pad_in) as i32,
                     (body_rect.y + pad_in) as i32,
                     (body_rect.w - pad_in * 2.0) as i32,
@@ -4742,7 +4889,7 @@ impl MailRenderer {
                 canvas,
                 text,
                 save_r,
-                "Speichern",
+                &t("mail.ui.compose.save"),
                 save_r.contains(mx, my),
                 c_bg,
                 c_hover,
@@ -4759,10 +4906,10 @@ impl MailRenderer {
                 canvas,
                 text,
                 disc_r,
-                if discard_armed {
-                    "Wirklich?"
+                &if discard_armed {
+                    t("mail.ui.compose.discard_confirm")
                 } else {
-                    "Verwerfen"
+                    t("mail.ui.compose.discard")
                 },
                 disc_r.contains(mx, my) || discard_armed,
                 c_bg,
@@ -4776,7 +4923,7 @@ impl MailRenderer {
             canvas.fill_rounded_rect(send_r.x, send_r.y, send_r.w, send_r.h, 5.0 * s, c_accent);
             text.draw_text(
                 canvas,
-                "Senden",
+                &t("mail.ui.compose.send"),
                 send_r.x as i32,
                 send_r.y as i32,
                 send_r.w as i32,
@@ -4795,9 +4942,13 @@ impl MailRenderer {
             if let Some(kind) = input.compose_crypto {
                 let mut tx = mx0 + 12.0 * s;
                 for (label, on, hit) in [
-                    ("🔏 Signieren", compose.sign, UiHit::ComposeToggleSign),
                     (
-                        "🔒 Verschlüsseln",
+                        t("mail.ui.compose.sign"),
+                        compose.sign,
+                        UiHit::ComposeToggleSign,
+                    ),
+                    (
+                        t("mail.ui.compose.encrypt"),
                         compose.encrypt,
                         UiHit::ComposeToggleEncrypt,
                     ),
@@ -4811,7 +4962,7 @@ impl MailRenderer {
                         canvas,
                         text,
                         r,
-                        label,
+                        &label,
                         r.contains(mx, my),
                         if on { c_accent_soft } else { c_bg },
                         c_hover,
@@ -5247,6 +5398,23 @@ pub(crate) fn account_color(
     palette[idx % palette.len()]
 }
 
+/// Whom the quick reply goes to: the sender, or for an own mail its first recipient (name
+/// only) and how many more.
+fn quick_reply_party(msg: &Message) -> String {
+    if !msg.is_own_mail() || msg.recipients.is_empty() {
+        return msg.sender_name.clone();
+    }
+    let first = msg.recipients[0].trim();
+    let first = match first.find('<') {
+        Some(pos) if pos > 0 => first[..pos].trim().trim_matches('"'),
+        _ => first,
+    };
+    match msg.recipients.len() {
+        1 => first.to_string(),
+        n => format!("{first} +{}", n - 1),
+    }
+}
+
 /// Status bar text while nothing else is reported: the size of the current view.
 fn idle_status_text(input: &MailRenderInput<'_>) -> String {
     match input.mode {
@@ -5254,8 +5422,8 @@ fn idle_status_text(input: &MailRenderInput<'_>) -> String {
             // The list header already counts the mails.
             match input.messages.iter().filter(|(m, _)| m.unread).count() {
                 0 if input.messages.is_empty() => String::new(),
-                0 => "Alles gelesen".to_string(),
-                n => format!("{n} ungelesen"),
+                0 => t("mail.ui.status.all_read"),
+                n => tn("mail.ui.status.unread", n),
             }
         }
         // Agenda and contact list carry their own counts.
