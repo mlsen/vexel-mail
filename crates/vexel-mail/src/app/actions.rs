@@ -1635,12 +1635,27 @@ impl MailApp {
             location: self.event_modal.location.text().trim().to_string(),
             attendees,
             body: self.event_modal.notes.text().trim().to_string(),
+            recurrence: self.event_modal.recurrence,
         };
+        let editing_id = self.event_modal.editing_event_id.take();
+        let editing_remote = self
+            .event_modal
+            .editing_remote_id
+            .take()
+            .unwrap_or_default();
         self.event_modal.open = false;
         self.focus = FocusTarget::None;
         self.syncing = true;
         self.set_status(t("mail.app.event.saving"));
-        self.worker.send(WorkerCmd::CreateEvent(draft));
+        if let Some(event_id) = editing_id {
+            self.worker.send(WorkerCmd::UpdateEvent {
+                event_id,
+                remote_id: editing_remote,
+                draft,
+            });
+        } else {
+            self.worker.send(WorkerCmd::CreateEvent(draft));
+        }
     }
 
     pub(super) fn submit_new_contact(&mut self) {
@@ -2035,6 +2050,7 @@ impl MailApp {
             && !matches!(
                 hit,
                 UiHit::DeleteContact(_)
+                    | UiHit::DeleteEvent(_)
                     | UiHit::ComposeDiscard
                     | UiHit::FolderDelete(_)
                     | UiHit::OutboxDelete(_)
@@ -2830,9 +2846,22 @@ impl MailApp {
                 self.scroll_calendar_to_month();
                 self.dirty = true;
             }
+            UiHit::CalendarSetView(vm) => {
+                self.cal_view_mode = vm;
+                self.cal_scroll = 0.0;
+                self.dirty = true;
+            }
+            UiHit::ToggleCalendarAccount(acc_id) => {
+                if !self.hidden_calendar_accounts.remove(&acc_id) {
+                    self.hidden_calendar_accounts.insert(acc_id);
+                }
+                self.dirty = true;
+            }
             UiHit::CalendarDay(day) => {
                 self.cal_scroll_target = Some(day);
                 self.cal_picked_day = Some(day);
+                self.cal_year = day.year();
+                self.cal_month = day.month();
                 if let Some(ev) = self.events.iter().find(|e| e.covers_day(day)) {
                     self.selected_event_id = Some(ev.id.clone());
                 }
@@ -2840,6 +2869,28 @@ impl MailApp {
             }
             UiHit::SelectEvent(id) => {
                 self.selected_event_id = Some(id);
+                self.dirty = true;
+            }
+            UiHit::EditEvent(id) => {
+                if let Some(ev) = self.events.iter().find(|e| e.id == id).cloned() {
+                    self.event_modal.open_edit(&ev);
+                    self.focus = FocusTarget::EventTitle;
+                    self.dirty = true;
+                }
+            }
+            UiHit::DeleteEvent(id) => {
+                if self.confirm_destructive(UiHit::DeleteEvent(id.clone())) {
+                    if let Some(ev) = self.events.iter().find(|e| e.id == id).cloned() {
+                        self.worker.send(WorkerCmd::DeleteEvent {
+                            account_id: ev.account_id,
+                            event_id: ev.id,
+                            remote_id: ev.remote_id,
+                        });
+                    }
+                }
+            }
+            UiHit::EventCycleRecurrence => {
+                self.event_modal.recurrence = self.event_modal.recurrence.next();
                 self.dirty = true;
             }
             UiHit::RespondEvent(event_id, status) => {

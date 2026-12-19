@@ -52,8 +52,8 @@ use crate::ui::{
     ReaderFindState, ReaderSelection, UiHit,
 };
 use crate::views::{
-    self, AppMode, ContactFilter, ContextMenuState, FolderModalState, MoveFolderModalState,
-    NewContactModalState, NewEventModalState, SourceModalState,
+    self, AppMode, CalendarViewMode, ContactFilter, ContextMenuState, FolderModalState,
+    MoveFolderModalState, NewContactModalState, NewEventModalState, SourceModalState,
 };
 use crate::waker::Waker;
 use crate::wizard::{default_label, explain_error, WizardStep};
@@ -191,6 +191,8 @@ pub(crate) struct MailApp {
     pub(crate) decrypt_job: Option<std::sync::mpsc::Receiver<std::result::Result<Message, String>>>,
     pub(crate) events: Vec<CalendarEvent>,
     pub(crate) selected_event_id: Option<String>,
+    pub(crate) cal_view_mode: CalendarViewMode,
+    pub(crate) hidden_calendar_accounts: HashSet<String>,
     pub(crate) cal_year: i32,
     pub(crate) cal_month: u32,
     pub(crate) cal_scroll: f32,
@@ -965,6 +967,11 @@ impl MailApp {
                 conversation: &self.conversation,
                 events: &self.events,
                 selected_event_id: self.selected_event_id.as_deref(),
+                cal_view_mode: self.cal_view_mode,
+                cal_anchor_day: self
+                    .cal_picked_day
+                    .unwrap_or_else(|| Local::now().date_naive()),
+                hidden_calendar_accounts: &self.hidden_calendar_accounts,
                 cal_year: self.cal_year,
                 cal_month: self.cal_month,
                 cal_scroll: self.cal_scroll,

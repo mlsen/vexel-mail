@@ -31,6 +31,7 @@ pub use model::{
     parse_mailto_uri, Account, Attachment, CalendarEvent, Contact, ContactSource,
     EventResponseStatus, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,
     MailtoIntent, MeetingInvite, Message, NewEventDraft, OutboxItem, OutgoingDraft, ProtocolKind,
+    RecurrenceRule,
 };
 pub use model::{AutoReplySettings, AutoReplyStatus, ExternalAudience};
 pub use rich_html::{

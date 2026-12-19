@@ -1074,7 +1074,7 @@ impl GraphBackend {
                 })
             })
             .collect();
-        let payload = json!({
+        let mut payload = json!({
             "subject": draft.title.trim(),
             "body": { "contentType": "Text", "content": draft.body },
             "start": { "dateTime": draft.start_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" },
@@ -1082,6 +1082,9 @@ impl GraphBackend {
             "location": { "displayName": draft.location.trim() },
             "attendees": attendees
         });
+        if let Some(rec) = graph_recurrence_json(draft) {
+            payload["recurrence"] = rec;
+        }
         let url = format!("{GRAPH_BASE}/me/events");
         let created: GraphEventItem =
             graph_post_json_returning(&url, &self.access_token, &payload)?;
@@ -1103,6 +1106,52 @@ impl GraphBackend {
         };
         store.upsert_event(&ev)?;
         Ok(ev)
+    }
+
+    pub fn update_event(
+        &self,
+        store: &MailStore,
+        event_id: &str,
+        remote_id: &str,
+        draft: &NewEventDraft,
+    ) -> Result<CalendarEvent> {
+        let mut payload = json!({
+            "subject": draft.title.trim(),
+            "body": { "contentType": "Text", "content": draft.body },
+            "start": { "dateTime": draft.start_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" },
+            "end": { "dateTime": draft.end_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" },
+            "location": { "displayName": draft.location.trim() }
+        });
+        if let Some(rec) = graph_recurrence_json(draft) {
+            payload["recurrence"] = rec;
+        }
+        let url = format!("{GRAPH_BASE}/me/events/{remote_id}");
+        graph_patch_json(&url, &self.access_token, &payload)?;
+        let ev = CalendarEvent {
+            id: event_id.to_string(),
+            account_id: self.cfg.id.clone(),
+            remote_id: remote_id.to_string(),
+            title: draft.title.trim().to_string(),
+            start_at: draft.start_at,
+            end_at: draft.end_at,
+            location: draft.location.trim().to_string(),
+            organizer_name: self.cfg.sender_display_name().to_string(),
+            organizer_email: self.cfg.email.clone(),
+            is_all_day: false,
+            response_status: EventResponseStatus::Organizer,
+            body_preview: draft.body.clone(),
+            meeting_url: None,
+            reminder_minutes: None,
+        };
+        store.upsert_event(&ev)?;
+        Ok(ev)
+    }
+
+    pub fn delete_event(&self, store: &MailStore, event_id: &str, remote_id: &str) -> Result<()> {
+        let url = format!("{GRAPH_BASE}/me/events/{remote_id}");
+        graph_request("DELETE", &url, &self.access_token, None, false)?;
+        store.delete_event(event_id)?;
+        Ok(())
     }
 
     pub fn respond_to_event(
@@ -1356,6 +1405,48 @@ struct GraphZonedTime {
 
 /// Graph answers in the mailbox's time zone (often "W. Europe Standard Time"): UTC as is,
 /// anything else is taken as this machine's local time.
+fn graph_recurrence_json(draft: &NewEventDraft) -> Option<serde_json::Value> {
+    use crate::model::RecurrenceRule;
+    use chrono::Datelike;
+    let start = draft.start_at.date_naive();
+    let day_name = match start.weekday() {
+        chrono::Weekday::Mon => "monday",
+        chrono::Weekday::Tue => "tuesday",
+        chrono::Weekday::Wed => "wednesday",
+        chrono::Weekday::Thu => "thursday",
+        chrono::Weekday::Fri => "friday",
+        chrono::Weekday::Sat => "saturday",
+        chrono::Weekday::Sun => "sunday",
+    };
+    let pattern = match draft.recurrence {
+        RecurrenceRule::None => return None,
+        RecurrenceRule::Daily => json!({ "type": "daily", "interval": 1 }),
+        RecurrenceRule::Weekly => json!({
+            "type": "weekly",
+            "interval": 1,
+            "daysOfWeek": [day_name],
+        }),
+        RecurrenceRule::Monthly => json!({
+            "type": "absoluteMonthly",
+            "interval": 1,
+            "dayOfMonth": start.day(),
+        }),
+        RecurrenceRule::Yearly => json!({
+            "type": "absoluteYearly",
+            "interval": 1,
+            "dayOfMonth": start.day(),
+            "month": start.month(),
+        }),
+    };
+    Some(json!({
+        "pattern": pattern,
+        "range": {
+            "type": "noEnd",
+            "startDate": start.format("%Y-%m-%d").to_string(),
+        }
+    }))
+}
+
 fn graph_zoned_time(t: &GraphZonedTime) -> Option<DateTime<Utc>> {
     if t.time_zone.is_empty() || t.time_zone.eq_ignore_ascii_case("UTC") {
         return parse_graph_datetime(&t.date_time);

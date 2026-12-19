@@ -348,6 +348,83 @@ impl DavClient {
             reminder_minutes: None,
         })
     }
+
+    /// Updates an existing CalDAV event at its resource href (the part of `remote_id` before `#`).
+    pub fn update_event(
+        &self,
+        base_url: &str,
+        remote_id: &str,
+        draft: &NewEventDraft,
+        organizer: (&str, &str),
+    ) -> Result<CalendarEvent> {
+        let href = remote_id.split('#').next().unwrap_or(remote_id);
+        let target = resolve(base_url, href)?;
+        let uid = href
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.strip_suffix(".ics"))
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{}@vexel-mail", uuid::Uuid::new_v4()));
+        let ics = event_ics(&uid, draft, organizer);
+        let resp = https_agent()?
+            .request("PUT", &target)
+            .set("Authorization", &self.auth)
+            .set("Content-Type", "text/calendar; charset=utf-8")
+            .send_string(&ics);
+        match resp {
+            Ok(_) => {}
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(CoreError::Backend(format!("CalDAV PUT: HTTP {code}")))
+            }
+            Err(err) => {
+                return Err(CoreError::Backend(tf(
+                    "mail.core.dav.network_error",
+                    &[("err", &err.to_string())],
+                )))
+            }
+        }
+        let key = format!("{href}#{}", draft.start_at.to_rfc3339());
+        Ok(CalendarEvent {
+            id: format!("dav-{}-{:016x}", self.account_id, fnv(&key)),
+            account_id: self.account_id.clone(),
+            remote_id: key,
+            title: draft.title.trim().to_string(),
+            start_at: draft.start_at,
+            end_at: draft.end_at,
+            location: draft.location.trim().to_string(),
+            organizer_name: organizer.0.to_string(),
+            organizer_email: organizer.1.to_string(),
+            is_all_day: false,
+            response_status: EventResponseStatus::Organizer,
+            body_preview: draft.body.clone(),
+            meeting_url: None,
+            reminder_minutes: None,
+        })
+    }
+
+    /// Deletes a CalDAV event at its resource href (HTTP DELETE).
+    pub fn delete_event(&self, base_url: &str, remote_id: &str) -> Result<()> {
+        let href = remote_id.split('#').next().unwrap_or(remote_id);
+        if href.is_empty() || !href.contains('/') {
+            return Ok(());
+        }
+        let target = resolve(base_url, href)?;
+        let resp = https_agent()?
+            .request("DELETE", &target)
+            .set("Authorization", &self.auth)
+            .call();
+        match resp {
+            Ok(_) | Err(ureq::Error::Status(404 | 410, _)) => Ok(()),
+            Err(ureq::Error::Status(code, _)) => {
+                Err(CoreError::Backend(format!("CalDAV DELETE: HTTP {code}")))
+            }
+            Err(err) => Err(CoreError::Backend(tf(
+                "mail.core.dav.network_error",
+                &[("err", &err.to_string())],
+            ))),
+        }
+    }
 }
 
 /// iCalendar object for a new event (times in UTC, attendees invited by the server if it
@@ -367,6 +444,9 @@ fn event_ics(uid: &str, draft: &NewEventDraft, organizer: (&str, &str)) -> Strin
     out.push_str(&format!("DTSTAMP:{}\r\n", t(Utc::now())));
     out.push_str(&format!("DTSTART:{}\r\n", t(draft.start_at)));
     out.push_str(&format!("DTEND:{}\r\n", t(draft.end_at)));
+    if let Some(rrule) = draft.recurrence.rrule_str() {
+        out.push_str(&format!("RRULE:{rrule}\r\n"));
+    }
     out.push_str(&format!("SUMMARY:{}\r\n", esc(draft.title.trim())));
     if !draft.location.trim().is_empty() {
         out.push_str(&format!("LOCATION:{}\r\n", esc(draft.location.trim())));
@@ -645,8 +725,10 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
             location: String::new(),
             attendees: vec!["b@x.de".into()],
             body: "Zeile\nZwei".into(),
+            recurrence: crate::model::RecurrenceRule::Weekly,
         };
         let ics = event_ics("u@x", &draft, ("Anna", "anna@x.de"));
+        assert!(ics.contains("RRULE:FREQ=WEEKLY\r\n"));
         assert!(ics.contains("SUMMARY:Review\\; Q1\\, final\r\n"));
         assert!(ics.contains("DTSTART:20261215T090000Z\r\n"));
         assert!(ics.contains("DESCRIPTION:Zeile\\nZwei\r\n"));

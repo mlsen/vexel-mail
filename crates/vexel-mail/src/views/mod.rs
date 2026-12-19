@@ -3,7 +3,8 @@ mod contacts;
 mod modals;
 
 pub use calendar::{
-    agenda_offset_for_day, render_calendar_view, render_new_event_modal, NewEventModalState,
+    agenda_offset_for_day, render_calendar_view, render_new_event_modal, CalendarViewMode,
+    NewEventModalState,
 };
 pub use contacts::{render_contacts_view, render_new_contact_modal, NewContactModalState};
 pub use modals::{

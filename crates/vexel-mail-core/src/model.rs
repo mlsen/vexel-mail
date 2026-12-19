@@ -975,6 +975,39 @@ impl CalendarEvent {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecurrenceRule {
+    #[default]
+    None,
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
+impl RecurrenceRule {
+    pub fn rrule_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Daily => Some("FREQ=DAILY"),
+            Self::Weekly => Some("FREQ=WEEKLY"),
+            Self::Monthly => Some("FREQ=MONTHLY"),
+            Self::Yearly => Some("FREQ=YEARLY"),
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::None => Self::Daily,
+            Self::Daily => Self::Weekly,
+            Self::Weekly => Self::Monthly,
+            Self::Monthly => Self::Yearly,
+            Self::Yearly => Self::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewEventDraft {
     pub account_id: String,
@@ -984,6 +1017,8 @@ pub struct NewEventDraft {
     pub location: String,
     pub attendees: Vec<String>,
     pub body: String,
+    #[serde(default)]
+    pub recurrence: RecurrenceRule,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

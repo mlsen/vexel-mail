@@ -48,8 +48,8 @@ use crate::settings::SettingsState;
 use crate::theme::resolve_initial_theme;
 use crate::ui::{AccountModalState, ComposeState, FocusTarget, MailRenderer, ReaderFindState};
 use crate::views::{
-    AppMode, ContactFilter, ContextMenuState, FolderModalState, MoveFolderModalState,
-    NewContactModalState, NewEventModalState, SourceModalState,
+    AppMode, CalendarViewMode, ContactFilter, ContextMenuState, FolderModalState,
+    MoveFolderModalState, NewContactModalState, NewEventModalState, SourceModalState,
 };
 use crate::waker::Waker;
 use crate::worker::{SyncWorker, WorkerCmd};
@@ -227,6 +227,8 @@ fn main() {
         sync_limit: cfg.sync_limit,
         events: Vec::new(),
         selected_event_id: None,
+        cal_view_mode: CalendarViewMode::Agenda,
+        hidden_calendar_accounts: HashSet::new(),
         cal_year: today_now.year(),
         cal_month: today_now.month(),
         cal_scroll: 0.0,
