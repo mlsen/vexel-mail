@@ -2199,6 +2199,7 @@ dependencies = [
  "chrono",
  "clap",
  "libc",
+ "serde_json",
  "smithay-client-toolkit",
  "toml",
  "tracing",
