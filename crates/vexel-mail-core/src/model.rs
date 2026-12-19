@@ -299,6 +299,65 @@ pub fn forward_subject(subject: &str) -> String {
     }
 }
 
+/// A mail waiting in the outbox because it could not be sent (no connection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxItem {
+    pub id: String,
+    pub draft: OutgoingDraft,
+    pub created_at: DateTime<Utc>,
+    pub attempts: u32,
+    pub last_error: String,
+    pub next_attempt_at: DateTime<Utc>,
+}
+
+/// Wait before the next automatic send attempt: 1, 2, 5, 10, then 30 minutes.
+pub fn outbox_backoff(attempts: u32) -> chrono::Duration {
+    let minutes = match attempts {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 5,
+        4 => 10,
+        _ => 30,
+    };
+    chrono::Duration::minutes(minutes)
+}
+
+/// Whether a send error looks like a connection problem (worth retrying from the outbox)
+/// rather than a rejection (wrong address, authentication, mail too large).
+pub fn is_transient_send_error(error: &str) -> bool {
+    let e = error.to_lowercase();
+    if e.contains("permanent") || e.contains("authentication") || e.contains("ungültig") {
+        return false;
+    }
+    [
+        "netzwerk",
+        "network",
+        "connection",
+        "verbindung",
+        "timed out",
+        "timeout",
+        "zeitüberschreitung",
+        "dns",
+        "lookup",
+        "resolve",
+        "unreachable",
+        "refused",
+        "no route",
+        "temporar",
+        "transient",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "broken pipe",
+        "reset by peer",
+        "tls",
+    ]
+    .iter()
+    .any(|needle| e.contains(needle))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutgoingDraft {
     pub account_id: String,
@@ -688,6 +747,30 @@ mod subject_tests {
         assert!(!ev.covers_day(d(22)), "exclusive end at midnight");
         ev.end_at = ev.start_at;
         assert_eq!(ev.day_span(), (d(20), d(20)));
+    }
+
+    #[test]
+    fn send_errors_are_classified_for_the_outbox() {
+        assert!(is_transient_send_error(
+            "SMTP-Fehler: Connection error: Network is unreachable (os error 101)"
+        ));
+        assert!(is_transient_send_error(
+            "M365-Versandfehler: Graph Netzwerkfehler: dns failed"
+        ));
+        assert!(is_transient_send_error(
+            "M365-Versandfehler: Microsoft Graph POST HTTP 503: busy"
+        ));
+        assert!(!is_transient_send_error(
+            "SMTP-Fehler: permanent error (550): mailbox unavailable"
+        ));
+        assert!(!is_transient_send_error(
+            "SMTP-Fehler: permanent error (535): authentication failed"
+        ));
+        assert!(!is_transient_send_error(
+            "Konto 'x' ist nicht (mehr) konfiguriert"
+        ));
+        assert_eq!(outbox_backoff(1), chrono::Duration::minutes(1));
+        assert_eq!(outbox_backoff(9), chrono::Duration::minutes(30));
     }
 
     #[test]

@@ -9,8 +9,8 @@ use uuid::Uuid;
 use crate::error::{CoreError, Result};
 use crate::model::{
     Account, Attachment, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder,
-    FolderRole, FolderSelection, ListFilter, MailboxCounts, MeetingInvite, Message, OutgoingDraft,
-    ProtocolKind,
+    FolderRole, FolderSelection, ListFilter, MailboxCounts, MeetingInvite, Message, OutboxItem,
+    OutgoingDraft, ProtocolKind,
 };
 
 /// Rows the mail list shows before "Ältere laden" is used.
@@ -183,6 +183,18 @@ impl MailStore {
         let _ = self
             .conn
             .execute("ALTER TABLE events ADD COLUMN reminder_minutes INTEGER", []);
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS outbox (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                draft_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                next_attempt_at TEXT NOT NULL
+            )",
+            [],
+        )?;
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS reminders_fired (
                 event_id TEXT NOT NULL,
@@ -1424,6 +1436,96 @@ impl MailStore {
         Ok(removed)
     }
 
+    /// Queues a mail that could not be sent; retried from `next_attempt_at` on.
+    pub fn outbox_add(&self, id: &str, draft: &OutgoingDraft, error: &str) -> Result<()> {
+        let now = Utc::now();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO outbox
+                (id, account_id, draft_json, created_at, attempts, last_error, next_attempt_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+            params![
+                id,
+                draft.account_id,
+                serde_json::to_string(draft)?,
+                now.to_rfc3339(),
+                error,
+                (now + crate::model::outbox_backoff(1)).to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn outbox_list(&self) -> Result<Vec<OutboxItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, draft_json, created_at, attempts, last_error, next_attempt_at
+             FROM outbox ORDER BY created_at ASC",
+        )?;
+        let parse = |s: String| {
+            DateTime::parse_from_rfc3339(&s)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now())
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, json, created, attempts, last_error, next) = row?;
+            let Ok(draft) = serde_json::from_str::<OutgoingDraft>(&json) else {
+                continue;
+            };
+            out.push(OutboxItem {
+                id,
+                draft,
+                created_at: parse(created),
+                attempts: attempts.max(0) as u32,
+                last_error,
+                next_attempt_at: parse(next),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn outbox_count(&self) -> Result<usize> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Records another failed attempt and schedules the next one.
+    pub fn outbox_failed_again(&self, id: &str, error: &str) -> Result<()> {
+        let attempts: i64 = self
+            .conn
+            .query_row(
+                "SELECT attempts FROM outbox WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+            + 1;
+        let next = Utc::now() + crate::model::outbox_backoff(attempts.max(0) as u32);
+        self.conn.execute(
+            "UPDATE outbox SET attempts = ?1, last_error = ?2, next_attempt_at = ?3 WHERE id = ?4",
+            params![attempts, error, next.to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn outbox_remove(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     /// Whether the reminder for this occurrence (event id + start) was already shown, also in
     /// an earlier session.
     pub fn reminder_fired(&self, event_id: &str, start_at: DateTime<Utc>) -> Result<bool> {
@@ -1927,6 +2029,30 @@ mod tests {
             store.folder_status_key(&inboxes[0].id).unwrap().as_deref(),
             Some("3:17")
         );
+    }
+
+    #[test]
+    fn outbox_queue_round_trip() {
+        let store = MailStore::open_in_memory().unwrap();
+        let draft = OutgoingDraft {
+            account_id: "acc".into(),
+            to: vec!["a@b.de".into()],
+            subject: "Hallo".into(),
+            ..Default::default()
+        };
+        assert_eq!(store.outbox_count().unwrap(), 0);
+        store.outbox_add("o1", &draft, "offline").unwrap();
+        let items = store.outbox_list().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].draft, draft);
+        assert_eq!(items[0].attempts, 1);
+        assert!(items[0].next_attempt_at > Utc::now());
+        store.outbox_failed_again("o1", "still offline").unwrap();
+        let item = store.outbox_list().unwrap().remove(0);
+        assert_eq!(item.attempts, 2);
+        assert_eq!(item.last_error, "still offline");
+        store.outbox_remove("o1").unwrap();
+        assert_eq!(store.outbox_count().unwrap(), 0);
     }
 
     #[test]

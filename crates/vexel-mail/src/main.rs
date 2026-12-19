@@ -44,8 +44,8 @@ use vexel_mail_core::{
     parse_mailto_uri, poll_device_code, sanitize_html_for_browser, save_token_bundle,
     seed_demo_data_if_empty, start_device_code, Account, AccountConfig, AppConfig, CalendarEvent,
     Contact, ContactSource, CredentialStore, Folder, FolderRole, FolderSelection, GraphBackend,
-    ImapBackend, ListFilter, MailStore, MailboxCounts, Message, NewEventDraft, OutgoingDraft,
-    ProtocolKind, SecretStorageKind,
+    ImapBackend, ListFilter, MailStore, MailboxCounts, Message, NewEventDraft, OutboxItem,
+    OutgoingDraft, ProtocolKind, SecretStorageKind,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
@@ -73,6 +73,7 @@ use crate::worker::{spawn_detached, PendingMove, SyncWorker, WorkerCmd, WorkerEv
 
 const BTN_LEFT: u32 = 0x110;
 const REMINDER_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+const OUTBOX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a delete/archive/move can be undone before it is carried out on the server.
 const UNDO_WINDOW: Duration = Duration::from_secs(7);
 
@@ -689,6 +690,10 @@ struct MailApp {
     account_modal: AccountModalState,
     move_modal: MoveFolderModalState,
     folder_modal: FolderModalState,
+    /// Mails waiting in the outbox, and whether its dialog is open.
+    outbox: Vec<OutboxItem>,
+    outbox_open: bool,
+    next_outbox_flush: Instant,
     event_modal: NewEventModalState,
     contact_modal: NewContactModalState,
     focus: FocusTarget,
@@ -719,6 +724,7 @@ impl MailApp {
             || self.account_modal.open
             || self.move_modal.open
             || self.folder_modal.open
+            || self.outbox_open
             || self.event_modal.open
             || self.contact_modal.open
     }
@@ -735,6 +741,10 @@ impl MailApp {
         self.account_unread = self.store.account_unread_counts().unwrap_or_default();
         self.folders = self.store.list_folders().unwrap_or_default();
         self.counts = self.store.counts().unwrap_or_default();
+        self.outbox = self.store.outbox_list().unwrap_or_default();
+        if self.outbox.is_empty() {
+            self.outbox_open = false;
+        }
         if let Some(idx) = self.selected_list_position() {
             self.selected_idx = idx;
         }
@@ -1104,6 +1114,15 @@ impl MailApp {
                 WorkerEvent::SyncFinished { summary, fetched } => {
                     self.syncing = false;
                     self.reload_from_store();
+                    if !self.outbox.is_empty() {
+                        // A sync got through, so the connection is back: don't wait for the
+                        // back-off.
+                        self.worker.send(WorkerCmd::FlushOutbox {
+                            force: true,
+                            report: false,
+                        });
+                        self.next_outbox_flush = Instant::now() + OUTBOX_RETRY_INTERVAL;
+                    }
                     self.set_status(summary);
                     if fetched > 0 {
                         let body = if fetched == 1 {
@@ -1647,6 +1666,19 @@ impl MailApp {
     /// Desktop notification when a calendar event's reminder is due. Each occurrence is
     /// reminded once (remembered in the cache, also across restarts); one that started more than
     /// 5 minutes ago while the app was closed is skipped.
+    /// Retries the outbox every minute while mails wait in it (the worker skips the ones whose
+    /// back-off hasn't passed yet).
+    fn tick_outbox(&mut self) {
+        if self.outbox.is_empty() || Instant::now() < self.next_outbox_flush {
+            return;
+        }
+        self.next_outbox_flush = Instant::now() + OUTBOX_RETRY_INTERVAL;
+        self.worker.send(WorkerCmd::FlushOutbox {
+            force: false,
+            report: false,
+        });
+    }
+
     fn check_reminders(&mut self) {
         let now = Instant::now();
         if now < self.next_reminder_check {
@@ -2194,6 +2226,7 @@ impl MailApp {
                     | UiHit::DeleteContact(_)
                     | UiHit::ComposeDiscard
                     | UiHit::FolderDelete(_)
+                    | UiHit::OutboxDelete(_)
             )
         {
             self.armed_delete = None;
@@ -2202,6 +2235,33 @@ impl MailApp {
         match hit {
             UiHit::ModalBackdrop => {}
             UiHit::ManageFolders => self.open_folder_modal(),
+            UiHit::OpenOutbox => {
+                self.outbox = self.store.outbox_list().unwrap_or_default();
+                self.outbox_open = true;
+                self.dirty = true;
+            }
+            UiHit::OutboxClose => {
+                self.outbox_open = false;
+                self.dirty = true;
+            }
+            UiHit::OutboxSendNow => {
+                self.worker.send(WorkerCmd::FlushOutbox {
+                    force: true,
+                    report: true,
+                });
+                self.next_outbox_flush = Instant::now() + OUTBOX_RETRY_INTERVAL;
+                self.set_status("Postausgang wird gesendet…");
+            }
+            UiHit::OutboxEdit(id) => {
+                self.outbox_open = false;
+                self.worker.send(WorkerCmd::OutboxTake { id });
+                self.dirty = true;
+            }
+            UiHit::OutboxDelete(id) => {
+                if self.confirm_destructive(UiHit::OutboxDelete(id.clone())) {
+                    self.worker.send(WorkerCmd::OutboxDelete { id });
+                }
+            }
             UiHit::FolderModalClose => {
                 self.folder_modal.open = false;
                 self.focus = FocusTarget::None;
@@ -2971,6 +3031,8 @@ impl MailApp {
                 selected_message: self.selected_message.as_ref(),
                 multi_selected: &self.multi_selected,
                 undo_label: self.undo.as_ref().map(|u| u.label.as_str()),
+                outbox: &self.outbox,
+                outbox_open: self.outbox_open,
                 events: &self.events,
                 selected_event_id: self.selected_event_id.as_deref(),
                 cal_year: self.cal_year,
@@ -3057,6 +3119,14 @@ impl MailApp {
 
         if ctrl && matches!(keysym, Keysym::q | Keysym::Q) {
             self.exit = true;
+            return;
+        }
+
+        if self.outbox_open {
+            if keysym == Keysym::Escape {
+                self.outbox_open = false;
+                self.dirty = true;
+            }
             return;
         }
 
@@ -3942,6 +4012,7 @@ impl PointerHandler for MailApp {
                         || self.account_modal.open
                         || self.move_modal.open
                         || self.folder_modal.open
+                        || self.outbox_open
                         || self.event_modal.open
                         || self.contact_modal.open
                     {
@@ -4174,6 +4245,9 @@ fn main() {
         account_modal: AccountModalState::new(),
         move_modal: MoveFolderModalState::new(),
         folder_modal: FolderModalState::new(),
+        outbox: Vec::new(),
+        outbox_open: false,
+        next_outbox_flush: Instant::now() + OUTBOX_RETRY_INTERVAL,
         event_modal: NewEventModalState::new(),
         contact_modal: NewContactModalState::new(),
         focus: FocusTarget::None,
@@ -4242,6 +4316,7 @@ fn main() {
         app.poll_attachment_picker();
         app.poll_save_job();
         app.check_reminders();
+        app.tick_outbox();
         while let Some(rk) = app.key_repeater.poll() {
             app.handle_key_input(rk.keysym, rk.utf8.as_deref());
         }

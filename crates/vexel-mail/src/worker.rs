@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 use vexel_mail_core::{
-    delete_token_bundle, fetch_profile, login_pkce_loopback, poll_device_code, save_token_bundle,
-    start_device_code, AccountConfig, AppConfig, CalendarEvent, Contact, CredentialStore,
-    EventResponseStatus, Folder, FolderRole, GraphBackend, ImapBackend, MailStore, NewEventDraft,
-    OAuthTokenBundle, OutgoingDraft, ProtocolKind, SecretStorageKind,
+    delete_token_bundle, fetch_profile, is_transient_send_error, login_pkce_loopback,
+    poll_device_code, save_token_bundle, start_device_code, AccountConfig, AppConfig,
+    CalendarEvent, Contact, CredentialStore, EventResponseStatus, Folder, FolderRole, GraphBackend,
+    ImapBackend, MailStore, NewEventDraft, OAuthTokenBundle, OutgoingDraft, ProtocolKind,
+    SecretStorageKind,
 };
 
 use crate::waker::Waker;
@@ -40,6 +41,19 @@ pub enum WorkerCmd {
     SendDraft(OutgoingDraft),
     /// Store an unfinished mail in the account's Drafts folder (server, else local cache).
     SaveDraft(OutgoingDraft),
+    /// Retry the outbox: due mails only, or all of them (`force`: "Jetzt senden", back online).
+    FlushOutbox {
+        force: bool,
+        /// Report a still-failing connection (only when the user asked to send now).
+        report: bool,
+    },
+    /// Remove a mail from the outbox and hand it back for editing (as `SendFailed`).
+    OutboxTake {
+        id: String,
+    },
+    OutboxDelete {
+        id: String,
+    },
     SetRead {
         account_id: String,
         folder_remote: String,
@@ -706,126 +720,111 @@ fn run_worker_loop(
             }
 
             WorkerCmd::SendDraft(draft) => {
-                let send_failed = |error: String| {
-                    emit(WorkerEvent::SendFailed {
-                        draft: Box::new(draft.clone()),
-                        error,
-                    })
-                };
-                let sent_folder = store
-                    .folder_by_role(&draft.account_id, FolderRole::Sent)
-                    .ok()
-                    .flatten();
-                let Some(acc) =
-                    find_account(&mut accounts, &draft.account_id, watchers, self_cmd_tx)
-                else {
-                    if vexel_mail_core::store::DEMO_ACCOUNT_IDS.contains(&draft.account_id.as_str())
-                    {
-                        if let Some(prev) = draft.draft_id.as_deref() {
-                            let _ = store.delete_message(prev);
-                        }
-                        match store.record_sent_draft(&draft) {
-                            Ok(_) => emit(WorkerEvent::MailSent(
-                                "Lokal gespeichert (Demo-Konto / Gesendet)".into(),
+                match send_draft_now(
+                    &store,
+                    &mut accounts,
+                    &secrets,
+                    watchers,
+                    self_cmd_tx,
+                    &emit,
+                    &draft,
+                ) {
+                    Ok(msg) => emit(WorkerEvent::MailSent(msg)),
+                    Err(error) if is_transient_send_error(&error) => {
+                        match queue_in_outbox(&store, &draft, &error) {
+                            Ok(()) => emit(WorkerEvent::MailSent(
+                                "Keine Verbindung – im Postausgang, wird automatisch gesendet"
+                                    .into(),
                             )),
-                            Err(err) => send_failed(format!("Fehler: {err}")),
-                        }
-                    } else {
-                        send_failed(format!(
-                            "Konto '{}' ist nicht (mehr) konfiguriert",
-                            draft.account_id
-                        ));
-                    }
-                    continue;
-                };
-                let (res, label) = match acc.protocol {
-                    ProtocolKind::Imap => {
-                        emit(WorkerEvent::SyncStarted(format!(
-                            "Sende via SMTP ({})...",
-                            acc.email
-                        )));
-                        let sent_remote = sent_folder.as_ref().map(|f| f.remote_name.clone());
-                        let backend = ImapBackend::from_config(&acc, &secrets);
-                        let thread = draft.in_reply_to.as_deref().and_then(|id| {
-                            store.thread_headers(id).ok().flatten().or_else(|| {
-                                // Cached before thread headers were stored: fetch them once.
-                                let b = backend.as_ref().ok()?;
-                                let orig = store.get_message(id).ok().flatten()?;
-                                if orig.account_id != acc.id || is_local_only_uid(&orig.remote_uid)
-                                {
-                                    return None;
-                                }
-                                let folder = store.folder_by_id(&orig.folder_id).ok().flatten()?;
-                                let ids = b
-                                    .fetch_thread_headers(&folder.remote_name, &orig.remote_uid)
-                                    .map_err(|err| warn!(%err, "thread header backfill failed"))
-                                    .ok()
-                                    .flatten()?;
-                                let _ = store.set_thread_headers(id, &ids.0, &ids.1);
-                                Some(ids)
-                            })
-                        });
-                        (
-                            backend.and_then(|b| {
-                                b.send_smtp(
-                                    &draft,
-                                    sent_remote.as_deref(),
-                                    thread.as_ref().map(|(m, r)| (m.as_str(), r.as_str())),
-                                )
+                            Err(err) => emit(WorkerEvent::SendFailed {
+                                draft: Box::new(draft),
+                                error: format!("{error} (Postausgang: {err})"),
                             }),
-                            "SMTP-Fehler",
-                        )
-                    }
-                    ProtocolKind::Exchange365 => {
-                        emit(WorkerEvent::SyncStarted(format!(
-                            "Sende via Exchange 365 ({})...",
-                            acc.email
-                        )));
-                        let reply_to = draft
-                            .in_reply_to
-                            .as_deref()
-                            .and_then(|id| store.get_message(id).ok().flatten())
-                            .filter(|m| m.account_id == acc.id && !is_local_only_uid(&m.remote_uid))
-                            .map(|m| m.remote_uid);
-                        (
-                            // Graph stores the copy itself (saveToSentItems / reply send).
-                            GraphBackend::from_config(&acc, &secrets)
-                                .and_then(|b| b.send_mail(&draft, reply_to.as_deref()))
-                                .map(|()| true),
-                            "M365-Versandfehler",
-                        )
-                    }
-                    ProtocolKind::ExchangeOnPrem => {
-                        send_failed("Exchange On-Premises wird noch nicht unterstützt".into());
-                        continue;
-                    }
-                };
-                match res {
-                    Ok(server_has_copy) => {
-                        // Only keep a local copy when the server has none: otherwise the next
-                        // Sent sync would show the mail twice.
-                        match (server_has_copy, sent_folder) {
-                            (true, Some(folder)) => {
-                                let _ = self_cmd_tx.send(WorkerCmd::SyncFolder {
-                                    account_id: acc.id.clone(),
-                                    folder_id: folder.id,
-                                });
-                            }
-                            (true, None) => {}
-                            (false, _) => {
-                                let _ = store.record_sent_draft(&draft);
-                            }
                         }
-                        if let Some(prev) = draft.draft_id.as_deref() {
-                            delete_message_everywhere(&store, &accounts, &secrets, prev);
-                        }
-                        emit(WorkerEvent::MailSent(format!(
-                            "Gesendet an {}",
-                            draft.to.join(", ")
-                        )));
                     }
-                    Err(err) => send_failed(format!("{label}: {err}")),
+                    Err(error) => emit(WorkerEvent::SendFailed {
+                        draft: Box::new(draft),
+                        error,
+                    }),
                 }
+            }
+
+            WorkerCmd::FlushOutbox { force, report } => {
+                let now = chrono::Utc::now();
+                let items = store.outbox_list().unwrap_or_default();
+                let mut sent = 0usize;
+                for item in items
+                    .into_iter()
+                    .filter(|i| force || i.next_attempt_at <= now)
+                {
+                    match send_draft_now(
+                        &store,
+                        &mut accounts,
+                        &secrets,
+                        watchers,
+                        self_cmd_tx,
+                        &emit,
+                        &item.draft,
+                    ) {
+                        Ok(_) => {
+                            let _ = store.outbox_remove(&item.id);
+                            remove_outbox_files(&item.id);
+                            sent += 1;
+                        }
+                        Err(error) if is_transient_send_error(&error) => {
+                            let _ = store.outbox_failed_again(&item.id, &error);
+                            if report {
+                                emit(WorkerEvent::Error(format!(
+                                    "Postausgang: weiterhin keine Verbindung ({error})"
+                                )));
+                            }
+                            // Offline: the remaining mails would fail the same way.
+                            break;
+                        }
+                        Err(error) => {
+                            // Rejected for good (address, size, auth): back to compose.
+                            let _ = store.outbox_remove(&item.id);
+                            emit(WorkerEvent::SendFailed {
+                                draft: Box::new(item.draft),
+                                error: format!("Postausgang: {error}"),
+                            });
+                        }
+                    }
+                }
+                if sent > 0 {
+                    emit(WorkerEvent::MailSent(if sent == 1 {
+                        "Postausgang: 1 Nachricht gesendet".into()
+                    } else {
+                        format!("Postausgang: {sent} Nachrichten gesendet")
+                    }));
+                }
+                emit(WorkerEvent::StoreChanged);
+            }
+
+            WorkerCmd::OutboxTake { id } => {
+                // Back into compose for editing; leaves the queue.
+                if let Some(item) = store
+                    .outbox_list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|i| i.id == id)
+                {
+                    let _ = store.outbox_remove(&id);
+                    emit(WorkerEvent::SendFailed {
+                        draft: Box::new(item.draft),
+                        error: "Aus dem Postausgang zum Bearbeiten geöffnet".into(),
+                    });
+                }
+                emit(WorkerEvent::StoreChanged);
+            }
+
+            WorkerCmd::OutboxDelete { id } => {
+                let _ = store.outbox_remove(&id);
+                remove_outbox_files(&id);
+                emit(WorkerEvent::Info(
+                    "Nachricht aus dem Postausgang gelöscht".into(),
+                ));
+                emit(WorkerEvent::StoreChanged);
             }
 
             WorkerCmd::SetRead {
@@ -1513,6 +1512,161 @@ fn finish_m365_login(
 
     watchers.start(&cfg, self_cmd_tx);
     let _ = self_cmd_tx.send(WorkerCmd::SyncAccount(cfg.id));
+}
+
+/// Sends one mail (SMTP or Graph), files the copy in "Gesendet" and deletes the draft it came
+/// from. `Ok` carries the status line, `Err` the error ([`is_transient_send_error`] tells
+/// whether the outbox should retry it).
+#[allow(clippy::too_many_arguments)]
+fn send_draft_now(
+    store: &MailStore,
+    accounts: &mut Vec<AccountConfig>,
+    secrets: &CredentialStore,
+    watchers: &mut Watchers,
+    self_cmd_tx: &Sender<WorkerCmd>,
+    emit: &dyn Fn(WorkerEvent),
+    draft: &OutgoingDraft,
+) -> std::result::Result<String, String> {
+    let sent_folder = store
+        .folder_by_role(&draft.account_id, FolderRole::Sent)
+        .ok()
+        .flatten();
+    let Some(acc) = find_account(accounts, &draft.account_id, watchers, self_cmd_tx) else {
+        if vexel_mail_core::store::DEMO_ACCOUNT_IDS.contains(&draft.account_id.as_str()) {
+            if let Some(prev) = draft.draft_id.as_deref() {
+                let _ = store.delete_message(prev);
+            }
+            return match store.record_sent_draft(draft) {
+                Ok(_) => Ok("Lokal gespeichert (Demo-Konto / Gesendet)".into()),
+                Err(err) => Err(format!("Fehler: {err}")),
+            };
+        }
+        return Err(format!(
+            "Konto '{}' ist nicht (mehr) konfiguriert",
+            draft.account_id
+        ));
+    };
+    let (res, label) = match acc.protocol {
+        ProtocolKind::Imap => {
+            emit(WorkerEvent::SyncStarted(format!(
+                "Sende via SMTP ({})...",
+                acc.email
+            )));
+            let sent_remote = sent_folder.as_ref().map(|f| f.remote_name.clone());
+            let backend = ImapBackend::from_config(&acc, secrets);
+            let thread = draft.in_reply_to.as_deref().and_then(|id| {
+                store.thread_headers(id).ok().flatten().or_else(|| {
+                    // Cached before thread headers were stored: fetch them once.
+                    let b = backend.as_ref().ok()?;
+                    let orig = store.get_message(id).ok().flatten()?;
+                    if orig.account_id != acc.id || is_local_only_uid(&orig.remote_uid) {
+                        return None;
+                    }
+                    let folder = store.folder_by_id(&orig.folder_id).ok().flatten()?;
+                    let ids = b
+                        .fetch_thread_headers(&folder.remote_name, &orig.remote_uid)
+                        .map_err(|err| warn!(%err, "thread header backfill failed"))
+                        .ok()
+                        .flatten()?;
+                    let _ = store.set_thread_headers(id, &ids.0, &ids.1);
+                    Some(ids)
+                })
+            });
+            (
+                backend.and_then(|b| {
+                    b.send_smtp(
+                        draft,
+                        sent_remote.as_deref(),
+                        thread.as_ref().map(|(m, r)| (m.as_str(), r.as_str())),
+                    )
+                }),
+                "SMTP-Fehler",
+            )
+        }
+        ProtocolKind::Exchange365 => {
+            emit(WorkerEvent::SyncStarted(format!(
+                "Sende via Exchange 365 ({})...",
+                acc.email
+            )));
+            let reply_to = draft
+                .in_reply_to
+                .as_deref()
+                .and_then(|id| store.get_message(id).ok().flatten())
+                .filter(|m| m.account_id == acc.id && !is_local_only_uid(&m.remote_uid))
+                .map(|m| m.remote_uid);
+            (
+                // Graph stores the copy itself (saveToSentItems / reply send).
+                GraphBackend::from_config(&acc, secrets)
+                    .and_then(|b| b.send_mail(draft, reply_to.as_deref()))
+                    .map(|()| true),
+                "M365-Versandfehler",
+            )
+        }
+        ProtocolKind::ExchangeOnPrem => {
+            return Err("Exchange On-Premises wird noch nicht unterstützt".into());
+        }
+    };
+    match res {
+        Ok(server_has_copy) => {
+            // Only keep a local copy when the server has none: otherwise the next
+            // Sent sync would show the mail twice.
+            match (server_has_copy, sent_folder) {
+                (true, Some(folder)) => {
+                    let _ = self_cmd_tx.send(WorkerCmd::SyncFolder {
+                        account_id: acc.id.clone(),
+                        folder_id: folder.id,
+                    });
+                }
+                (true, None) => {}
+                (false, _) => {
+                    let _ = store.record_sent_draft(draft);
+                }
+            }
+            if let Some(prev) = draft.draft_id.as_deref() {
+                delete_message_everywhere(store, accounts, secrets, prev);
+            }
+            Ok(format!("Gesendet an {}", draft.to.join(", ")))
+        }
+        Err(err) => Err(format!("{label}: {err}")),
+    }
+}
+
+fn outbox_dir(id: &str) -> PathBuf {
+    AppConfig::default_data_dir().join("outbox").join(id)
+}
+
+/// Puts a mail into the outbox. Attachments are copied next to it: the originals may be moved
+/// or deleted before the connection comes back.
+fn queue_in_outbox(
+    store: &MailStore,
+    draft: &OutgoingDraft,
+    error: &str,
+) -> vexel_mail_core::Result<()> {
+    let id = format!("outbox-{}", uuid::Uuid::new_v4());
+    let mut queued = draft.clone();
+    if !draft.attachments.is_empty() {
+        let dir = outbox_dir(&id);
+        std::fs::create_dir_all(&dir)?;
+        queued.attachments = Vec::with_capacity(draft.attachments.len());
+        for (i, src) in draft.attachments.iter().enumerate() {
+            let name = Path::new(src)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("anhang-{i}"));
+            // Own sub-directory per attachment: two files of the same name both survive.
+            let target = dir.join(i.to_string()).join(name);
+            std::fs::create_dir_all(target.parent().unwrap_or(&dir))?;
+            std::fs::copy(src, &target)?;
+            queued
+                .attachments
+                .push(target.to_string_lossy().into_owned());
+        }
+    }
+    store.outbox_add(&id, &queued, error)
+}
+
+fn remove_outbox_files(id: &str) {
+    let _ = std::fs::remove_dir_all(outbox_dir(id));
 }
 
 /// Deletes a mail on its server (if it has a server copy) and from the cache. Best effort:

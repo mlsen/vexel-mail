@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use vexel_mail_core::{
     count_external_images, parse_message_blocks, Account, CalendarEvent, Contact,
     EventResponseStatus, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,
-    MailtoIntent, Message, OutgoingDraft, ProtocolKind, RichBlock,
+    MailtoIntent, Message, OutboxItem, OutgoingDraft, ProtocolKind, RichBlock,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
@@ -13,9 +13,9 @@ use vexel_ui::{
 
 use crate::views::{
     render_account_manage_tab, render_calendar_view, render_contacts_view, render_folder_modal,
-    render_move_folder_modal, render_new_contact_modal, render_new_event_modal, AppMode,
-    ContactFilter, FolderModalState, MoveFolderModalState, NewContactModalState,
-    NewEventModalState, ViewPalette,
+    render_move_folder_modal, render_new_contact_modal, render_new_event_modal,
+    render_outbox_modal, AppMode, ContactFilter, FolderModalState, MoveFolderModalState,
+    NewContactModalState, NewEventModalState, ViewPalette,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +197,11 @@ pub enum UiHit {
     FolderSubmit,
     FolderRenameStart(String),
     FolderDelete(String),
+    OpenOutbox,
+    OutboxClose,
+    OutboxSendNow,
+    OutboxEdit(String),
+    OutboxDelete(String),
 }
 
 #[derive(Debug, Clone)]
@@ -1039,6 +1044,9 @@ pub struct MailRenderInput<'a> {
     pub multi_selected: &'a HashSet<String>,
     /// Text of the undo toast while a move can still be undone.
     pub undo_label: Option<&'a str>,
+    /// Mails waiting to be sent (no connection); the dialog lists them when `outbox_open`.
+    pub outbox: &'a [OutboxItem],
+    pub outbox_open: bool,
     pub events: &'a [CalendarEvent],
     pub selected_event_id: Option<&'a str>,
     pub cal_year: i32,
@@ -1494,6 +1502,53 @@ impl MailRenderer {
                     );
                 }
                 self.hits.push((rect, UiHit::SelectFolder(sel.clone())));
+                sy += row_h + 2.0 * s;
+            }
+
+            // Outbox: only while mails are waiting for a connection.
+            if !input.outbox.is_empty() {
+                let rect = UiRect::new(sx, sy, sw, row_h);
+                if rect.contains(mx, my) {
+                    canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.0 * s, c_hover);
+                }
+                let label = badge_label(input.outbox.len() as u64);
+                let bw = badge_width(&label, 22.0, s);
+                text.draw_text_ellipsized(
+                    canvas,
+                    "Postausgang",
+                    (rect.x + 8.0 * s) as i32,
+                    rect.y as i32,
+                    (rect.w - 18.0 * s - bw) as i32,
+                    rect.h as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 12.0 * s,
+                        bold: true,
+                        color: c_warn,
+                        ..TextStyle::default()
+                    },
+                );
+                let bh = 16.0 * s;
+                let bx = rect.x + rect.w - bw - 6.0 * s;
+                let by = rect.y + (rect.h - bh) * 0.5;
+                canvas.fill_rounded_rect(bx, by, bw, bh, bh * 0.5, c_warn.with_alpha(40));
+                text.draw_text(
+                    canvas,
+                    &label,
+                    bx as i32,
+                    by as i32,
+                    bw as i32,
+                    bh as i32,
+                    TextStyle {
+                        font_family: mono_font,
+                        monospace: true,
+                        size: 10.0 * s,
+                        bold: true,
+                        color: c_warn,
+                        align: TextAlign::Center,
+                    },
+                );
+                self.hits.push((rect, UiHit::OpenOutbox));
                 sy += row_h + 2.0 * s;
             }
 
@@ -4841,9 +4896,28 @@ impl MailRenderer {
         // ===================================================================
         // 8. MOVE-TO-FOLDER, NEW EVENT & NEW CONTACT MODALS
         // ===================================================================
-        if move_modal.open || folder_modal.open || event_modal.open || contact_modal.open {
+        if move_modal.open
+            || folder_modal.open
+            || input.outbox_open
+            || event_modal.open
+            || contact_modal.open
+        {
             self.hits
                 .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
+        }
+        if input.outbox_open {
+            render_outbox_modal(
+                canvas,
+                text,
+                &pal,
+                input.outbox,
+                input.armed_delete,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
         }
         if folder_modal.open {
             render_folder_modal(
@@ -5595,6 +5669,8 @@ mod tests {
             selected_message: selected_msg.as_ref(),
             multi_selected: &multi,
             undo_label: None,
+            outbox: &[],
+            outbox_open: false,
             events: &events,
             selected_event_id: events.first().map(|e| e.id.as_str()),
             cal_year: 2026,

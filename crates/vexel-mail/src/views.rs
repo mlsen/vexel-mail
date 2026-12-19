@@ -1,6 +1,7 @@
 use chrono::{Datelike, Local, NaiveDate};
 use vexel_mail_core::{
     Account, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder, FolderRole,
+    OutboxItem,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
@@ -2557,6 +2558,224 @@ pub fn render_folder_modal(
             font_family: pal.ui_font,
             size: 10.8 * s,
             color: note.1,
+            ..TextStyle::default()
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_outbox_modal(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    pal: &ViewPalette<'_>,
+    items: &[OutboxItem],
+    armed_delete: Option<&UiHit>,
+    pointer: (f32, f32),
+    w: f32,
+    h: f32,
+    s: f32,
+    hits: &mut Vec<(UiRect, UiHit)>,
+) {
+    let (mx, my) = pointer;
+    let row_h = 48.0 * s;
+    let head_h = 34.0 * s;
+    let mw = (560.0 * s).min(w - 32.0 * s);
+    let list_max = ((h - 160.0 * s) / row_h).floor().max(1.0) as usize;
+    let shown = items.len().min(list_max);
+    let mh = head_h + 16.0 * s + (shown.max(1) as f32) * row_h + 56.0 * s;
+    let mx0 = ((w - mw) * 0.5).max(16.0 * s);
+    let my0 = ((h - mh) * 0.5).max(16.0 * s);
+
+    canvas.fill_rect(0.0, 0.0, w, h, Color::rgba(10, 12, 20, 130));
+    canvas.fill_rounded_rect(mx0, my0, mw, mh, 8.0 * s, pal.titlebar);
+    canvas.stroke_rounded_rect(mx0, my0, mw, mh, 8.0 * s, 1.0, pal.accent_border);
+    canvas.fill_rounded_rect_corners(
+        mx0 + 1.0,
+        my0 + 1.0,
+        mw - 2.0,
+        head_h,
+        7.0 * s,
+        7.0 * s,
+        0.0,
+        0.0,
+        pal.surface,
+    );
+    text.draw_text(
+        canvas,
+        &format!("Postausgang ({})", items.len()),
+        (mx0 + 12.0 * s) as i32,
+        my0 as i32,
+        (mw - 48.0 * s) as i32,
+        head_h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 12.4 * s,
+            bold: true,
+            color: pal.text,
+            ..TextStyle::default()
+        },
+    );
+    let close_r = UiRect::new(mx0 + mw - 28.0 * s, my0 + 5.0 * s, 22.0 * s, 22.0 * s);
+    text.draw_text(
+        canvas,
+        "✕",
+        close_r.x as i32,
+        close_r.y as i32,
+        close_r.w as i32,
+        close_r.h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 12.0 * s,
+            color: pal.text_sec,
+            align: TextAlign::Center,
+            ..TextStyle::default()
+        },
+    );
+    hits.push((close_r, UiHit::OutboxClose));
+
+    let mut y = my0 + head_h + 8.0 * s;
+    if items.is_empty() {
+        text.draw_text(
+            canvas,
+            "Der Postausgang ist leer.",
+            (mx0 + 14.0 * s) as i32,
+            y as i32,
+            (mw - 28.0 * s) as i32,
+            row_h as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 11.8 * s,
+                color: pal.text_muted,
+                ..TextStyle::default()
+            },
+        );
+    }
+    for item in items.iter().take(shown) {
+        let r = UiRect::new(mx0 + 12.0 * s, y, mw - 24.0 * s, row_h - 6.0 * s);
+        canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0 * s, pal.bg);
+        let btn_w = 82.0 * s;
+        let del_r = UiRect::new(
+            r.x + r.w - btn_w - 6.0 * s,
+            r.y + (r.h - 24.0 * s) * 0.5,
+            btn_w,
+            24.0 * s,
+        );
+        let edit_r = UiRect::new(del_r.x - btn_w - 6.0 * s, del_r.y, btn_w, del_r.h);
+        let text_w = edit_r.x - r.x - 18.0 * s;
+        let subject = if item.draft.subject.trim().is_empty() {
+            "(Kein Betreff)"
+        } else {
+            item.draft.subject.trim()
+        };
+        text.draw_text_ellipsized(
+            canvas,
+            &format!("{subject}  ·  an {}", item.draft.to.join(", ")),
+            (r.x + 10.0 * s) as i32,
+            (r.y + 4.0 * s) as i32,
+            text_w as i32,
+            (18.0 * s) as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 12.0 * s,
+                color: pal.text,
+                ..TextStyle::default()
+            },
+        );
+        let next = item.next_attempt_at.with_timezone(&Local);
+        let detail = format!(
+            "{} Versuch{} · nächster um {} · {}",
+            item.attempts,
+            if item.attempts == 1 { "" } else { "e" },
+            next.format("%H:%M"),
+            item.last_error
+        );
+        text.draw_text_ellipsized(
+            canvas,
+            &detail,
+            (r.x + 10.0 * s) as i32,
+            (r.y + 22.0 * s) as i32,
+            text_w as i32,
+            (16.0 * s) as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 10.6 * s,
+                color: pal.text_muted,
+                ..TextStyle::default()
+            },
+        );
+        draw_subtle_button(
+            canvas,
+            text,
+            edit_r,
+            "Bearbeiten",
+            edit_r.contains(mx, my),
+            pal.surface,
+            pal.hover,
+            pal.border_soft,
+            pal.text_sec,
+            pal.ui_font,
+            11.0 * s,
+            s,
+        );
+        hits.push((edit_r, UiHit::OutboxEdit(item.id.clone())));
+        let del_hit = UiHit::OutboxDelete(item.id.clone());
+        let armed = armed_delete == Some(&del_hit);
+        draw_subtle_button(
+            canvas,
+            text,
+            del_r,
+            if armed { "Wirklich?" } else { "Löschen" },
+            del_r.contains(mx, my) || armed,
+            pal.surface,
+            pal.err.with_alpha(36),
+            pal.border_soft,
+            pal.err,
+            pal.ui_font,
+            11.0 * s,
+            s,
+        );
+        hits.push((del_r, del_hit));
+        y += row_h;
+    }
+
+    let send_w = 140.0 * s;
+    let send_r = UiRect::new(
+        mx0 + mw - 12.0 * s - send_w,
+        my0 + mh - 40.0 * s,
+        send_w,
+        28.0 * s,
+    );
+    if !items.is_empty() {
+        canvas.fill_rounded_rect(send_r.x, send_r.y, send_r.w, send_r.h, 5.0 * s, pal.accent);
+        text.draw_text(
+            canvas,
+            "Jetzt senden",
+            send_r.x as i32,
+            send_r.y as i32,
+            send_r.w as i32,
+            send_r.h as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 12.0 * s,
+                bold: true,
+                color: pal.accent_text,
+                align: TextAlign::Center,
+                ..TextStyle::default()
+            },
+        );
+        hits.push((send_r, UiHit::OutboxSendNow));
+    }
+    text.draw_text_ellipsized(
+        canvas,
+        "Wird automatisch gesendet, sobald die Verbindung wieder steht.",
+        (mx0 + 14.0 * s) as i32,
+        send_r.y as i32,
+        (send_r.x - mx0 - 24.0 * s) as i32,
+        send_r.h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 10.8 * s,
+            color: pal.text_muted,
             ..TextStyle::default()
         },
     );
