@@ -1,1 +1,148 @@
 [mail.worker]
+# The worker itself
+restarted = "Internal error in the sync worker – restarted"
+cache_open_failed = "The worker could not open the SQLite cache"
+
+# Syncing accounts and folders, loading older mail
+[mail.worker.sync]
+demo_mode = "Demo mode · Add your own accounts under Settings › Accounts"
+accounts.one = "Syncing {count} account..."
+accounts.other = "Syncing {count} accounts..."
+done.one = "Sync OK · {count} new, {updated} updated"
+done.other = "Sync OK · {count} new, {updated} updated"
+account = "Syncing {email}..."
+account_delta = "M365 delta sync {email}..."
+account_done.one = "{email} up to date · {count} new, {updated} updated"
+account_done.other = "{email} up to date · {count} new, {updated} updated"
+folder = "Loading folder {folder}..."
+folder_done.one = "{folder}: {count} new"
+folder_done.other = "{folder}: {count} new"
+older = "Loading older messages..."
+older_done.zero = "No older messages on the server"
+older_done.one = "Loaded {count} older message"
+older_done.other = "Loaded {count} older messages"
+
+# Full-text search on the servers
+[mail.worker.search]
+started = "Searching the server for “{query}”..."
+failed = "Server search {email}: {err}"
+done.zero = "Server search “{query}”: no more results"
+done.one = "Server search “{query}”: loaded {count} more result"
+done.other = "Server search “{query}”: loaded {count} more results"
+
+# Saving drafts
+[mail.worker.draft]
+saved = "Draft saved"
+saved_local_only = "Draft saved locally only ({err})"
+saved_local_encrypted = "Draft saved locally only (will be sent encrypted)"
+saved_local = "Draft saved locally"
+save_failed = "Could not save the draft: {err}"
+
+# Sending
+[mail.worker.send]
+demo_saved = "Saved locally (demo account / Sent)"
+error = "Error: {err}"
+account_missing = "Account '{account}' is no longer configured"
+smtp = "Sending via SMTP ({email})..."
+smtp_error = "SMTP error: {err}"
+m365 = "Sending via Exchange 365 ({email})..."
+m365_error = "M365 send error: {err}"
+on_prem = "Exchange on-premises is not supported yet"
+sent_to = "Sent to {to}"
+
+# Outbox
+[mail.worker.outbox]
+queued = "No connection – in the Outbox, will be sent automatically"
+queue_failed = "{error} (Outbox: {err})"
+still_offline = "Outbox: still no connection ({error})"
+rejected = "Outbox: {error}"
+sent.one = "Outbox: {count} message sent"
+sent.other = "Outbox: {count} messages sent"
+taken = "Opened from the Outbox for editing"
+deleted = "Message deleted from the Outbox"
+attachment_fallback = "attachment-{n}"
+
+# Automatic replies
+[mail.worker.auto_reply]
+m365_only = "Automatic replies are only available for Microsoft 365 accounts"
+load_failed = "Could not load automatic replies: {err}"
+account_not_found = "Account not found"
+disabled = "Automatic replies turned off"
+enabled = "Automatic replies turned on"
+scheduled = "Automatic replies scheduled for the period"
+save_failed = "Could not save automatic replies: {err}"
+
+# Folders
+[mail.worker.folder]
+unsupported = "Not supported for this account"
+created = "Folder “{folder}” created"
+create_failed = "Could not create the folder: {err}"
+renamed = "Renamed “{old}” to “{new}”"
+rename_failed = "Rename failed: {err}"
+system_folder = "System folders can't be deleted"
+deleted = "Folder “{folder}” deleted"
+delete_failed = "Could not delete the folder: {err}"
+
+# Moving mails
+[mail.worker.move]
+failed.one = "Move failed: {err}"
+failed.other = "Could not move {count} messages: {err}"
+
+# Accounts
+[mail.worker.account]
+checking = "Checking connection to {host}..."
+password_save_failed = "Could not save the password: {err}"
+config_save_failed = "Could not save the config: {err}"
+added = "{info} · Password in {storage}"
+connection_failed = "Connection failed: {err}"
+remove_failed = "Could not remove the account: {err}"
+config_error = "Config error: {err}"
+settings_saved = "Account settings saved"
+
+# Microsoft 365 sign-in
+[mail.worker.m365]
+pkce_started = "Starting Exchange 365 browser sign-in (PKCE)..."
+device_code = "Requesting a Microsoft device code..."
+login_failed = "M365 sign-in failed: {err}"
+profile_failed = "Could not fetch the profile (/me): {err}"
+token_save_failed = "Could not save the OAuth2 token: {err}"
+connected = "Exchange 365 connected ({email}) · Token in {storage}"
+
+# Calendar
+[mail.worker.calendar]
+syncing = "Syncing calendar & contacts..."
+scope_hint = "Events: {events} · Contacts: {contacts} (Tip: for M365 calendar/contacts, grant the Entra scopes Calendars.ReadWrite & Contacts.Read and reconnect)"
+done = "Calendar & contacts up to date · {events}, {contacts}"
+events.one = "{count} event"
+events.other = "{count} events"
+contacts.one = "{count} contact"
+contacts.other = "{count} contacts"
+dav_calendar = "Calendar: {err}"
+dav_contacts = "Contacts: {err}"
+creating_m365 = "Creating M365 event..."
+created_m365 = "Event '{title}' created in Exchange 365"
+m365_failed = "M365 event error (saved locally): {err}"
+creating_caldav = "Creating CalDAV event..."
+created_caldav = "Event '{title}' created in the calendar"
+caldav_failed = "CalDAV event error (saved locally): {err}"
+organizer_me = "Me"
+event_error = "Event error: {err}"
+saved_local = "Event '{title}' saved locally"
+response_sent = "Response sent: {status}"
+rsvp_failed = "RSVP failed: {err}"
+status = "Event status: {status}"
+
+# The response to an invitation, as shown in the two messages above
+[mail.worker.calendar.response]
+none = "Not answered"
+accepted = "Accepted"
+tentative = "Tentative"
+declined = "Declined"
+organizer = "Organizer"
+
+# Contacts
+[mail.worker.contact]
+error = "Contact error: {err}"
+saved = "Contact '{name}' saved"
+delete_failed = "Could not delete the contact: {err}"
+removed = "Contact removed"

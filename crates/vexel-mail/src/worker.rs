@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use tracing::{info, warn};
+use vexel_mail_core::i18n::{t, tf, tn, tnf};
 use vexel_mail_core::{
     delete_token_bundle, fetch_profile, is_transient_send_error, login_pkce_loopback,
     poll_device_code, save_token_bundle, start_device_code, AccountConfig, AppConfig,
@@ -240,9 +241,7 @@ impl SyncWorker {
                         break;
                     }
                     warn!("sync worker panicked, restarting");
-                    let _ = evt_tx.send(WorkerEvent::Error(
-                        "Interner Fehler im Sync-Worker – wurde neu gestartet".into(),
-                    ));
+                    let _ = evt_tx.send(WorkerEvent::Error(t("mail.worker.restarted")));
                     if let Some(w) = &waker_clone {
                         w.wake();
                     }
@@ -453,9 +452,7 @@ fn run_worker_loop(
     };
 
     let Ok(store) = MailStore::open(db_path) else {
-        emit(WorkerEvent::Error(
-            "Worker konnte SQLite-Cache nicht öffnen".into(),
-        ));
+        emit(WorkerEvent::Error(t("mail.worker.cache_open_failed")));
         return;
     };
     let secrets = CredentialStore::new();
@@ -495,14 +492,14 @@ fn run_worker_loop(
                     .collect();
                 if syncable.is_empty() {
                     emit(WorkerEvent::SyncFinished {
-                        summary: "Demo-Modus · Eigene Konten unter Einstellungen › Konten".into(),
+                        summary: t("mail.worker.sync.demo_mode"),
                         fetched: 0,
                     });
                     continue;
                 }
-                emit(WorkerEvent::SyncStarted(format!(
-                    "Synchronisiere {} Konto(en)...",
-                    syncable.len()
+                emit(WorkerEvent::SyncStarted(tn(
+                    "mail.worker.sync.accounts",
+                    syncable.len(),
                 )));
                 let mut total_fetched = 0usize;
                 let mut total_updated = 0usize;
@@ -541,8 +538,10 @@ fn run_worker_loop(
                 }
                 if !had_err || total_fetched > 0 || total_updated > 0 {
                     emit(WorkerEvent::SyncFinished {
-                        summary: format!(
-                            "Sync OK · {total_fetched} neu, {total_updated} aktualisiert"
+                        summary: tnf(
+                            "mail.worker.sync.done",
+                            total_fetched,
+                            &[("updated", &total_updated.to_string())],
                         ),
                         fetched: total_fetched,
                     });
@@ -555,17 +554,17 @@ fn run_worker_loop(
                 };
                 let res = match acc.protocol {
                     ProtocolKind::Imap => {
-                        emit(WorkerEvent::SyncStarted(format!(
-                            "Synchronisiere {}...",
-                            acc.email
+                        emit(WorkerEvent::SyncStarted(tf(
+                            "mail.worker.sync.account",
+                            &[("email", &acc.email)],
                         )));
                         ImapBackend::from_config(&acc, &secrets)
                             .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit))
                     }
                     ProtocolKind::Exchange365 => {
-                        emit(WorkerEvent::SyncStarted(format!(
-                            "M365 Delta-Sync {}...",
-                            acc.email
+                        emit(WorkerEvent::SyncStarted(tf(
+                            "mail.worker.sync.account_delta",
+                            &[("email", &acc.email)],
                         )));
                         GraphBackend::from_config(&acc, &secrets)
                             .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit))
@@ -576,9 +575,10 @@ fn run_worker_loop(
                     Ok(s) => {
                         let _ = store.harvest_contacts_from_messages();
                         emit(WorkerEvent::SyncFinished {
-                            summary: format!(
-                                "{} aktuell · {} neu, {} aktualisiert",
-                                acc.email, s.fetched, s.updated
+                            summary: tnf(
+                                "mail.worker.sync.account_done",
+                                s.fetched,
+                                &[("email", &acc.email), ("updated", &s.updated.to_string())],
                             ),
                             fetched: s.fetched,
                         });
@@ -599,9 +599,9 @@ fn run_worker_loop(
                 let Ok(Some(folder)) = store.folder_by_id(&folder_id) else {
                     continue;
                 };
-                emit(WorkerEvent::SyncStarted(format!(
-                    "Lade Ordner {}...",
-                    folder.display_name()
+                emit(WorkerEvent::SyncStarted(tf(
+                    "mail.worker.sync.folder",
+                    &[("folder", &folder.display_name())],
                 )));
                 let res = match acc.protocol {
                     ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets).and_then(|b| {
@@ -614,20 +614,25 @@ fn run_worker_loop(
                 match res {
                     Ok(s) => {
                         emit(WorkerEvent::SyncFinished {
-                            summary: format!("{}: {} neu", folder.display_name(), s.fetched),
+                            summary: tnf(
+                                "mail.worker.sync.folder_done",
+                                s.fetched,
+                                &[("folder", &folder.display_name())],
+                            ),
                             fetched: s.fetched,
                         });
                     }
                     Err(err) => {
-                        emit(WorkerEvent::Error(format!("{}: {err}", folder.display_name())));
+                        emit(WorkerEvent::Error(format!(
+                            "{}: {err}",
+                            folder.display_name()
+                        )));
                     }
                 }
             }
 
             WorkerCmd::LoadOlder { folder_ids } => {
-                emit(WorkerEvent::SyncStarted(
-                    "Lade ältere Nachrichten...".into(),
-                ));
+                emit(WorkerEvent::SyncStarted(t("mail.worker.sync.older")));
                 let mut total = 0usize;
                 let mut failed = false;
                 for folder_id in &folder_ids {
@@ -654,7 +659,10 @@ fn run_worker_loop(
                         Ok(s) => total += s.fetched,
                         Err(err) => {
                             failed = true;
-                            emit(WorkerEvent::Error(format!("{}: {err}", folder.display_name())));
+                            emit(WorkerEvent::Error(format!(
+                                "{}: {err}",
+                                folder.display_name()
+                            )));
                         }
                     }
                 }
@@ -663,18 +671,15 @@ fn run_worker_loop(
                 }
                 // `fetched: 0`: old mail must not trigger a "new mail" notification.
                 emit(WorkerEvent::SyncFinished {
-                    summary: if total == 0 {
-                        "Keine älteren Nachrichten auf dem Server".into()
-                    } else {
-                        format!("{total} ältere Nachrichten geladen")
-                    },
+                    summary: tn("mail.worker.sync.older_done", total),
                     fetched: 0,
                 });
             }
 
             WorkerCmd::SearchServer { query } => {
-                emit(WorkerEvent::SyncStarted(format!(
-                    "Suche „{query}“ auf dem Server..."
+                emit(WorkerEvent::SyncStarted(tf(
+                    "mail.worker.search.started",
+                    &[("query", &query)],
                 )));
                 let mut total = 0usize;
                 for acc in accounts.clone() {
@@ -687,18 +692,14 @@ fn run_worker_loop(
                     };
                     match res {
                         Ok(s) => total += s.fetched,
-                        Err(err) => emit(WorkerEvent::Error(format!(
-                            "Serversuche {}: {err}",
-                            acc.email
+                        Err(err) => emit(WorkerEvent::Error(tf(
+                            "mail.worker.search.failed",
+                            &[("email", &acc.email), ("err", &err.to_string())],
                         ))),
                     }
                 }
                 emit(WorkerEvent::SyncFinished {
-                    summary: if total == 0 {
-                        format!("Serversuche „{query}“: keine weiteren Treffer")
-                    } else {
-                        format!("Serversuche „{query}“: {total} weitere Treffer geladen")
-                    },
+                    summary: tnf("mail.worker.search.done", total, &[("query", &query)]),
                     fetched: 0,
                 });
             }
@@ -734,24 +735,32 @@ fn run_worker_loop(
                                 folder_id: folder.id,
                             });
                         }
-                        Ok("Entwurf gespeichert".to_string())
+                        Ok(t("mail.worker.draft.saved"))
                     }
                     // Server unreachable or no server: never lose the text, keep it locally.
                     Some(Err(err)) => store
                         .record_local_draft(&draft)
-                        .map(|_| format!("Entwurf nur lokal gespeichert ({err})"))
-                        .map_err(|e| format!("Entwurf konnte nicht gespeichert werden: {e}")),
+                        .map(|_| {
+                            tf(
+                                "mail.worker.draft.saved_local_only",
+                                &[("err", &err.to_string())],
+                            )
+                        })
+                        .map_err(|e| {
+                            tf("mail.worker.draft.save_failed", &[("err", &e.to_string())])
+                        }),
                     None => store
                         .record_local_draft(&draft)
                         .map(|_| {
                             if draft.encrypt {
-                                "Entwurf nur lokal gespeichert (wird verschlüsselt gesendet)"
-                                    .to_string()
+                                t("mail.worker.draft.saved_local_encrypted")
                             } else {
-                                "Entwurf lokal gespeichert".to_string()
+                                t("mail.worker.draft.saved_local")
                             }
                         })
-                        .map_err(|e| format!("Entwurf konnte nicht gespeichert werden: {e}")),
+                        .map_err(|e| {
+                            tf("mail.worker.draft.save_failed", &[("err", &e.to_string())])
+                        }),
                 };
                 match saved {
                     Ok(msg) => {
@@ -779,13 +788,13 @@ fn run_worker_loop(
                     Ok(msg) => emit(WorkerEvent::MailSent(msg)),
                     Err(error) if is_transient_send_error(&error) => {
                         match queue_in_outbox(&store, &draft, &error) {
-                            Ok(()) => emit(WorkerEvent::MailSent(
-                                "Keine Verbindung – im Postausgang, wird automatisch gesendet"
-                                    .into(),
-                            )),
+                            Ok(()) => emit(WorkerEvent::MailSent(t("mail.worker.outbox.queued"))),
                             Err(err) => emit(WorkerEvent::SendFailed {
                                 draft: Box::new(draft),
-                                error: format!("{error} (Postausgang: {err})"),
+                                error: tf(
+                                    "mail.worker.outbox.queue_failed",
+                                    &[("error", &error), ("err", &err.to_string())],
+                                ),
                             }),
                         }
                     }
@@ -821,8 +830,9 @@ fn run_worker_loop(
                         Err(error) if is_transient_send_error(&error) => {
                             let _ = store.outbox_failed_again(&item.id, &error);
                             if report {
-                                emit(WorkerEvent::Error(format!(
-                                    "Postausgang: weiterhin keine Verbindung ({error})"
+                                emit(WorkerEvent::Error(tf(
+                                    "mail.worker.outbox.still_offline",
+                                    &[("error", &error)],
                                 )));
                             }
                             // Offline: the remaining mails would fail the same way.
@@ -833,17 +843,13 @@ fn run_worker_loop(
                             let _ = store.outbox_remove(&item.id);
                             emit(WorkerEvent::SendFailed {
                                 draft: Box::new(item.draft),
-                                error: format!("Postausgang: {error}"),
+                                error: tf("mail.worker.outbox.rejected", &[("error", &error)]),
                             });
                         }
                     }
                 }
                 if sent > 0 {
-                    emit(WorkerEvent::MailSent(if sent == 1 {
-                        "Postausgang: 1 Nachricht gesendet".into()
-                    } else {
-                        format!("Postausgang: {sent} Nachrichten gesendet")
-                    }));
+                    emit(WorkerEvent::MailSent(tn("mail.worker.outbox.sent", sent)));
                 }
                 emit(WorkerEvent::StoreChanged);
             }
@@ -859,7 +865,7 @@ fn run_worker_loop(
                     let _ = store.outbox_remove(&id);
                     emit(WorkerEvent::SendFailed {
                         draft: Box::new(item.draft),
-                        error: "Aus dem Postausgang zum Bearbeiten geöffnet".into(),
+                        error: t("mail.worker.outbox.taken"),
                     });
                 }
                 emit(WorkerEvent::StoreChanged);
@@ -868,9 +874,7 @@ fn run_worker_loop(
             WorkerCmd::OutboxDelete { id } => {
                 let _ = store.outbox_remove(&id);
                 remove_outbox_files(&id);
-                emit(WorkerEvent::Info(
-                    "Nachricht aus dem Postausgang gelöscht".into(),
-                ));
+                emit(WorkerEvent::Info(t("mail.worker.outbox.deleted")));
                 emit(WorkerEvent::StoreChanged);
             }
 
@@ -928,9 +932,7 @@ fn run_worker_loop(
                     .iter()
                     .find(|a| a.id == account_id && a.protocol == ProtocolKind::Exchange365)
                     .ok_or_else(|| {
-                        vexel_mail_core::CoreError::Backend(
-                            "Abwesenheitsnotizen gibt es nur für Microsoft-365-Konten".into(),
-                        )
+                        vexel_mail_core::CoreError::Backend(t("mail.worker.auto_reply.m365_only"))
                     })
                     .and_then(|acc| GraphBackend::from_config(acc, &secrets))
                     .and_then(|b| b.get_auto_reply());
@@ -939,8 +941,9 @@ fn run_worker_loop(
                         account_id,
                         settings,
                     }),
-                    Err(err) => emit(WorkerEvent::Error(format!(
-                        "Abwesenheitsnotiz laden fehlgeschlagen: {err}"
+                    Err(err) => emit(WorkerEvent::Error(tf(
+                        "mail.worker.auto_reply.load_failed",
+                        &[("err", &err.to_string())],
                     ))),
                 }
             }
@@ -953,23 +956,21 @@ fn run_worker_loop(
                     .iter()
                     .find(|a| a.id == account_id && a.protocol == ProtocolKind::Exchange365)
                     .ok_or_else(|| {
-                        vexel_mail_core::CoreError::Backend("Konto nicht gefunden".into())
+                        vexel_mail_core::CoreError::Backend(t(
+                            "mail.worker.auto_reply.account_not_found",
+                        ))
                     })
                     .and_then(|acc| GraphBackend::from_config(acc, &secrets))
                     .and_then(|b| b.set_auto_reply(&settings));
                 match res {
-                    Ok(()) => emit(WorkerEvent::Info(
-                        match settings.status {
-                            AutoReplyStatus::Disabled => "Abwesenheitsnotiz ausgeschaltet",
-                            AutoReplyStatus::AlwaysEnabled => "Abwesenheitsnotiz eingeschaltet",
-                            AutoReplyStatus::Scheduled => {
-                                "Abwesenheitsnotiz für den Zeitraum geplant"
-                            }
-                        }
-                        .into(),
-                    )),
-                    Err(err) => emit(WorkerEvent::Error(format!(
-                        "Abwesenheitsnotiz speichern fehlgeschlagen: {err}"
+                    Ok(()) => emit(WorkerEvent::Info(match settings.status {
+                        AutoReplyStatus::Disabled => t("mail.worker.auto_reply.disabled"),
+                        AutoReplyStatus::AlwaysEnabled => t("mail.worker.auto_reply.enabled"),
+                        AutoReplyStatus::Scheduled => t("mail.worker.auto_reply.scheduled"),
+                    })),
+                    Err(err) => emit(WorkerEvent::Error(tf(
+                        "mail.worker.auto_reply.save_failed",
+                        &[("err", &err.to_string())],
                     ))),
                 }
             }
@@ -983,14 +984,18 @@ fn run_worker_loop(
                         .and_then(|b| b.create_folder(&name)),
                     ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
                         .and_then(|b| b.create_folder(&name)),
-                    ProtocolKind::ExchangeOnPrem => Err(vexel_mail_core::CoreError::Backend(
-                        "Für dieses Konto nicht unterstützt".into(),
-                    )),
+                    ProtocolKind::ExchangeOnPrem => Err(vexel_mail_core::CoreError::Backend(t(
+                        "mail.worker.folder.unsupported",
+                    ))),
                 };
                 match res.and_then(|f| store.upsert_folder(&f).map(|()| f)) {
-                    Ok(f) => emit(WorkerEvent::Info(format!("Ordner „{}“ angelegt", f.name))),
-                    Err(err) => emit(WorkerEvent::Error(format!(
-                        "Ordner anlegen fehlgeschlagen: {err}"
+                    Ok(f) => emit(WorkerEvent::Info(tf(
+                        "mail.worker.folder.created",
+                        &[("folder", &f.display_name())],
+                    ))),
+                    Err(err) => emit(WorkerEvent::Error(tf(
+                        "mail.worker.folder.create_failed",
+                        &[("err", &err.to_string())],
                     ))),
                 }
                 emit(WorkerEvent::StoreChanged);
@@ -1015,17 +1020,18 @@ fn run_worker_loop(
                             name: new_name.trim().to_string(),
                             ..folder.clone()
                         }),
-                    ProtocolKind::ExchangeOnPrem => Err(vexel_mail_core::CoreError::Backend(
-                        "Für dieses Konto nicht unterstützt".into(),
-                    )),
+                    ProtocolKind::ExchangeOnPrem => Err(vexel_mail_core::CoreError::Backend(t(
+                        "mail.worker.folder.unsupported",
+                    ))),
                 };
                 match res.and_then(|f| store.rename_folder(&folder.id, &f).map(|()| f)) {
-                    Ok(f) => emit(WorkerEvent::Info(format!(
-                        "„{}“ umbenannt in „{}“",
-                        folder.name, f.name
+                    Ok(f) => emit(WorkerEvent::Info(tf(
+                        "mail.worker.folder.renamed",
+                        &[("old", &folder.display_name()), ("new", &f.display_name())],
                     ))),
-                    Err(err) => emit(WorkerEvent::Error(format!(
-                        "Umbenennen fehlgeschlagen: {err}"
+                    Err(err) => emit(WorkerEvent::Error(tf(
+                        "mail.worker.folder.rename_failed",
+                        &[("err", &err.to_string())],
                     ))),
                 }
                 emit(WorkerEvent::StoreChanged);
@@ -1036,9 +1042,7 @@ fn run_worker_loop(
                     continue;
                 };
                 if folder.role != FolderRole::Custom {
-                    emit(WorkerEvent::Error(
-                        "Systemordner können nicht gelöscht werden".into(),
-                    ));
+                    emit(WorkerEvent::Error(t("mail.worker.folder.system_folder")));
                     continue;
                 }
                 let Some(acc) = accounts.iter().find(|a| a.id == folder.account_id).cloned() else {
@@ -1052,12 +1056,13 @@ fn run_worker_loop(
                     ProtocolKind::ExchangeOnPrem => Ok(()),
                 };
                 match res.and_then(|()| store.delete_folder(&folder.id)) {
-                    Ok(()) => emit(WorkerEvent::Info(format!(
-                        "Ordner „{}“ gelöscht",
-                        folder.name
+                    Ok(()) => emit(WorkerEvent::Info(tf(
+                        "mail.worker.folder.deleted",
+                        &[("folder", &folder.display_name())],
                     ))),
-                    Err(err) => emit(WorkerEvent::Error(format!(
-                        "Ordner löschen fehlgeschlagen: {err}"
+                    Err(err) => emit(WorkerEvent::Error(tf(
+                        "mail.worker.folder.delete_failed",
+                        &[("err", &err.to_string())],
                     ))),
                 }
                 emit(WorkerEvent::StoreChanged);
@@ -1143,12 +1148,11 @@ fn run_worker_loop(
                     }
                 }
                 if let Some((_, err)) = failed.first() {
-                    let n = failed.len();
-                    emit(WorkerEvent::Error(if n == 1 {
-                        format!("Verschieben fehlgeschlagen: {err}")
-                    } else {
-                        format!("{n} Nachrichten konnten nicht verschoben werden: {err}")
-                    }));
+                    emit(WorkerEvent::Error(tnf(
+                        "mail.worker.move.failed",
+                        failed.len(),
+                        &[("err", err)],
+                    )));
                 }
                 for (mv, _) in failed {
                     // Undo the optimistic local move so the UI matches the server again.
@@ -1162,9 +1166,9 @@ fn run_worker_loop(
             }
 
             WorkerCmd::AddImapAccount { cfg, password } => {
-                emit(WorkerEvent::SyncStarted(format!(
-                    "Prüfe Verbindung zu {}...",
-                    cfg.imap_host.as_deref().unwrap_or("")
+                emit(WorkerEvent::SyncStarted(tf(
+                    "mail.worker.account.checking",
+                    &[("host", cfg.imap_host.as_deref().unwrap_or(""))],
                 )));
                 let backend = ImapBackend::with_password(cfg.clone(), password.clone());
                 match backend.test_connection() {
@@ -1173,8 +1177,9 @@ fn run_worker_loop(
                             Ok(SecretStorageKind::SecretService) => "Secret Service",
                             Ok(SecretStorageKind::LocalProtectedFile) => "secrets.toml (0600)",
                             Err(err) => {
-                                emit(WorkerEvent::Error(format!(
-                                    "Passwort konnte nicht gespeichert werden: {err}"
+                                emit(WorkerEvent::Error(tf(
+                                    "mail.worker.account.password_save_failed",
+                                    &[("err", &err.to_string())],
                                 )));
                                 continue;
                             }
@@ -1184,8 +1189,9 @@ fn run_worker_loop(
                             app_cfg.save_default()
                         });
                         if let Err(err) = saved {
-                            emit(WorkerEvent::Error(format!(
-                                "Config konnte nicht gespeichert werden: {err}"
+                            emit(WorkerEvent::Error(tf(
+                                "mail.worker.account.config_save_failed",
+                                &[("err", &err.to_string())],
                             )));
                             continue;
                         }
@@ -1201,7 +1207,10 @@ fn run_worker_loop(
                         info!(account = %cfg.id, storage, "IMAP account added");
                         emit(WorkerEvent::AccountAdded {
                             cfg: Box::new(cfg.clone()),
-                            summary: format!("{info_msg} · Passwort in {storage}"),
+                            summary: tf(
+                                "mail.worker.account.added",
+                                &[("info", &info_msg), ("storage", storage)],
+                            ),
                         });
 
                         watchers.start(&cfg, self_cmd_tx);
@@ -1216,8 +1225,9 @@ fn run_worker_loop(
                             error = %err,
                             "IMAP account test failed"
                         );
-                        emit(WorkerEvent::Error(format!(
-                            "Verbindung fehlgeschlagen: {err}"
+                        emit(WorkerEvent::Error(tf(
+                            "mail.worker.account.connection_failed",
+                            &[("err", &err.to_string())],
                         )));
                     }
                 }
@@ -1227,9 +1237,7 @@ fn run_worker_loop(
                 tenant_id,
                 client_id,
             } => {
-                emit(WorkerEvent::SyncStarted(
-                    "Starte Exchange 365 Browser-Login (PKCE)...".into(),
-                ));
+                emit(WorkerEvent::SyncStarted(t("mail.worker.m365.pkce_started")));
                 // The login waits for the user for minutes: run it on its own thread so
                 // syncing and sending keep working meanwhile.
                 let evt_tx = evt_tx.clone();
@@ -1261,9 +1269,7 @@ fn run_worker_loop(
                 tenant_id,
                 client_id,
             } => {
-                emit(WorkerEvent::SyncStarted(
-                    "Fordere Microsoft Device-Code an...".into(),
-                ));
+                emit(WorkerEvent::SyncStarted(t("mail.worker.m365.device_code")));
                 let prompt = match start_device_code(&tenant_id, &client_id) {
                     Ok(p) => p,
                     Err(err) => {
@@ -1317,16 +1323,15 @@ fn run_worker_loop(
                 }
                 Err(err) => {
                     warn!(error = %err, "M365 login failed");
-                    emit(WorkerEvent::Error(format!(
-                        "M365 Login fehlgeschlagen: {err}"
+                    emit(WorkerEvent::Error(tf(
+                        "mail.worker.m365.login_failed",
+                        &[("err", &err)],
                     )));
                 }
             },
 
             WorkerCmd::SyncCalendarAndContacts => {
-                emit(WorkerEvent::SyncStarted(
-                    "Synchronisiere Kalender & Kontakte...".into(),
-                ));
+                emit(WorkerEvent::SyncStarted(t("mail.worker.calendar.syncing")));
                 let _ = store.harvest_contacts_from_messages();
                 let mut total_events = 0usize;
                 let mut total_contacts = 0usize;
@@ -1371,12 +1376,23 @@ fn run_worker_loop(
                     }
                 }
                 let summary = if scope_hint {
-                    format!(
-                        "Termine: {total_events} · Kontakte: {total_contacts} (Tipp: Für M365 Kalender/Kontakte Entra-Scopes Calendars.ReadWrite & Contacts.Read vergeben + neu verbinden)"
+                    tf(
+                        "mail.worker.calendar.scope_hint",
+                        &[
+                            ("events", &total_events.to_string()),
+                            ("contacts", &total_contacts.to_string()),
+                        ],
                     )
                 } else {
-                    format!(
-                        "Kalender & Kontakte aktuell · {total_events} Termine, {total_contacts} Kontakte"
+                    tf(
+                        "mail.worker.calendar.done",
+                        &[
+                            ("events", &tn("mail.worker.calendar.events", total_events)),
+                            (
+                                "contacts",
+                                &tn("mail.worker.calendar.contacts", total_contacts),
+                            ),
+                        ],
                     )
                 };
                 emit(WorkerEvent::SyncFinished {
@@ -1388,43 +1404,49 @@ fn run_worker_loop(
             WorkerCmd::CreateEvent(draft) => {
                 if let Some(acc) = accounts.iter().find(|a| a.id == draft.account_id).cloned() {
                     if acc.protocol == ProtocolKind::Exchange365 {
-                        emit(WorkerEvent::SyncStarted("Erstelle M365-Termin...".into()));
+                        emit(WorkerEvent::SyncStarted(t(
+                            "mail.worker.calendar.creating_m365",
+                        )));
                         match GraphBackend::from_config(&acc, &secrets)
                             .and_then(|gb| gb.create_event(&store, &draft))
                         {
                             Ok(ev) => {
                                 emit(WorkerEvent::StoreChanged);
-                                emit(WorkerEvent::Info(format!(
-                                    "Termin '{}' in Exchange 365 erstellt",
-                                    ev.title
+                                emit(WorkerEvent::Info(tf(
+                                    "mail.worker.calendar.created_m365",
+                                    &[("title", &ev.title)],
                                 )));
                                 continue;
                             }
                             Err(err) => {
                                 warn!(account = %acc.id, error = %err, "Graph create_event failed, falling back to local");
-                                emit(WorkerEvent::Error(format!(
-                                    "M365-Terminfehler (lokal gespeichert): {err}"
+                                emit(WorkerEvent::Error(tf(
+                                    "mail.worker.calendar.m365_failed",
+                                    &[("err", &err.to_string())],
                                 )));
                             }
                         }
                     }
                     if let Some(url) = acc.caldav_url.as_deref().filter(|u| !u.trim().is_empty()) {
-                        emit(WorkerEvent::SyncStarted("Erstelle CalDAV-Termin...".into()));
+                        emit(WorkerEvent::SyncStarted(t(
+                            "mail.worker.calendar.creating_caldav",
+                        )));
                         match DavClient::from_config(&acc, &secrets).and_then(|dav| {
                             dav.create_event(url.trim(), &draft, (&acc.name, &acc.email))
                         }) {
                             Ok(ev) => {
                                 let _ = store.upsert_event(&ev);
                                 emit(WorkerEvent::StoreChanged);
-                                emit(WorkerEvent::Info(format!(
-                                    "Termin '{}' im Kalender erstellt",
-                                    ev.title
+                                emit(WorkerEvent::Info(tf(
+                                    "mail.worker.calendar.created_caldav",
+                                    &[("title", &ev.title)],
                                 )));
                                 continue;
                             }
                             Err(err) => {
-                                emit(WorkerEvent::Error(format!(
-                                    "CalDAV-Terminfehler (lokal gespeichert): {err}"
+                                emit(WorkerEvent::Error(tf(
+                                    "mail.worker.calendar.caldav_failed",
+                                    &[("err", &err.to_string())],
                                 )));
                             }
                         }
@@ -1438,7 +1460,7 @@ fn run_worker_loop(
                     start_at: draft.start_at,
                     end_at: draft.end_at,
                     location: draft.location.trim().to_string(),
-                    organizer_name: "Ich".into(),
+                    organizer_name: t("mail.worker.calendar.organizer_me"),
                     organizer_email: String::new(),
                     is_all_day: false,
                     response_status: EventResponseStatus::Organizer,
@@ -1447,12 +1469,15 @@ fn run_worker_loop(
                     reminder_minutes: None,
                 };
                 if let Err(err) = store.upsert_event(&local_ev) {
-                    emit(WorkerEvent::Error(format!("Terminfehler: {err}")));
+                    emit(WorkerEvent::Error(tf(
+                        "mail.worker.calendar.event_error",
+                        &[("err", &err.to_string())],
+                    )));
                 } else {
                     emit(WorkerEvent::StoreChanged);
-                    emit(WorkerEvent::Info(format!(
-                        "Termin '{}' lokal gespeichert",
-                        local_ev.title
+                    emit(WorkerEvent::Info(tf(
+                        "mail.worker.calendar.saved_local",
+                        &[("title", &local_ev.title)],
                     )));
                 }
             }
@@ -1471,44 +1496,49 @@ fn run_worker_loop(
                             match GraphBackend::from_config(&acc, &secrets)
                                 .and_then(|gb| gb.respond_to_event(&remote_id, status))
                             {
-                                Ok(()) => emit(WorkerEvent::Info(format!(
-                                    "Antwort gesendet: {}",
-                                    status.label_de()
+                                Ok(()) => emit(WorkerEvent::Info(tf(
+                                    "mail.worker.calendar.response_sent",
+                                    &[("status", &response_label(status))],
                                 ))),
-                                Err(err) => {
-                                    emit(WorkerEvent::Error(format!("RSVP fehlgeschlagen: {err}")))
-                                }
+                                Err(err) => emit(WorkerEvent::Error(tf(
+                                    "mail.worker.calendar.rsvp_failed",
+                                    &[("err", &err.to_string())],
+                                ))),
                             }
                             continue;
                         }
                     }
                 }
-                emit(WorkerEvent::Info(format!(
-                    "Termin-Status: {}",
-                    status.label_de()
+                emit(WorkerEvent::Info(tf(
+                    "mail.worker.calendar.status",
+                    &[("status", &response_label(status))],
                 )));
             }
 
             WorkerCmd::SaveContact(ct) => {
                 if let Err(err) = store.upsert_contact(&ct) {
-                    emit(WorkerEvent::Error(format!("Kontaktfehler: {err}")));
+                    emit(WorkerEvent::Error(tf(
+                        "mail.worker.contact.error",
+                        &[("err", &err.to_string())],
+                    )));
                 } else {
                     emit(WorkerEvent::StoreChanged);
-                    emit(WorkerEvent::Info(format!(
-                        "Kontakt '{}' gespeichert",
-                        ct.display_name
+                    emit(WorkerEvent::Info(tf(
+                        "mail.worker.contact.saved",
+                        &[("name", &ct.display_name)],
                     )));
                 }
             }
 
             WorkerCmd::DeleteContact(id) => {
                 if let Err(err) = store.delete_contact(&id) {
-                    emit(WorkerEvent::Error(format!(
-                        "Kontakt löschen fehlgeschlagen: {err}"
+                    emit(WorkerEvent::Error(tf(
+                        "mail.worker.contact.delete_failed",
+                        &[("err", &err.to_string())],
                     )));
                 } else {
                     emit(WorkerEvent::StoreChanged);
-                    emit(WorkerEvent::Info("Kontakt entfernt".into()));
+                    emit(WorkerEvent::Info(t("mail.worker.contact.removed")));
                 }
             }
 
@@ -1518,8 +1548,9 @@ fn run_worker_loop(
                     app_cfg.save_default()
                 });
                 if let Err(err) = saved {
-                    emit(WorkerEvent::Error(format!(
-                        "Konto konnte nicht entfernt werden: {err}"
+                    emit(WorkerEvent::Error(tf(
+                        "mail.worker.account.remove_failed",
+                        &[("err", &err.to_string())],
                     )));
                     continue;
                 }
@@ -1546,7 +1577,10 @@ fn run_worker_loop(
                 let mut app_cfg = match AppConfig::load_for_update() {
                     Ok(c) => c,
                     Err(err) => {
-                        emit(WorkerEvent::Error(format!("Config-Fehler: {err}")));
+                        emit(WorkerEvent::Error(tf(
+                            "mail.worker.account.config_error",
+                            &[("err", &err.to_string())],
+                        )));
                         continue;
                     }
                 };
@@ -1566,14 +1600,17 @@ fn run_worker_loop(
                     }
                     let updated = acc.clone();
                     if let Err(err) = app_cfg.save_default() {
-                        emit(WorkerEvent::Error(format!("Config-Fehler: {err}")));
+                        emit(WorkerEvent::Error(tf(
+                            "mail.worker.account.config_error",
+                            &[("err", &err.to_string())],
+                        )));
                     } else {
                         let _ = store.upsert_account(&updated.to_account());
                         if let Some(local) = accounts.iter_mut().find(|a| a.id == account_id) {
                             *local = updated;
                         }
                         emit(WorkerEvent::StoreChanged);
-                        emit(WorkerEvent::Info("Kontoeinstellungen gespeichert".into()));
+                        emit(WorkerEvent::Info(t("mail.worker.account.settings_saved")));
                     }
                 }
             }
@@ -1613,7 +1650,10 @@ fn sync_dav(
             Ok(n) => events = n,
             Err(err) => {
                 warn!(account = %acc.id, error = %err, "CalDAV sync failed");
-                errors.push(format!("Kalender: {err}"));
+                errors.push(tf(
+                    "mail.worker.calendar.dav_calendar",
+                    &[("err", &err.to_string())],
+                ));
             }
         }
     }
@@ -1622,7 +1662,10 @@ fn sync_dav(
             Ok(n) => contacts = n,
             Err(err) => {
                 warn!(account = %acc.id, error = %err, "CardDAV sync failed");
-                errors.push(format!("Kontakte: {err}"));
+                errors.push(tf(
+                    "mail.worker.calendar.dav_contacts",
+                    &[("err", &err.to_string())],
+                ));
             }
         }
     }
@@ -1644,8 +1687,9 @@ fn finish_m365_login(
     let profile = match fetch_profile(&bundle.access_token) {
         Ok(p) => p,
         Err(err) => {
-            emit(WorkerEvent::Error(format!(
-                "Profilabruf (/me) fehlgeschlagen: {err}"
+            emit(WorkerEvent::Error(tf(
+                "mail.worker.m365.profile_failed",
+                &[("err", &err.to_string())],
             )));
             return;
         }
@@ -1655,8 +1699,9 @@ fn finish_m365_login(
         Ok(SecretStorageKind::SecretService) => "Secret Service",
         Ok(SecretStorageKind::LocalProtectedFile) => "secrets.toml (0600)",
         Err(err) => {
-            emit(WorkerEvent::Error(format!(
-                "OAuth2-Token konnte nicht gespeichert werden: {err}"
+            emit(WorkerEvent::Error(tf(
+                "mail.worker.m365.token_save_failed",
+                &[("err", &err.to_string())],
             )));
             return;
         }
@@ -1674,8 +1719,9 @@ fn finish_m365_login(
         app_cfg.save_default()
     });
     if let Err(err) = saved {
-        emit(WorkerEvent::Error(format!(
-            "Config konnte nicht gespeichert werden: {err}"
+        emit(WorkerEvent::Error(tf(
+            "mail.worker.account.config_save_failed",
+            &[("err", &err.to_string())],
         )));
         return;
     }
@@ -1691,9 +1737,9 @@ fn finish_m365_login(
     info!(account = %cfg.id, email = %cfg.email, storage, "Exchange 365 account connected");
     emit(WorkerEvent::AccountAdded {
         cfg: Box::new(cfg.clone()),
-        summary: format!(
-            "Exchange 365 verbunden ({}) · Token in {storage}",
-            cfg.email
+        summary: tf(
+            "mail.worker.m365.connected",
+            &[("email", &cfg.email), ("storage", storage)],
         ),
     });
 
@@ -1724,20 +1770,21 @@ fn send_draft_now(
                 let _ = store.delete_message(prev);
             }
             return match store.record_sent_draft(draft) {
-                Ok(_) => Ok("Lokal gespeichert (Demo-Konto / Gesendet)".into()),
-                Err(err) => Err(format!("Fehler: {err}")),
+                Ok(_) => Ok(t("mail.worker.send.demo_saved")),
+                Err(err) => Err(tf("mail.worker.send.error", &[("err", &err.to_string())])),
             };
         }
-        return Err(format!(
-            "Konto '{}' ist nicht (mehr) konfiguriert",
-            draft.account_id
+        return Err(tf(
+            "mail.worker.send.account_missing",
+            &[("account", &draft.account_id)],
         ));
     };
-    let (res, label) = match acc.protocol {
+    // Wraps the backend's error in a text naming the way it was sent.
+    let (res, describe_error): (_, fn(&str) -> String) = match acc.protocol {
         ProtocolKind::Imap => {
-            emit(WorkerEvent::SyncStarted(format!(
-                "Sende via SMTP ({})...",
-                acc.email
+            emit(WorkerEvent::SyncStarted(tf(
+                "mail.worker.send.smtp",
+                &[("email", &acc.email)],
             )));
             let sent_remote = sent_folder.as_ref().map(|f| f.remote_name.clone());
             let backend = ImapBackend::from_config(&acc, secrets);
@@ -1767,13 +1814,13 @@ fn send_draft_now(
                         thread.as_ref().map(|(m, r)| (m.as_str(), r.as_str())),
                     )
                 }),
-                "SMTP-Fehler",
+                |err| tf("mail.worker.send.smtp_error", &[("err", err)]),
             )
         }
         ProtocolKind::Exchange365 => {
-            emit(WorkerEvent::SyncStarted(format!(
-                "Sende via Exchange 365 ({})...",
-                acc.email
+            emit(WorkerEvent::SyncStarted(tf(
+                "mail.worker.send.m365",
+                &[("email", &acc.email)],
             )));
             let reply_to = draft
                 .in_reply_to
@@ -1786,11 +1833,11 @@ fn send_draft_now(
                 GraphBackend::from_config(&acc, secrets)
                     .and_then(|b| b.send_mail(draft, reply_to.as_deref()))
                     .map(|()| true),
-                "M365-Versandfehler",
+                |err| tf("mail.worker.send.m365_error", &[("err", err)]),
             )
         }
         ProtocolKind::ExchangeOnPrem => {
-            return Err("Exchange On-Premises wird noch nicht unterstützt".into());
+            return Err(t("mail.worker.send.on_prem"));
         }
     };
     match res {
@@ -1812,9 +1859,23 @@ fn send_draft_now(
             if let Some(prev) = draft.draft_id.as_deref() {
                 delete_message_everywhere(store, accounts, secrets, prev);
             }
-            Ok(format!("Gesendet an {}", draft.to.join(", ")))
+            Ok(tf(
+                "mail.worker.send.sent_to",
+                &[("to", &draft.to.join(", "))],
+            ))
         }
-        Err(err) => Err(format!("{label}: {err}")),
+        Err(err) => Err(describe_error(&err.to_string())),
+    }
+}
+
+/// An invitation response as the status messages name it.
+fn response_label(status: EventResponseStatus) -> String {
+    match status {
+        EventResponseStatus::None => t("mail.worker.calendar.response.none"),
+        EventResponseStatus::Accepted => t("mail.worker.calendar.response.accepted"),
+        EventResponseStatus::Tentative => t("mail.worker.calendar.response.tentative"),
+        EventResponseStatus::Declined => t("mail.worker.calendar.response.declined"),
+        EventResponseStatus::Organizer => t("mail.worker.calendar.response.organizer"),
     }
 }
 
@@ -1839,7 +1900,12 @@ fn queue_in_outbox(
             let name = Path::new(src)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("anhang-{i}"));
+                .unwrap_or_else(|| {
+                    tf(
+                        "mail.worker.outbox.attachment_fallback",
+                        &[("n", &i.to_string())],
+                    )
+                });
             // Own sub-directory per attachment: two files of the same name both survive.
             let target = dir.join(i.to_string()).join(name);
             std::fs::create_dir_all(target.parent().unwrap_or(&dir))?;

@@ -1,1 +1,148 @@
 [mail.worker]
+# The worker itself
+restarted = "Interner Fehler im Sync-Worker – wurde neu gestartet"
+cache_open_failed = "Worker konnte SQLite-Cache nicht öffnen"
+
+# Syncing accounts and folders, loading older mail
+[mail.worker.sync]
+demo_mode = "Demo-Modus · Eigene Konten unter Einstellungen › Konten"
+accounts.one = "Synchronisiere {count} Konto(en)..."
+accounts.other = "Synchronisiere {count} Konto(en)..."
+done.one = "Sync OK · {count} neu, {updated} aktualisiert"
+done.other = "Sync OK · {count} neu, {updated} aktualisiert"
+account = "Synchronisiere {email}..."
+account_delta = "M365 Delta-Sync {email}..."
+account_done.one = "{email} aktuell · {count} neu, {updated} aktualisiert"
+account_done.other = "{email} aktuell · {count} neu, {updated} aktualisiert"
+folder = "Lade Ordner {folder}..."
+folder_done.one = "{folder}: {count} neu"
+folder_done.other = "{folder}: {count} neu"
+older = "Lade ältere Nachrichten..."
+older_done.zero = "Keine älteren Nachrichten auf dem Server"
+older_done.one = "{count} ältere Nachrichten geladen"
+older_done.other = "{count} ältere Nachrichten geladen"
+
+# Full-text search on the servers
+[mail.worker.search]
+started = "Suche „{query}“ auf dem Server..."
+failed = "Serversuche {email}: {err}"
+done.zero = "Serversuche „{query}“: keine weiteren Treffer"
+done.one = "Serversuche „{query}“: {count} weitere Treffer geladen"
+done.other = "Serversuche „{query}“: {count} weitere Treffer geladen"
+
+# Saving drafts
+[mail.worker.draft]
+saved = "Entwurf gespeichert"
+saved_local_only = "Entwurf nur lokal gespeichert ({err})"
+saved_local_encrypted = "Entwurf nur lokal gespeichert (wird verschlüsselt gesendet)"
+saved_local = "Entwurf lokal gespeichert"
+save_failed = "Entwurf konnte nicht gespeichert werden: {err}"
+
+# Sending
+[mail.worker.send]
+demo_saved = "Lokal gespeichert (Demo-Konto / Gesendet)"
+error = "Fehler: {err}"
+account_missing = "Konto '{account}' ist nicht (mehr) konfiguriert"
+smtp = "Sende via SMTP ({email})..."
+smtp_error = "SMTP-Fehler: {err}"
+m365 = "Sende via Exchange 365 ({email})..."
+m365_error = "M365-Versandfehler: {err}"
+on_prem = "Exchange On-Premises wird noch nicht unterstützt"
+sent_to = "Gesendet an {to}"
+
+# Outbox
+[mail.worker.outbox]
+queued = "Keine Verbindung – im Postausgang, wird automatisch gesendet"
+queue_failed = "{error} (Postausgang: {err})"
+still_offline = "Postausgang: weiterhin keine Verbindung ({error})"
+rejected = "Postausgang: {error}"
+sent.one = "Postausgang: {count} Nachricht gesendet"
+sent.other = "Postausgang: {count} Nachrichten gesendet"
+taken = "Aus dem Postausgang zum Bearbeiten geöffnet"
+deleted = "Nachricht aus dem Postausgang gelöscht"
+attachment_fallback = "anhang-{n}"
+
+# Automatic replies
+[mail.worker.auto_reply]
+m365_only = "Abwesenheitsnotizen gibt es nur für Microsoft-365-Konten"
+load_failed = "Abwesenheitsnotiz laden fehlgeschlagen: {err}"
+account_not_found = "Konto nicht gefunden"
+disabled = "Abwesenheitsnotiz ausgeschaltet"
+enabled = "Abwesenheitsnotiz eingeschaltet"
+scheduled = "Abwesenheitsnotiz für den Zeitraum geplant"
+save_failed = "Abwesenheitsnotiz speichern fehlgeschlagen: {err}"
+
+# Folders
+[mail.worker.folder]
+unsupported = "Für dieses Konto nicht unterstützt"
+created = "Ordner „{folder}“ angelegt"
+create_failed = "Ordner anlegen fehlgeschlagen: {err}"
+renamed = "„{old}“ umbenannt in „{new}“"
+rename_failed = "Umbenennen fehlgeschlagen: {err}"
+system_folder = "Systemordner können nicht gelöscht werden"
+deleted = "Ordner „{folder}“ gelöscht"
+delete_failed = "Ordner löschen fehlgeschlagen: {err}"
+
+# Moving mails
+[mail.worker.move]
+failed.one = "Verschieben fehlgeschlagen: {err}"
+failed.other = "{count} Nachrichten konnten nicht verschoben werden: {err}"
+
+# Accounts
+[mail.worker.account]
+checking = "Prüfe Verbindung zu {host}..."
+password_save_failed = "Passwort konnte nicht gespeichert werden: {err}"
+config_save_failed = "Config konnte nicht gespeichert werden: {err}"
+added = "{info} · Passwort in {storage}"
+connection_failed = "Verbindung fehlgeschlagen: {err}"
+remove_failed = "Konto konnte nicht entfernt werden: {err}"
+config_error = "Config-Fehler: {err}"
+settings_saved = "Kontoeinstellungen gespeichert"
+
+# Microsoft 365 sign-in
+[mail.worker.m365]
+pkce_started = "Starte Exchange 365 Browser-Login (PKCE)..."
+device_code = "Fordere Microsoft Device-Code an..."
+login_failed = "M365 Login fehlgeschlagen: {err}"
+profile_failed = "Profilabruf (/me) fehlgeschlagen: {err}"
+token_save_failed = "OAuth2-Token konnte nicht gespeichert werden: {err}"
+connected = "Exchange 365 verbunden ({email}) · Token in {storage}"
+
+# Calendar
+[mail.worker.calendar]
+syncing = "Synchronisiere Kalender & Kontakte..."
+scope_hint = "Termine: {events} · Kontakte: {contacts} (Tipp: Für M365 Kalender/Kontakte Entra-Scopes Calendars.ReadWrite & Contacts.Read vergeben + neu verbinden)"
+done = "Kalender & Kontakte aktuell · {events}, {contacts}"
+events.one = "{count} Termine"
+events.other = "{count} Termine"
+contacts.one = "{count} Kontakte"
+contacts.other = "{count} Kontakte"
+dav_calendar = "Kalender: {err}"
+dav_contacts = "Kontakte: {err}"
+creating_m365 = "Erstelle M365-Termin..."
+created_m365 = "Termin '{title}' in Exchange 365 erstellt"
+m365_failed = "M365-Terminfehler (lokal gespeichert): {err}"
+creating_caldav = "Erstelle CalDAV-Termin..."
+created_caldav = "Termin '{title}' im Kalender erstellt"
+caldav_failed = "CalDAV-Terminfehler (lokal gespeichert): {err}"
+organizer_me = "Ich"
+event_error = "Terminfehler: {err}"
+saved_local = "Termin '{title}' lokal gespeichert"
+response_sent = "Antwort gesendet: {status}"
+rsvp_failed = "RSVP fehlgeschlagen: {err}"
+status = "Termin-Status: {status}"
+
+# The response to an invitation, as shown in the two messages above
+[mail.worker.calendar.response]
+none = "Offen"
+accepted = "Zugesagt"
+tentative = "Vorbehalt"
+declined = "Abgelehnt"
+organizer = "Organisator"
+
+# Contacts
+[mail.worker.contact]
+error = "Kontaktfehler: {err}"
+saved = "Kontakt '{name}' gespeichert"
+delete_failed = "Kontakt löschen fehlgeschlagen: {err}"
+removed = "Kontakt entfernt"
