@@ -3,6 +3,7 @@
 //! registration only show up when needed.
 
 use vexel_mail_core::discover::{DiscoveredKind, Discovery};
+use vexel_mail_core::i18n::{t, tf};
 use vexel_mail_core::{Account, AccountConfig};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect};
 
@@ -29,7 +30,7 @@ pub fn default_label(email: &str, discovery: Option<&Discovery>) -> String {
     let mut chars = first.chars();
     match chars.next() {
         Some(c) => c.to_uppercase().chain(chars).collect(),
-        None => "Konto".to_string(),
+        None => t("mail.wizard.default_label"),
     }
 }
 
@@ -290,9 +291,9 @@ pub fn render_account_wizard(
 
     // Stepper
     let steps = [
-        (WizardStep::Address, "Adresse"),
-        (WizardStep::SignIn, "Anmelden"),
-        (WizardStep::Name, "Benennen"),
+        (WizardStep::Address, t("mail.wizard.step.address")),
+        (WizardStep::SignIn, t("mail.wizard.step.sign_in")),
+        (WizardStep::Name, t("mail.wizard.step.name")),
     ];
     let cur = steps
         .iter()
@@ -354,14 +355,11 @@ pub fn render_account_wizard(
     // Title + subtitle
     let (title, subtitle) = match st.step {
         WizardStep::Address => (
-            "Konto hinzufügen".to_string(),
-            "Gib deine Adresse ein. Den Rest suchen wir automatisch heraus.".to_string(),
+            t("mail.wizard.address.title"),
+            t("mail.wizard.address.subtitle"),
         ),
         WizardStep::SignIn => (st.email.text().trim().to_string(), sign_in_subtitle(st)),
-        WizardStep::Name => (
-            "Fast fertig".to_string(),
-            "Verbindung steht. Wie soll das Konto in der Seitenleiste heißen?".to_string(),
-        ),
+        WizardStep::Name => (t("mail.wizard.name.title"), t("mail.wizard.name.subtitle")),
     };
     c.label(cy + 60.0 * s, &title, 17.0, pal.text, true);
     c.label(cy + 90.0 * s, &subtitle, 12.2, pal.text_sec, false);
@@ -372,19 +370,19 @@ pub fn render_account_wizard(
         WizardStep::Address => {
             y = c.field(
                 y,
-                "Dein Name",
+                &t("mail.wizard.address.your_name"),
                 &mut st.name,
                 FocusTarget::AccountName,
                 UiHit::AccountFieldName,
-                "So sehen Empfänger dich, z. B. Max Mustermann",
+                &t("mail.wizard.address.your_name_placeholder"),
             );
             c.field(
                 y,
-                "E-Mail-Adresse",
+                &t("mail.wizard.address.email"),
                 &mut st.email,
                 FocusTarget::AccountEmail,
                 UiHit::AccountFieldEmail,
-                "name@firma.de",
+                &t("mail.wizard.address.email_placeholder"),
             );
         }
         WizardStep::SignIn => match st.tab {
@@ -397,12 +395,16 @@ pub fn render_account_wizard(
                 .as_ref()
                 .is_some_and(|a| a.protocol == vexel_mail_core::ProtocolKind::Exchange365);
             let mut x = c.x;
-            let items: &[&str] = if m365 {
-                &["E-Mail", "Kalender", "Kontakte"]
+            let items = if m365 {
+                vec![
+                    t("mail.wizard.name.mail"),
+                    t("mail.wizard.name.calendar"),
+                    t("mail.wizard.name.contacts"),
+                ]
             } else {
-                &["E-Mail"]
+                vec![t("mail.wizard.name.mail")]
             };
-            for item in items {
+            for item in &items {
                 let cs = c.style(12.2, pal.ok, true);
                 c.text
                     .draw_text(c.canvas, "✓", x as i32, y as i32, 16, (22.0 * s) as i32, cs);
@@ -423,7 +425,7 @@ pub fn render_account_wizard(
                 let ms = c.style(11.6, pal.text_muted, false);
                 c.text.draw_text_ellipsized(
                     c.canvas,
-                    "Kalender & Kontakte: später unter Einstellungen › Konten",
+                    &t("mail.wizard.name.dav_later"),
                     x as i32,
                     y as i32,
                     (c.x + c.w - x) as i32,
@@ -434,13 +436,13 @@ pub fn render_account_wizard(
             y += 40.0 * s;
             y = c.field(
                 y,
-                "Kontoname",
+                &t("mail.wizard.name.label"),
                 &mut st.label,
                 FocusTarget::AccountLabel,
                 UiHit::AccountFieldLabel,
-                "z. B. Arbeit",
+                &t("mail.wizard.name.label_placeholder"),
             );
-            c.label(y, "Farbe", 11.6, pal.text_sec, false);
+            c.label(y, &t("mail.wizard.name.color"), 11.6, pal.text_sec, false);
             let palette = [pal.accent, pal.info, pal.warn, pal.ok, pal.err];
             let current = st.color.or_else(|| {
                 let id = added.as_ref()?.id.as_str();
@@ -506,49 +508,59 @@ pub fn render_account_wizard(
     let bh = 34.0 * s;
     match st.step {
         WizardStep::Address => {
-            let bw = c.button_width("Abbrechen");
+            let cancel = t("mail.wizard.address.cancel");
+            let bw = c.button_width(&cancel);
             c.button(
                 UiRect::new(c.x, by, bw, bh),
-                "Abbrechen",
+                &cancel,
                 false,
                 true,
                 UiHit::AccountCancel,
             );
-            let lbl = if st.detecting { "Suche …" } else { "Weiter" };
-            let pw = c.button_width(lbl).max(110.0 * s);
+            let lbl = if st.detecting {
+                t("mail.wizard.address.detecting")
+            } else {
+                t("mail.wizard.address.next")
+            };
+            let pw = c.button_width(&lbl).max(110.0 * s);
             c.button(
                 UiRect::new(c.x + c.w - pw, by, pw, bh),
-                lbl,
+                &lbl,
                 true,
                 !st.detecting,
                 UiHit::AccountWizardNext,
             );
         }
         WizardStep::SignIn => {
-            let bw = c.button_width("Zurück");
+            let back = t("mail.wizard.sign_in.back");
+            let bw = c.button_width(&back);
             c.button(
                 UiRect::new(c.x, by, bw, bh),
-                "Zurück",
+                &back,
                 false,
                 true,
                 UiHit::AccountWizardBack,
             );
             let switch = match st.tab {
-                AccountModalTab::Exchange365 => "Stattdessen IMAP",
-                AccountModalTab::Imap => "Stattdessen Microsoft 365",
+                AccountModalTab::Exchange365 => t("mail.wizard.sign_in.use_imap"),
+                AccountModalTab::Imap => t("mail.wizard.sign_in.use_m365"),
             };
             c.link(
                 c.x + bw + 18.0 * s,
                 by + 4.0 * s,
-                switch,
+                &switch,
                 UiHit::AccountSwitchKind,
             );
             if st.tab == AccountModalTab::Imap {
-                let lbl = if st.busy { "Verbinde …" } else { "Verbinden" };
-                let pw = c.button_width(lbl).max(120.0 * s);
+                let lbl = if st.busy {
+                    t("mail.wizard.sign_in.connecting")
+                } else {
+                    t("mail.wizard.sign_in.connect")
+                };
+                let pw = c.button_width(&lbl).max(120.0 * s);
                 c.button(
                     UiRect::new(c.x + c.w - pw, by, pw, bh),
-                    lbl,
+                    &lbl,
                     true,
                     !st.busy,
                     UiHit::AccountSave,
@@ -556,10 +568,11 @@ pub fn render_account_wizard(
             }
         }
         WizardStep::Name => {
-            let pw = c.button_width("Fertig").max(120.0 * s);
+            let done = t("mail.wizard.name.done");
+            let pw = c.button_width(&done).max(120.0 * s);
             c.button(
                 UiRect::new(c.x + c.w - pw, by, pw, bh),
-                "Fertig",
+                &done,
                 true,
                 true,
                 UiHit::AccountFinish,
@@ -576,14 +589,17 @@ fn sign_in_subtitle(st: &AccountModalState) -> String {
                 .filter(|d| d.kind == DiscoveredKind::Microsoft365)
                 .and_then(|d| d.provider.clone())
                 .unwrap_or_else(|| "Microsoft 365".into());
-            format!("Dieses Postfach liegt bei {p}.")
+            tf("mail.wizard.sign_in.hosted_by", &[("provider", &p)])
         }
         AccountModalTab::Imap => match d {
             Some(d) if d.kind == DiscoveredKind::Imap && d.confident => match &d.provider {
-                Some(p) => format!("Dieses Postfach liegt bei {p}."),
-                None => format!("Server gefunden: {}.", d.imap_host),
+                Some(p) => tf("mail.wizard.sign_in.hosted_by", &[("provider", p)]),
+                None => tf(
+                    "mail.wizard.sign_in.server_found",
+                    &[("host", &d.imap_host)],
+                ),
             },
-            Some(_) | None => "Server nicht sicher erkannt: bitte unten prüfen.".into(),
+            Some(_) | None => t("mail.wizard.sign_in.server_unsure"),
         },
     }
 }
@@ -592,13 +608,13 @@ fn sign_in_microsoft(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f
     let s = c.s;
     let waiting = st.busy && st.m365_prompt.is_none();
     let lbl = if waiting {
-        "Warte auf Microsoft …"
+        t("mail.wizard.sign_in.ms_waiting")
     } else {
-        "Mit Microsoft anmelden"
+        t("mail.wizard.sign_in.ms_sign_in")
     };
     c.button(
         UiRect::new(c.x, y, c.w, 40.0 * s),
-        lbl,
+        &lbl,
         true,
         !st.busy,
         UiHit::AccountM365PkceLogin,
@@ -606,7 +622,7 @@ fn sign_in_microsoft(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f
     y += 50.0 * s;
     c.label(
         y,
-        "Öffnet die Anmeldung im Browser. VEXEL Mail speichert kein Passwort.",
+        &t("mail.wizard.sign_in.ms_browser_note"),
         11.6,
         c.pal.text_muted,
         false,
@@ -615,7 +631,7 @@ fn sign_in_microsoft(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f
     c.link(
         c.x + 4.0 * s,
         y,
-        "Auf einem anderen Gerät anmelden (Code)",
+        &t("mail.wizard.sign_in.ms_device_code"),
         UiHit::AccountM365DeviceCodeLogin,
     );
     y += 34.0 * s;
@@ -628,7 +644,7 @@ fn sign_in_microsoft(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f
             Some(code) => {
                 c.label(
                     y + 10.0 * s,
-                    "Gib diesen Code auf der Microsoft-Seite ein:",
+                    &t("mail.wizard.sign_in.ms_enter_code"),
                     11.6,
                     c.pal.text_sec,
                     false,
@@ -647,19 +663,21 @@ fn sign_in_microsoft(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f
                     (34.0 * s) as i32,
                     cs,
                 );
-                let bw = c.button_width("Kopieren");
-                let ow = c.button_width("Seite öffnen");
+                let copy = t("mail.wizard.sign_in.ms_copy");
+                let open = t("mail.wizard.sign_in.ms_open_page");
+                let bw = c.button_width(&copy);
+                let ow = c.button_width(&open);
                 let ry = y + 36.0 * s;
                 c.button(
                     UiRect::new(c.x + c.w - 14.0 * s - ow, ry, ow, 30.0 * s),
-                    "Seite öffnen",
+                    &open,
                     false,
                     true,
                     UiHit::AccountM365OpenUrl,
                 );
                 c.button(
                     UiRect::new(c.x + c.w - 22.0 * s - ow - bw, ry, bw, 30.0 * s),
-                    "Kopieren",
+                    &copy,
                     false,
                     true,
                     UiHit::AccountM365CopyCode,
@@ -669,17 +687,18 @@ fn sign_in_microsoft(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f
                 let ts = c.style(12.0, c.pal.text, false);
                 c.text.draw_text_ellipsized(
                     c.canvas,
-                    "Die Anmeldung ist im Browser geöffnet. Danach geht es hier weiter.",
+                    &t("mail.wizard.sign_in.ms_browser_open"),
                     (c.x + 14.0 * s) as i32,
                     (y + 8.0 * s) as i32,
                     (c.w - 28.0 * s) as i32,
                     (30.0 * s) as i32,
                     ts,
                 );
-                let ow = c.button_width("Erneut öffnen");
+                let again = t("mail.wizard.sign_in.ms_open_again");
+                let ow = c.button_width(&again);
                 c.button(
                     UiRect::new(c.x + 14.0 * s, y + 40.0 * s, ow, 30.0 * s),
-                    "Erneut öffnen",
+                    &again,
                     false,
                     true,
                     UiHit::AccountM365OpenUrl,
@@ -693,7 +712,7 @@ fn sign_in_microsoft(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f
     c.link(
         c.x + 4.0 * s,
         y,
-        &format!("{arrow} Erweitert: eigene App-Registrierung, Tenant"),
+        &tf("mail.wizard.sign_in.ms_advanced", &[("arrow", arrow)]),
         UiHit::AccountToggleAdvanced,
     );
     y += 38.0 * s;
@@ -702,8 +721,7 @@ fn sign_in_microsoft(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f
             let ns = c.style(11.6, c.pal.warn, false);
             c.text.draw_text_wrapped(
                 c.canvas,
-                "Diese Version kennt keine App-Registrierung: Trag die Client-ID der \
-                 Entra-ID-App deiner Organisation ein.",
+                &t("mail.wizard.sign_in.ms_no_client_id"),
                 c.x as i32,
                 y as i32,
                 c.w as i32,
@@ -715,23 +733,23 @@ fn sign_in_microsoft(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f
         }
         y = c.field(
             y,
-            "Client-ID",
+            &t("mail.wizard.sign_in.client_id"),
             &mut st.m365_client_id,
             FocusTarget::AccountM365ClientId,
             UiHit::AccountFieldM365ClientId,
-            if st.has_default_client_id {
-                "Standard von VEXEL Mail"
+            &if st.has_default_client_id {
+                t("mail.wizard.sign_in.client_id_default")
             } else {
-                "00000000-0000-0000-0000-000000000000"
+                "00000000-0000-0000-0000-000000000000".to_string()
             },
         );
         c.field(
             y,
-            "Tenant",
+            &t("mail.wizard.sign_in.tenant"),
             &mut st.m365_tenant_id,
             FocusTarget::AccountM365TenantId,
             UiHit::AccountFieldM365TenantId,
-            "common (jede Organisation)",
+            &t("mail.wizard.sign_in.tenant_placeholder"),
         );
     }
 }
@@ -740,11 +758,11 @@ fn sign_in_imap(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f32) {
     let s = c.s;
     y = c.field(
         y,
-        "Passwort",
+        &t("mail.wizard.sign_in.password"),
         &mut st.password,
         FocusTarget::AccountPassword,
         UiHit::AccountFieldPassword,
-        "Passwort oder App-Passwort",
+        &t("mail.wizard.sign_in.password_placeholder"),
     );
     if let Some(hint) = st.discovery.as_ref().and_then(|d| d.app_password_hint) {
         let hs = c.style(11.4, c.pal.warn, false);
@@ -760,29 +778,32 @@ fn sign_in_imap(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f32) {
         y += 34.0 * s;
     }
     let arrow = if st.advanced { "▾" } else { "▸" };
-    let servers = format!(
-        "{arrow} Server: {} · {}",
-        display_or(st.imap_host.text(), "IMAP"),
-        display_or(st.smtp_host.text(), "SMTP")
+    let servers = tf(
+        "mail.wizard.sign_in.servers",
+        &[
+            ("arrow", arrow),
+            ("imap", display_or(st.imap_host.text(), "IMAP")),
+            ("smtp", display_or(st.smtp_host.text(), "SMTP")),
+        ],
     );
     c.link(c.x + 4.0 * s, y, &servers, UiHit::AccountToggleAdvanced);
     y += 38.0 * s;
     if st.advanced {
         y = c.field(
             y,
-            "Posteingang (IMAP)",
+            &t("mail.wizard.sign_in.imap_server"),
             &mut st.imap_host,
             FocusTarget::AccountImapHost,
             UiHit::AccountFieldImap,
-            "imap.firma.de:993",
+            &t("mail.wizard.sign_in.imap_placeholder"),
         );
         c.field(
             y,
-            "Postausgang (SMTP)",
+            &t("mail.wizard.sign_in.smtp_server"),
             &mut st.smtp_host,
             FocusTarget::AccountSmtpHost,
             UiHit::AccountFieldSmtp,
-            "smtp.firma.de:587",
+            &t("mail.wizard.sign_in.smtp_placeholder"),
         );
     }
 }
@@ -827,18 +848,18 @@ pub fn explain_error(err: &str, st: &AccountModalState) -> String {
         || lower.contains("login failed")
         || lower.contains("authentication failed")
     {
-        format!("Anmeldung abgelehnt: Stimmt das Passwort?{hint}")
+        tf("mail.wizard.error.auth_failed", &[("hint", &hint)])
     } else if lower.contains("timed out") || lower.contains("timeout") {
-        "Der Server antwortet nicht. Stimmen die Serveradressen?".into()
+        t("mail.wizard.error.timeout")
     } else if lower.contains("lookup")
         || lower.contains("resolve")
         || lower.contains("name or service not known")
     {
-        "Server nicht gefunden. Stimmen die Serveradressen?".into()
+        t("mail.wizard.error.not_found")
     } else if lower.contains("certificate") || lower.contains("tls") {
-        "Keine sichere Verbindung möglich (Zertifikat oder TLS).".into()
+        t("mail.wizard.error.tls")
     } else if lower.contains("connection refused") {
-        "Der Server lehnt die Verbindung ab. Stimmt der Port?".into()
+        t("mail.wizard.error.refused")
     } else {
         err.replace("backend error: ", "")
     }
@@ -862,6 +883,7 @@ mod tests {
 
     #[test]
     fn connection_errors_are_explained() {
+        vexel_mail_core::i18n::set_locale("de");
         let mut st = AccountModalState::new();
         st.discovery = vexel_mail_core::discover::discover_known("a@gmail.com");
         let msg = explain_error(

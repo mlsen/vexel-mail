@@ -1,1 +1,76 @@
+# "Konto hinzufügen": the three-step wizard (Adresse → Anmelden → Benennen).
+
 [mail.wizard]
+default_label = "Konto"
+
+# Stepper at the top.
+[mail.wizard.step]
+address = "Adresse"
+sign_in = "Anmelden"
+name = "Benennen"
+
+# Step 1: address.
+[mail.wizard.address]
+title = "Konto hinzufügen"
+subtitle = "Gib deine Adresse ein. Den Rest suchen wir automatisch heraus."
+your_name = "Dein Name"
+your_name_placeholder = "So sehen Empfänger dich, z. B. Max Mustermann"
+email = "E-Mail-Adresse"
+email_placeholder = "name@firma.de"
+cancel = "Abbrechen"
+detecting = "Suche …"
+next = "Weiter"
+
+# Step 2: sign in, with Microsoft or with a password (IMAP).
+[mail.wizard.sign_in]
+hosted_by = "Dieses Postfach liegt bei {provider}."
+server_found = "Server gefunden: {host}."
+server_unsure = "Server nicht sicher erkannt: bitte unten prüfen."
+back = "Zurück"
+use_imap = "Stattdessen IMAP"
+use_m365 = "Stattdessen Microsoft 365"
+connecting = "Verbinde …"
+connect = "Verbinden"
+ms_waiting = "Warte auf Microsoft …"
+ms_sign_in = "Mit Microsoft anmelden"
+ms_browser_note = "Öffnet die Anmeldung im Browser. VEXEL Mail speichert kein Passwort."
+ms_device_code = "Auf einem anderen Gerät anmelden (Code)"
+ms_enter_code = "Gib diesen Code auf der Microsoft-Seite ein:"
+ms_copy = "Kopieren"
+ms_open_page = "Seite öffnen"
+ms_browser_open = "Die Anmeldung ist im Browser geöffnet. Danach geht es hier weiter."
+ms_open_again = "Erneut öffnen"
+ms_advanced = "{arrow} Erweitert: eigene App-Registrierung, Tenant"
+ms_no_client_id = "Diese Version kennt keine App-Registrierung: Trag die Client-ID der Entra-ID-App deiner Organisation ein."
+client_id = "Client-ID"
+client_id_default = "Standard von VEXEL Mail"
+tenant = "Tenant"
+tenant_placeholder = "common (jede Organisation)"
+password = "Passwort"
+password_placeholder = "Passwort oder App-Passwort"
+servers = "{arrow} Server: {imap} · {smtp}"
+imap_server = "Posteingang (IMAP)"
+imap_placeholder = "imap.firma.de:993"
+smtp_server = "Postausgang (SMTP)"
+smtp_placeholder = "smtp.firma.de:587"
+
+# Step 3: name and colour.
+[mail.wizard.name]
+title = "Fast fertig"
+subtitle = "Verbindung steht. Wie soll das Konto in der Seitenleiste heißen?"
+mail = "E-Mail"
+calendar = "Kalender"
+contacts = "Kontakte"
+dav_later = "Kalender & Kontakte: später unter Einstellungen › Konten"
+label = "Kontoname"
+label_placeholder = "z. B. Arbeit"
+color = "Farbe"
+done = "Fertig"
+
+# Connection errors, in words the user can act on.
+[mail.wizard.error]
+auth_failed = "Anmeldung abgelehnt: Stimmt das Passwort?{hint}"
+timeout = "Der Server antwortet nicht. Stimmen die Serveradressen?"
+not_found = "Server nicht gefunden. Stimmen die Serveradressen?"
+tls = "Keine sichere Verbindung möglich (Zertifikat oder TLS)."
+refused = "Der Server lehnt die Verbindung ab. Stimmt der Port?"

@@ -1,1 +1,76 @@
+# "Add account": the three-step wizard (Address → Sign in → Name).
+
 [mail.wizard]
+default_label = "Account"
+
+# Stepper at the top.
+[mail.wizard.step]
+address = "Address"
+sign_in = "Sign in"
+name = "Name"
+
+# Step 1: address.
+[mail.wizard.address]
+title = "Add account"
+subtitle = "Enter your address. We’ll find out the rest automatically."
+your_name = "Your name"
+your_name_placeholder = "How recipients see you, e.g. Jane Doe"
+email = "Email address"
+email_placeholder = "name@company.com"
+cancel = "Cancel"
+detecting = "Searching …"
+next = "Next"
+
+# Step 2: sign in, with Microsoft or with a password (IMAP).
+[mail.wizard.sign_in]
+hosted_by = "This mailbox is hosted by {provider}."
+server_found = "Server found: {host}."
+server_unsure = "Server not detected for sure: please check below."
+back = "Back"
+use_imap = "Use IMAP instead"
+use_m365 = "Use Microsoft 365 instead"
+connecting = "Connecting …"
+connect = "Connect"
+ms_waiting = "Waiting for Microsoft …"
+ms_sign_in = "Sign in with Microsoft"
+ms_browser_note = "Opens the sign-in in your browser. VEXEL Mail stores no password."
+ms_device_code = "Sign in on another device (code)"
+ms_enter_code = "Enter this code on the Microsoft page:"
+ms_copy = "Copy"
+ms_open_page = "Open page"
+ms_browser_open = "The sign-in is open in your browser. Afterwards, it continues here."
+ms_open_again = "Open again"
+ms_advanced = "{arrow} Advanced: own app registration, tenant"
+ms_no_client_id = "This version has no app registration: enter the client ID of your organization’s Entra ID app."
+client_id = "Client ID"
+client_id_default = "VEXEL Mail default"
+tenant = "Tenant"
+tenant_placeholder = "common (any organization)"
+password = "Password"
+password_placeholder = "Password or app password"
+servers = "{arrow} Servers: {imap} · {smtp}"
+imap_server = "Incoming (IMAP)"
+imap_placeholder = "imap.company.com:993"
+smtp_server = "Outgoing (SMTP)"
+smtp_placeholder = "smtp.company.com:587"
+
+# Step 3: name and color.
+[mail.wizard.name]
+title = "Almost done"
+subtitle = "Connected. What should the account be called in the sidebar?"
+mail = "Email"
+calendar = "Calendar"
+contacts = "Contacts"
+dav_later = "Calendar & contacts: later under Settings › Accounts"
+label = "Account name"
+label_placeholder = "e.g. Work"
+color = "Color"
+done = "Done"
+
+# Connection errors, in words the user can act on.
+[mail.wizard.error]
+auth_failed = "Sign-in rejected: is the password correct?{hint}"
+timeout = "The server does not respond. Are the server addresses correct?"
+not_found = "Server not found. Are the server addresses correct?"
+tls = "No secure connection possible (certificate or TLS)."
+refused = "The server refuses the connection. Is the port correct?"
