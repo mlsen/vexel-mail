@@ -45,6 +45,17 @@ pub struct Account {
     pub enabled: bool,
 }
 
+impl Account {
+    /// Name to show for the account: its configured name, else the address.
+    pub fn display_name(&self) -> &str {
+        if self.name.trim().is_empty() {
+            &self.email
+        } else {
+            &self.name
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FolderRole {

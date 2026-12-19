@@ -101,10 +101,8 @@ pub enum UiHit {
     NewEventBtn,
     NewContactBtn,
     SyncBtn,
-    SyncCalContactsBtn,
     AddAccountBtn,
     SearchBox,
-    ToggleDensity,
     CycleTheme,
     SelectFolder(FolderSelection),
     SetFilter(ListFilter),
@@ -1201,8 +1199,9 @@ pub struct MailRenderInput<'a> {
     pub armed_delete: Option<&'a UiHit>,
     pub contacts_scroll: f32,
     pub compact: bool,
-    pub follow_wm_theme: bool,
     pub syncing: bool,
+    /// Time of the last finished sync ("10:14"), shown on the sync button.
+    pub last_sync: Option<&'a str>,
     pub status_msg: &'a str,
     pub hovered_url: Option<&'a str>,
     pub list_scroll: f32,
@@ -1431,6 +1430,7 @@ impl MailRenderer {
         let c_err = Color::from_hex_or(&theme.colors.err, Color::rgba(242, 143, 145, 255));
         let c_info = Color::from_hex_or(&theme.colors.info, Color::rgba(133, 193, 220, 255));
 
+        let acc_palette = [c_accent, c_info, c_warn, c_ok, c_err];
         let c_border_soft = c_border.with_alpha(120);
         let c_hover = c_text.with_alpha(18);
         let c_accent_soft = c_accent.with_alpha(38);
@@ -1715,7 +1715,7 @@ impl MailRenderer {
                     canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.0 * s, c_hover);
                 }
 
-                let dot_col = protocol_color(acc.protocol, c_info, c_accent, c_warn);
+                let dot_col = account_color(input.accounts, &acc.id, &acc_palette);
                 let dot_sz = 7.0 * s;
                 canvas.fill_rounded_rect(
                     rect.x + 8.0 * s,
@@ -1726,7 +1726,6 @@ impl MailRenderer {
                     dot_col,
                 );
 
-                let chip_w = 34.0 * s;
                 let acc_unread = input.account_unread.get(&acc.id).copied().unwrap_or(0);
                 let acc_label = badge_label(acc_unread as u64);
                 let acc_badge_w = badge_width(&acc_label, 20.0, s);
@@ -1737,10 +1736,10 @@ impl MailRenderer {
                 };
                 text.draw_text_ellipsized(
                     canvas,
-                    &acc.email,
+                    acc.display_name(),
                     (rect.x + 21.0 * s) as i32,
                     rect.y as i32,
-                    (rect.w - 30.0 * s - chip_w - unread_w) as i32,
+                    (rect.w - 30.0 * s - unread_w) as i32,
                     rect.h as i32,
                     TextStyle {
                         font_family: ui_font,
@@ -1758,7 +1757,7 @@ impl MailRenderer {
                 );
 
                 if acc_unread > 0 {
-                    let bx = rect.x + rect.w - chip_w - unread_w - 6.0 * s;
+                    let bx = rect.x + rect.w - acc_badge_w - 6.0 * s;
                     let by = rect.y + (rect.h - 15.0 * s) * 0.5;
                     canvas.fill_rounded_rect(bx, by, acc_badge_w, 15.0 * s, 7.5 * s, c_accent_soft);
                     text.draw_text(
@@ -1778,21 +1777,6 @@ impl MailRenderer {
                         },
                     );
                 }
-
-                draw_proto_chip(
-                    canvas,
-                    text,
-                    rect.x + rect.w - chip_w - 4.0 * s,
-                    rect.y + (rect.h - 15.0 * s) * 0.5,
-                    chip_w,
-                    15.0 * s,
-                    acc.protocol,
-                    c_info,
-                    c_accent,
-                    c_warn,
-                    mono_font,
-                    s,
-                );
 
                 self.hits.push((rect, UiHit::SelectFolder(sel)));
                 sy += row_h + 2.0 * s;
@@ -2029,7 +2013,7 @@ impl MailRenderer {
                         let dot_col = if msg.unread {
                             c_accent
                         } else {
-                            protocol_color(msg.account_protocol, c_info, c_accent, c_warn)
+                            account_color(input.accounts, &msg.account_id, &acc_palette)
                         };
                         let dot_sz = 6.5 * s;
                         canvas.fill_rounded_rect(
@@ -2066,8 +2050,7 @@ impl MailRenderer {
                             time_w as i32,
                             line_h as i32,
                             TextStyle {
-                                font_family: mono_font,
-                                monospace: true,
+                                font_family: ui_font,
                                 size: 10.5 * s,
                                 color: c_text_muted,
                                 align: TextAlign::Right,
@@ -2141,25 +2124,45 @@ impl MailRenderer {
                             },
                         );
 
-                        // Line 4 (comfortable mode): protocol chip + attachment + star
+                        // Line 4 (comfortable mode): account (colour dot + name) + attachment + star
                         if !input.compact {
                             let line4_y = line3_y + 16.0 * s;
-                            let chip_w = 34.0 * s;
-                            draw_proto_chip(
-                                canvas,
-                                text,
-                                cx + pad,
-                                line4_y,
-                                chip_w,
-                                14.0 * s,
-                                msg.account_protocol,
-                                c_info,
-                                c_accent,
-                                c_warn,
-                                mono_font,
-                                s,
-                            );
-                            let mut bx = cx + pad + chip_w + 6.0 * s;
+                            let mut bx = cx + pad;
+                            if input.accounts.len() > 1 {
+                                let dot = 6.0 * s;
+                                canvas.fill_rounded_rect(
+                                    bx,
+                                    line4_y + (14.0 * s - dot) * 0.5,
+                                    dot,
+                                    dot,
+                                    dot * 0.5,
+                                    account_color(input.accounts, &msg.account_id, &acc_palette),
+                                );
+                                let acc_name = input
+                                    .accounts
+                                    .iter()
+                                    .find(|a| a.id == msg.account_id)
+                                    .map(|a| a.display_name())
+                                    .unwrap_or_default();
+                                let name_style = TextStyle {
+                                    font_family: ui_font,
+                                    size: 10.4 * s,
+                                    color: c_text_muted,
+                                    ..TextStyle::default()
+                                };
+                                let name_w =
+                                    text.measure_width(acc_name, name_style).min(cw * 0.45);
+                                text.draw_text_ellipsized(
+                                    canvas,
+                                    acc_name,
+                                    (bx + dot + 5.0 * s) as i32,
+                                    line4_y as i32,
+                                    (name_w + 2.0 * s) as i32,
+                                    (14.0 * s) as i32,
+                                    name_style,
+                                );
+                                bx += dot + 5.0 * s + name_w + 10.0 * s;
+                            }
                             if *att_count > 0 {
                                 let att_lbl = format!("{att_count} Anh.");
                                 let aw = 46.0 * s;
@@ -2179,9 +2182,8 @@ impl MailRenderer {
                                     aw as i32,
                                     (14.0 * s) as i32,
                                     TextStyle {
-                                        font_family: mono_font,
-                                        monospace: true,
-                                        size: 9.5 * s,
+                                        font_family: ui_font,
+                                        size: 9.8 * s,
                                         color: c_text_sec,
                                         align: TextAlign::Center,
                                         ..TextStyle::default()
@@ -2319,8 +2321,7 @@ impl MailRenderer {
                 n => format!("{n} Mails"),
             };
             let count_style = TextStyle {
-                font_family: mono_font,
-                monospace: true,
+                font_family: ui_font,
                 size: 10.5 * s,
                 color: c_text_muted,
                 align: TextAlign::Right,
@@ -3181,8 +3182,8 @@ impl MailRenderer {
                     },
                 );
 
-                // Row 2: Action buttons bar (Antworten, Allen, Weiterl., Stern, Ungelesen, Archiv,
-                // Ordner, Löschen). In a narrow reader the buttons that don't fit are left out by
+                // Row 2: Action buttons bar (Antworten, Allen antworten, Weiterleiten, Stern,
+                // Ungelesen, Archivieren, Verschieben, Löschen). In a narrow reader the buttons that don't fit are left out by
                 // priority (all stay reachable via shortcuts) instead of running off the edge.
                 let act_h = (23.0 * s).round();
                 let act_y = body_y + 40.0 * s;
@@ -3194,8 +3195,8 @@ impl MailRenderer {
                     } else {
                         ("Antworten", 68.0, 0, UiHit::ReplyBtn, c_text, 10.8)
                     },
-                    ("Allen", 42.0, 5, UiHit::ReplyAllBtn, c_text_sec, 10.6),
-                    ("Weiterl.", 54.0, 4, UiHit::ForwardBtn, c_text_sec, 10.6),
+                    ("Allen antworten", 96.0, 6, UiHit::ReplyAllBtn, c_text, 10.8),
+                    ("Weiterleiten", 78.0, 4, UiHit::ForwardBtn, c_text, 10.8),
                     (
                         if msg.flagged { "★" } else { "☆" },
                         24.0,
@@ -3207,13 +3208,13 @@ impl MailRenderer {
                     (
                         if msg.unread { "Gelesen" } else { "Ungelesen" },
                         64.0,
-                        6,
+                        7,
                         UiHit::ToggleUnreadBtn,
                         c_text_sec,
                         10.5,
                     ),
-                    ("Archiv", 46.0, 1, UiHit::ArchiveBtn, c_text_sec, 10.5),
-                    ("Ordner ▾", 60.0, 7, UiHit::MoveBtn, c_text_sec, 10.5),
+                    ("Archivieren", 72.0, 1, UiHit::ArchiveBtn, c_text_sec, 10.5),
+                    ("Verschieben ▾", 88.0, 5, UiHit::MoveBtn, c_text_sec, 10.5),
                     ("Löschen", 52.0, 2, UiHit::DeleteBtn, c_text_sec, 10.5),
                     if msg.folder_role == FolderRole::Spam {
                         ("Kein Spam", 66.0, 3, UiHit::SpamBtn, c_text_sec, 10.5)
@@ -3302,7 +3303,7 @@ impl MailRenderer {
                 // Row 3: Sender avatar + metadata row
                 let meta_y = body_y + 72.0 * s;
                 let av_sz = 30.0 * s;
-                let proto_col = protocol_color(msg.account_protocol, c_info, c_accent, c_warn);
+                let proto_col = account_color(input.accounts, &msg.account_id, &acc_palette);
                 canvas.fill_rounded_rect(
                     reader_x + pad,
                     meta_y,
@@ -3365,29 +3366,51 @@ impl MailRenderer {
                     (reader_w - pad * 2.0 - av_sz - 124.0 * s).max(80.0 * s) as i32,
                     (15.0 * s) as i32,
                     TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 10.4 * s,
+                        font_family: ui_font,
+                        size: 10.8 * s,
                         color: c_text_muted,
                         ..TextStyle::default()
                     },
                 );
 
                 let ts = msg.formatted_reader_time();
-                draw_proto_chip(
-                    canvas,
-                    text,
-                    reader_x + reader_w - pad - 36.0 * s,
-                    meta_y,
-                    36.0 * s,
-                    14.5 * s,
-                    msg.account_protocol,
-                    c_info,
-                    c_accent,
-                    c_warn,
-                    mono_font,
-                    s,
-                );
+                // Which account the mail came in on (only worth saying with several).
+                if let Some(acc) = input
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == msg.account_id)
+                    .filter(|_| input.accounts.len() > 1)
+                {
+                    let acc_style = TextStyle {
+                        font_family: ui_font,
+                        size: 10.8 * s,
+                        color: c_text_muted,
+                        align: TextAlign::Right,
+                        ..TextStyle::default()
+                    };
+                    let name_w = text
+                        .measure_width(acc.display_name(), acc_style)
+                        .min(104.0 * s);
+                    let right = reader_x + reader_w - pad;
+                    text.draw_text_ellipsized(
+                        canvas,
+                        acc.display_name(),
+                        (right - name_w - 1.0 * s) as i32,
+                        meta_y as i32,
+                        (name_w + 1.0 * s) as i32,
+                        (15.0 * s) as i32,
+                        acc_style,
+                    );
+                    let dot = 6.0 * s;
+                    canvas.fill_rounded_rect(
+                        right - name_w - dot - 6.0 * s,
+                        meta_y + (15.0 * s - dot) * 0.5,
+                        dot,
+                        dot,
+                        dot * 0.5,
+                        account_color(input.accounts, &acc.id, &acc_palette),
+                    );
+                }
                 text.draw_text(
                     canvas,
                     &ts,
@@ -3396,9 +3419,8 @@ impl MailRenderer {
                     (110.0 * s) as i32,
                     (15.0 * s) as i32,
                     TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 10.4 * s,
+                        font_family: ui_font,
+                        size: 10.8 * s,
                         color: c_text_muted,
                         align: TextAlign::Right,
                         ..TextStyle::default()
@@ -3580,33 +3602,16 @@ impl MailRenderer {
         }
         cursor_x += seg_total_w + 8.0 * s;
 
-        let sync_w = (58.0 * s).round();
-        let sync_rect = UiRect::new(cursor_x, btn_y, sync_w, btn_h);
+        // Right-hand group: sync state, then the accounts / settings entry. Theme and density
+        // are no longer toolbar buttons: they are set once (and follow VEXEL DE by default).
+        let set_w = (68.0 * s).round();
+        let set_rect = UiRect::new(w - pad_x - set_w, btn_y, set_w, btn_h);
         draw_subtle_button(
             canvas,
             text,
-            sync_rect,
-            if input.syncing { "Sync…" } else { "Sync" },
-            sync_rect.contains(mx, my),
-            c_bg,
-            c_hover,
-            c_border_soft,
-            if input.syncing { c_accent } else { c_text },
-            ui_font,
-            11.6 * s,
-            s,
-        );
-        self.hits.push((sync_rect, UiHit::SyncBtn));
-        cursor_x += sync_w + 6.0 * s;
-
-        let add_acc_w = (68.0 * s).round();
-        let add_acc_rect = UiRect::new(cursor_x, btn_y, add_acc_w, btn_h);
-        draw_subtle_button(
-            canvas,
-            text,
-            add_acc_rect,
+            set_rect,
             "Konten",
-            add_acc_rect.contains(mx, my),
+            set_rect.contains(mx, my),
             c_bg,
             c_hover,
             c_border_soft,
@@ -3615,37 +3620,77 @@ impl MailRenderer {
             11.5 * s,
             s,
         );
-        self.hits.push((add_acc_rect, UiHit::AddAccountBtn));
-        cursor_x += add_acc_w + 8.0 * s;
+        self.hits.push((set_rect, UiHit::AddAccountBtn));
 
-        let theme_pill_w = (122.0 * s).round();
-        let density_w = (76.0 * s).round();
-        // Narrow windows: the clamped search box used to be drawn over the right-hand buttons.
-        // Drop the density toggle first, then the theme pill (Alt+T), before squeezing search.
-        let min_search = 120.0 * s;
-        let free = w - cursor_x - pad_x - 10.0 * s;
-        let show_density = free - (theme_pill_w + density_w + 16.0 * s) >= min_search;
-        let show_theme = show_density || free - (theme_pill_w + 8.0 * s) >= min_search;
-        let right_total = match (show_theme, show_density) {
-            (true, true) => theme_pill_w + density_w + 16.0 * s,
-            (true, false) => theme_pill_w + 8.0 * s,
-            _ => 0.0,
+        let sync_lbl = if input.syncing {
+            "Synchronisiere …".to_string()
+        } else if let Some(t) = input.last_sync {
+            format!("Aktualisiert {t}")
+        } else {
+            "Abrufen".to_string()
         };
-        let search_w = (w - cursor_x - right_total - 10.0 * s)
-            .min(360.0 * s)
-            .max(60.0 * s)
-            .round();
+        let sync_style = TextStyle {
+            font_family: ui_font,
+            size: 11.2 * s,
+            color: if input.syncing { c_accent } else { c_text_sec },
+            ..TextStyle::default()
+        };
+        let icon_only = cursor_x + 320.0 * s > set_rect.x;
+        let sync_w = if icon_only {
+            btn_h
+        } else {
+            (text.measure_width(&sync_lbl, sync_style) + 32.0 * s).round()
+        };
+        let sync_rect = UiRect::new(set_rect.x - 6.0 * s - sync_w, btn_y, sync_w, btn_h);
+        if sync_rect.contains(mx, my) {
+            canvas.fill_rounded_rect(
+                sync_rect.x,
+                sync_rect.y,
+                sync_rect.w,
+                sync_rect.h,
+                5.0 * s,
+                c_hover,
+            );
+        }
+        let icon_cx = sync_rect.x + if icon_only { btn_h * 0.5 } else { 14.0 * s };
+        draw_sync_icon(
+            canvas,
+            icon_cx,
+            sync_rect.y + btn_h * 0.5,
+            5.2 * s,
+            if input.syncing { c_accent } else { c_ok },
+            s,
+        );
+        if !icon_only {
+            text.draw_text(
+                canvas,
+                &sync_lbl,
+                (sync_rect.x + 25.0 * s) as i32,
+                sync_rect.y as i32,
+                (sync_rect.w - 27.0 * s) as i32,
+                sync_rect.h as i32,
+                sync_style,
+            );
+        }
+        self.hits.push((sync_rect, UiHit::SyncBtn));
+
+        // Search fills the gap between the mode switcher and the right-hand group, centred,
+        // at most 420 px wide.
+        let gap_l = cursor_x;
+        let gap_r = sync_rect.x - 10.0 * s;
+        let search_w = (gap_r - gap_l).min(420.0 * s).max(60.0 * s).round();
+        let search_x = (gap_l + ((gap_r - gap_l) - search_w).max(0.0) * 0.5).round();
 
         search_input.focused = input.focus == FocusTarget::Search;
         let search_placeholder = match input.mode {
-            AppMode::Mail => "Suche (FTS5): Absender, Betreff, Text...  [/]",
-            AppMode::Calendar => "Termine filtern: Titel, Ort...  [/]",
-            AppMode::Contacts => "Kontakte suchen: Name, E-Mail, Firma...  [/]",
+            AppMode::Mail => "Mails durchsuchen",
+            AppMode::Calendar => "Termine filtern",
+            AppMode::Contacts => "Kontakte suchen",
         };
         let search_res = search_input.render(
             canvas,
             text,
-            cursor_x,
+            search_x,
             btn_y,
             search_w,
             btn_h,
@@ -3656,50 +3701,27 @@ impl MailRenderer {
             None,
         );
         self.hits.push((search_res.box_rect, UiHit::SearchBox));
-
-        let theme_rect = UiRect::new(w - pad_x - theme_pill_w, btn_y, theme_pill_w, btn_h);
-        let density_rect = UiRect::new(theme_rect.x - 8.0 * s - density_w, btn_y, density_w, btn_h);
-
-        let density_lbl = if input.compact { "Kompakt" } else { "Komfort" };
-        if show_density {
-            draw_subtle_button(
+        if !search_input.focused && search_input.is_empty() && search_w > 160.0 * s {
+            // Key cap for the "/" shortcut instead of "[/]" in the placeholder text.
+            let kc = 16.0 * s;
+            let kx = search_res.box_rect.x + search_res.box_rect.w - kc - 6.0 * s;
+            let ky = search_res.box_rect.y + (search_res.box_rect.h - kc) * 0.5;
+            canvas.stroke_rounded_rect(kx, ky, kc, kc, 3.0 * s, 1.0, c_border);
+            text.draw_text(
                 canvas,
-                text,
-                density_rect,
-                density_lbl,
-                density_rect.contains(mx, my),
-                c_bg,
-                c_hover,
-                c_border_soft,
-                c_text_sec,
-                ui_font,
-                11.5 * s,
-                s,
+                "/",
+                kx as i32,
+                ky as i32,
+                kc as i32,
+                kc as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 10.0 * s,
+                    color: c_text_muted,
+                    align: TextAlign::Center,
+                    ..TextStyle::default()
+                },
             );
-            self.hits.push((density_rect, UiHit::ToggleDensity));
-        }
-
-        let theme_lbl = if input.follow_wm_theme {
-            format!("DE · {}", short_theme_name(&theme.meta.name))
-        } else {
-            short_theme_name(&theme.meta.name).to_string()
-        };
-        if show_theme {
-            draw_subtle_button(
-                canvas,
-                text,
-                theme_rect,
-                &theme_lbl,
-                theme_rect.contains(mx, my),
-                c_bg,
-                c_hover,
-                c_border_soft,
-                c_accent,
-                ui_font,
-                11.5 * s,
-                s,
-            );
-            self.hits.push((theme_rect, UiHit::CycleTheme));
         }
 
         // ===================================================================
@@ -3709,24 +3731,28 @@ impl MailRenderer {
         canvas.fill_rect(0.0, st_y, w, status_h, c_titlebar);
         canvas.fill_rect(0.0, st_y, w, 1.0, c_border_soft);
 
-        let dot_sz = 6.0 * s;
-        canvas.fill_rounded_rect(
-            10.0 * s,
-            st_y + (status_h - dot_sz) * 0.5,
-            dot_sz,
-            dot_sz,
-            dot_sz * 0.5,
-            c_ok,
-        );
-        let hover_url_owned;
+        let status_owned;
         let left_status = if let Some(url) = input.hovered_url {
-            hover_url_owned = format!("Link öffnen: {url}");
-            hover_url_owned.as_str()
+            status_owned = format!("Link öffnen: {url}");
+            status_owned.as_str()
         } else if input.status_msg.is_empty() {
-            "SQLite + FTS5 bereit  ·  Rich-HTML Reader aktiv"
+            // Idle: what the current view holds, not which libraries are loaded.
+            status_owned = idle_status_text(input);
+            status_owned.as_str()
         } else {
             input.status_msg
         };
+        if !left_status.is_empty() {
+            let dot_sz = 6.0 * s;
+            canvas.fill_rounded_rect(
+                10.0 * s,
+                st_y + (status_h - dot_sz) * 0.5,
+                dot_sz,
+                dot_sz,
+                dot_sz * 0.5,
+                if input.syncing { c_accent } else { c_ok },
+            );
+        }
         // Shortcuts of the current view; the left status text gets whatever room they leave
         // (both used to claim >50 % of the width and overlapped on long status messages).
         let right_hints = match input.mode {
@@ -3735,9 +3761,8 @@ impl MailRenderer {
             AppMode::Contacts => "/ Suche  ·  c Neue Mail  ·  Alt+1/2/3 Ansicht",
         };
         let hints_style = TextStyle {
-            font_family: mono_font,
-            monospace: true,
-            size: 10.2 * s,
+            font_family: ui_font,
+            size: 10.4 * s,
             color: c_text_muted,
             align: TextAlign::Right,
             ..TextStyle::default()
@@ -3952,26 +3977,20 @@ impl MailRenderer {
                 (field_w - 48.0 * s) as i32,
                 (20.0 * s) as i32,
                 TextStyle {
-                    font_family: mono_font,
-                    monospace: true,
+                    font_family: ui_font,
                     size: 11.4 * s,
                     color: c_text,
                     ..TextStyle::default()
                 },
             );
-            draw_proto_chip(
-                canvas,
-                text,
-                mx0 + mw - 48.0 * s,
-                fy + 2.0 * s,
-                36.0 * s,
-                15.0 * s,
-                compose.account_protocol,
-                c_info,
-                c_accent,
-                c_warn,
-                mono_font,
-                s,
+            let dot = 7.0 * s;
+            canvas.fill_rounded_rect(
+                mx0 + mw - 24.0 * s,
+                fy + (20.0 * s - dot) * 0.5,
+                dot,
+                dot,
+                dot * 0.5,
+                account_color(input.accounts, &compose.account_id, &acc_palette),
             );
             if input.accounts.len() > 1 {
                 self.hits.push((from_r, UiHit::ComposeCycleAccount));
@@ -5833,6 +5852,56 @@ pub(crate) fn draw_section_label(
     y + h + 2.0 * s
 }
 
+/// Colour of an account: by its position in the account list, so two accounts of the same
+/// kind are still told apart (the protocol used to decide, and was printed on every mail).
+pub(crate) fn account_color(accounts: &[Account], account_id: &str, palette: &[Color; 5]) -> Color {
+    let idx = accounts
+        .iter()
+        .position(|a| a.id == account_id)
+        .unwrap_or(0);
+    palette[idx % palette.len()]
+}
+
+/// Status bar text while nothing else is reported: the size of the current view.
+fn idle_status_text(input: &MailRenderInput<'_>) -> String {
+    match input.mode {
+        AppMode::Mail => {
+            // The list header already counts the mails.
+            match input.messages.iter().filter(|(m, _)| m.unread).count() {
+                0 if input.messages.is_empty() => String::new(),
+                0 => "Alles gelesen".to_string(),
+                n => format!("{n} ungelesen"),
+            }
+        }
+        // Agenda and contact list carry their own counts.
+        AppMode::Calendar | AppMode::Contacts => String::new(),
+    }
+}
+
+/// Circular-arrows "refresh" mark for the sync button.
+fn draw_sync_icon(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, col: Color, s: f32) {
+    use std::f32::consts::PI;
+    let sw = 1.5 * s;
+    canvas.draw_arc(cx, cy, r, -PI * 0.15, PI * 0.8, sw, col);
+    canvas.draw_arc(cx, cy, r, PI * 0.85, PI * 0.8, sw, col);
+    // Arrow heads at the end of both arcs.
+    for end in [PI * 0.65, PI * 1.65] {
+        let (ex, ey) = (cx + r * end.cos(), cy + r * end.sin());
+        let tangent = end + PI * 0.5;
+        for side in [-0.6f32, 0.6] {
+            let a = tangent + PI + side;
+            canvas.draw_line_aa(
+                ex,
+                ey,
+                ex + 2.6 * s * a.cos(),
+                ey + 2.6 * s * a.sin(),
+                sw,
+                col,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_proto_chip(
     canvas: &mut Canvas,
@@ -5874,10 +5943,6 @@ fn protocol_color(proto: ProtocolKind, c_info: Color, c_accent: Color, c_warn: C
         ProtocolKind::Exchange365 => c_accent,
         ProtocolKind::ExchangeOnPrem => c_warn,
     }
-}
-
-fn short_theme_name(name: &str) -> &str {
-    name.strip_prefix("Catppuccin ").unwrap_or(name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6404,7 +6469,7 @@ mod tests {
             armed_delete: None,
             contacts_scroll: 0.0,
             compact: false,
-            follow_wm_theme: false,
+            last_sync: None,
             syncing: false,
             status_msg: "",
             hovered_url: None,

@@ -634,6 +634,8 @@ struct MailApp {
     worker: SyncWorker,
     waker: Option<Waker>,
     syncing: bool,
+    /// "10:14" of the last finished sync, for the sync button.
+    last_sync: Option<String>,
 
     accounts: Vec<Account>,
     account_configs: Vec<AccountConfig>,
@@ -1286,6 +1288,7 @@ impl MailApp {
                 }
                 WorkerEvent::SyncFinished { summary, fetched } => {
                     self.syncing = false;
+                    self.last_sync = Some(Local::now().format("%H:%M").to_string());
                     self.reload_from_store();
                     if !self.outbox.is_empty() {
                         // A sync got through, so the connection is back: don't wait for the
@@ -2980,11 +2983,6 @@ impl MailApp {
                     self.worker.send(WorkerCmd::SyncAll);
                 }
             }
-            UiHit::SyncCalContactsBtn => {
-                self.syncing = true;
-                self.set_status("Synchronisiere Kalender & Kontakte...");
-                self.worker.send(WorkerCmd::SyncCalendarAndContacts);
-            }
             UiHit::AddAccountBtn => {
                 self.compose.open = false;
                 self.move_modal.open = false;
@@ -3001,10 +2999,6 @@ impl MailApp {
             }
             UiHit::SearchBox => {
                 self.focus = FocusTarget::Search;
-                self.dirty = true;
-            }
-            UiHit::ToggleDensity => {
-                self.compact = !self.compact;
                 self.dirty = true;
             }
             UiHit::CycleTheme => {
@@ -3833,8 +3827,8 @@ impl MailApp {
                 armed_delete: self.armed_delete.as_ref(),
                 contacts_scroll: self.contacts_scroll,
                 compact: self.compact,
-                follow_wm_theme: self.follow_wm_theme,
                 syncing: self.syncing,
+                last_sync: self.last_sync.as_deref(),
                 status_msg: &self.status_msg,
                 hovered_url,
                 list_scroll: self.list_scroll,
@@ -5076,6 +5070,7 @@ fn main() {
         worker,
         waker,
         syncing: !active_accounts.is_empty(),
+        last_sync: None,
         accounts: Vec::new(),
         account_configs: Vec::new(),
         account_unread: HashMap::new(),

@@ -378,8 +378,8 @@ pub fn render_calendar_view(
             cell_w as i32,
             (18.0 * s) as i32,
             TextStyle {
-                font_family: pal.mono_font,
-                monospace: true,
+                font_family: pal.ui_font,
+                monospace: false,
                 size: 10.0 * s,
                 bold: true,
                 color: pal.text_muted,
@@ -443,8 +443,8 @@ pub fn render_calendar_view(
                 cell_w as i32,
                 cell_h as i32,
                 TextStyle {
-                    font_family: pal.mono_font,
-                    monospace: true,
+                    font_family: pal.ui_font,
+                    monospace: false,
                     size: 10.6 * s,
                     bold: is_today || has_event,
                     color: if is_today {
@@ -476,10 +476,18 @@ pub fn render_calendar_view(
     );
     let today_count = events.iter().filter(|e| e.covers_day(today)).count();
     let upcoming_count = events.iter().filter(|e| e.day_span().1 >= today).count();
+    let week_end = today + chrono::Duration::days(6);
+    let week_count = events
+        .iter()
+        .filter(|e| {
+            let (first, last) = e.day_span();
+            last >= today && first <= week_end
+        })
+        .count();
     for (label, val, col) in [
         ("Heute", today_count, pal.accent),
         ("Bevorstehend", upcoming_count, pal.info),
-        ("Gesamt geladen", events.len(), pal.text_sec),
+        ("Nächste 7 Tage", week_count, pal.text_sec),
     ] {
         let r = UiRect::new(pad, sy, left_w - pad * 2.0, 24.0 * s);
         text.draw_text(
@@ -504,8 +512,8 @@ pub fn render_calendar_view(
             (32.0 * s) as i32,
             r.h as i32,
             TextStyle {
-                font_family: pal.mono_font,
-                monospace: true,
+                font_family: pal.ui_font,
+                monospace: false,
                 size: 11.2 * s,
                 bold: true,
                 color: col,
@@ -514,25 +522,6 @@ pub fn render_calendar_view(
         );
         sy += 24.0 * s;
     }
-
-    // Sync Calendar Button
-    sy += 10.0 * s;
-    let sync_cal_r = UiRect::new(pad, sy, left_w - pad * 2.0, 26.0 * s);
-    draw_subtle_button(
-        canvas,
-        text,
-        sync_cal_r,
-        "Kalender & Kontakte syncen",
-        sync_cal_r.contains(mx, my),
-        pal.bg,
-        pal.hover,
-        pal.border_soft,
-        pal.text_sec,
-        pal.ui_font,
-        11.2 * s,
-        s,
-    );
-    hits.push((sync_cal_r, UiHit::SyncCalContactsBtn));
 
     // 2. Middle Column: Agenda List
     let list_x = left_w;
@@ -664,8 +653,7 @@ pub fn render_calendar_view(
                 (rect.w - 92.0 * s) as i32,
                 (16.0 * s) as i32,
                 TextStyle {
-                    font_family: pal.mono_font,
-                    monospace: true,
+                    font_family: pal.ui_font,
                     size: 10.6 * s,
                     color: pal.accent,
                     ..TextStyle::default()
@@ -679,8 +667,8 @@ pub fn render_calendar_view(
                 (72.0 * s) as i32,
                 (16.0 * s) as i32,
                 TextStyle {
-                    font_family: pal.mono_font,
-                    monospace: true,
+                    font_family: pal.ui_font,
+                    monospace: false,
                     size: 9.8 * s,
                     bold: true,
                     color: st_col,
@@ -788,8 +776,7 @@ pub fn render_calendar_view(
             (detail_w - dpad * 2.0) as i32,
             (20.0 * s) as i32,
             TextStyle {
-                font_family: pal.mono_font,
-                monospace: true,
+                font_family: pal.ui_font,
                 size: 12.0 * s,
                 bold: true,
                 color: pal.accent,
@@ -1044,8 +1031,7 @@ pub fn render_contacts_view(
             (28.0 * s) as i32,
             rect.h as i32,
             TextStyle {
-                font_family: pal.mono_font,
-                monospace: true,
+                font_family: pal.ui_font,
                 size: 10.4 * s,
                 color: if active { pal.accent } else { pal.text_muted },
                 align: TextAlign::Right,
@@ -1172,8 +1158,7 @@ pub fn render_contacts_view(
             (rect.w - (tx - rect.x) - 12.0 * s) as i32,
             (16.0 * s) as i32,
             TextStyle {
-                font_family: pal.mono_font,
-                monospace: true,
+                font_family: pal.ui_font,
                 size: 10.5 * s,
                 color: pal.text_muted,
                 ..TextStyle::default()
@@ -1187,8 +1172,8 @@ pub fn render_contacts_view(
             (40.0 * s) as i32,
             (16.0 * s) as i32,
             TextStyle {
-                font_family: pal.mono_font,
-                monospace: true,
+                font_family: pal.ui_font,
+                monospace: false,
                 size: 9.4 * s,
                 bold: true,
                 color: av_col,

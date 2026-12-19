@@ -76,7 +76,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
     let accounts = [
         Account {
             id: "acc-m365".into(),
-            name: "Arbeit (M365)".into(),
+            name: "Arbeit".into(),
             email: "ml@firma.de".into(),
             protocol: ProtocolKind::Exchange365,
             host: "graph.microsoft.com".into(),
@@ -84,7 +84,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
         },
         Account {
             id: "acc-imap".into(),
-            name: "Privat (IMAP)".into(),
+            name: "Privat".into(),
             email: "privat@mailbox.org".into(),
             protocol: ProtocolKind::Imap,
             host: "imap.mailbox.org:993".into(),
@@ -92,7 +92,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
         },
         Account {
             id: "acc-ews".into(),
-            name: "Archiv (On-Prem)".into(),
+            name: "Archiv (Firma)".into(),
             email: "archiv@intern.local".into(),
             protocol: ProtocolKind::ExchangeOnPrem,
             host: "mail.intern.local/EWS/Exchange.asmx".into(),
