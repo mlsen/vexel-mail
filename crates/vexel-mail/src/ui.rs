@@ -44,6 +44,7 @@ pub enum FocusTarget {
     AccountManageName,
     AccountManageSignature,
     AccountManageReplyTo,
+    AccountManageSigHtml,
     AccountManageCalDav,
     AccountManageCardDav,
     EventTitle,
@@ -160,6 +161,9 @@ pub enum UiHit {
     AccountManageFieldName,
     AccountManageFieldSignature,
     AccountManageFieldReplyTo,
+    /// Pick an image and put it into the text (`![name](path)`, embedded when sent).
+    ComposeInsertImage,
+    AccountManageFieldSigHtml,
     AccountManageFieldCalDav,
     AccountManageFieldCardDav,
     AccountManageSave,
@@ -243,6 +247,7 @@ pub struct AccountModalState {
     pub manage_signature: TextInput,
     pub manage_reply_to: TextInput,
     pub manage_caldav: TextInput,
+    pub manage_sig_html: TextInput,
     pub manage_carddav: TextInput,
     /// Out-of-office sub-dialog of the selected Microsoft 365 account.
     pub auto_reply: AutoReplyModalState,
@@ -273,6 +278,8 @@ impl AccountModalState {
         manage_reply_to.focused = false;
         let mut manage_caldav = TextInput::new();
         manage_caldav.focused = false;
+        let mut manage_sig_html = TextInput::new();
+        manage_sig_html.focused = false;
         let mut manage_carddav = TextInput::new();
         manage_carddav.focused = false;
         Self {
@@ -292,6 +299,7 @@ impl AccountModalState {
             manage_reply_to,
             manage_caldav,
             manage_carddav,
+            manage_sig_html,
             auto_reply: AutoReplyModalState::new(),
             error_msg: None,
         }
@@ -3891,7 +3899,24 @@ impl MailRenderer {
                 s,
             );
             self.hits.push((att_btn_r, UiHit::ComposeAddAttachment));
-            fbx = att_btn_r.x + att_btn_r.w + 6.0 * s;
+            fbx = att_btn_r.x + att_btn_r.w + 4.0 * s;
+            let img_btn_r = UiRect::new(fbx, fy, 62.0 * s, fmt_h);
+            draw_subtle_button(
+                canvas,
+                text,
+                img_btn_r,
+                "🖼 Bild",
+                img_btn_r.contains(mx, my),
+                c_surface,
+                c_accent_soft,
+                c_border_soft,
+                c_text_sec,
+                ui_font,
+                10.6 * s,
+                s,
+            );
+            self.hits.push((img_btn_r, UiHit::ComposeInsertImage));
+            fbx = img_btn_r.x + img_btn_r.w + 6.0 * s;
 
             text.draw_text(
                 canvas,
@@ -4346,7 +4371,19 @@ impl MailRenderer {
                 AccountModalTab::Exchange365 => 278.0 * s + prompt_h,
                 // Grows with the account list (it used to show only the first four accounts).
                 AccountModalTab::Manage => {
-                    451.0 * s
+                    let selected = account_modal.manage_selected_id.as_deref();
+                    let extra = match input
+                        .accounts
+                        .iter()
+                        .find(|a| Some(a.id.as_str()) == selected)
+                        .map(|a| a.protocol)
+                    {
+                        // CalDAV + CardDAV rows / the "Abwesenheitsnotiz…" button.
+                        Some(ProtocolKind::Imap) => 66.0,
+                        Some(ProtocolKind::Exchange365) => 33.0,
+                        _ => 0.0,
+                    };
+                    (414.0 + extra) * s
                         + (input.accounts.len().clamp(4, MAX_MANAGED_ACCOUNTS_SHOWN) - 4) as f32
                             * 34.0
                             * s
@@ -4796,6 +4833,7 @@ impl MailRenderer {
                         input.armed_delete,
                         &mut account_modal.manage_name,
                         &mut account_modal.manage_signature,
+                        &mut account_modal.manage_sig_html,
                         &mut account_modal.manage_reply_to,
                         &mut account_modal.manage_caldav,
                         &mut account_modal.manage_carddav,

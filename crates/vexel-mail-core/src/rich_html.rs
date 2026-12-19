@@ -900,7 +900,8 @@ pub fn parse_plain_blocks(raw_text: &str) -> Vec<RichBlock> {
 /// Returns `true` if the composed body uses Markdown-style rich formatting
 /// (`**bold**`, `*italic*`, `` `code` ``, `> quote`, `- list`, `[label](url)`).
 pub fn has_markdown_formatting(text: &str) -> bool {
-    text.contains("**")
+    !markdown_image_refs(text).is_empty()
+        || text.contains("**")
         || text.contains('`')
         || text.lines().any(|l| {
             let t = l.trim_start();
@@ -933,10 +934,19 @@ fn has_inline_italic(text: &str) -> bool {
 /// Converts simple Markdown composed in `vexel-mail` (`**bold**`, `*italic*`, `` `code` ``,
 /// `> quote`, `- list`, `[label](https://...)`) into clean, email-client-safe HTML.
 pub fn markdown_to_email_html(text: &str) -> String {
+    wrap_email_html(&markdown_to_html_fragment(text))
+}
+
+/// Wraps an HTML body fragment in the document (charset, base font) outgoing mails use.
+pub fn wrap_email_html(fragment: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"font-family:Inter,-apple-system,Segoe UI,sans-serif;font-size:14px;line-height:1.55;color:#1e1e2e;\">{fragment}</body></html>"
+    )
+}
+
+/// `markdown_to_email_html` without the surrounding document.
+pub fn markdown_to_html_fragment(text: &str) -> String {
     let mut html = String::with_capacity(text.len() * 2 + 128);
-    html.push_str(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"font-family:Inter,-apple-system,Segoe UI,sans-serif;font-size:14px;line-height:1.55;color:#1e1e2e;\">",
-    );
 
     let mut in_list = false;
     let mut in_quote = false;
@@ -1015,8 +1025,68 @@ pub fn markdown_to_email_html(text: &str) -> String {
     if in_quote {
         html.push_str("</blockquote>");
     }
-    html.push_str("</body></html>");
     html
+}
+
+/// Targets of the Markdown images (`![alt](target)`) of a text, in order.
+pub fn markdown_image_refs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("![") {
+        let after = &rest[pos + 2..];
+        match parse_md_image(after) {
+            Some((_, target, used)) => {
+                out.push(target.to_string());
+                rest = &after[used..];
+            }
+            None => rest = after,
+        }
+    }
+    out
+}
+
+/// `alt](target)` → (alt, target, bytes consumed). Single-line only.
+fn parse_md_image(after_bang_bracket: &str) -> Option<(&str, &str, usize)> {
+    let close_b = after_bang_bracket.find("](")?;
+    let alt = &after_bang_bracket[..close_b];
+    if alt.contains('\n') {
+        return None;
+    }
+    let tail = &after_bang_bracket[close_b + 2..];
+    let close_p = tail.find(')')?;
+    let target = tail[..close_p].trim();
+    if target.is_empty() || target.contains('\n') {
+        return None;
+    }
+    Some((alt, target, close_b + 2 + close_p + 1))
+}
+
+/// Replaces Markdown images by `[Bild: alt]` for the plain-text part of a mail (a local
+/// path means nothing to the recipient).
+pub fn strip_markdown_images(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("![") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        match parse_md_image(after) {
+            Some((alt, target, used)) => {
+                let name = if alt.trim().is_empty() {
+                    target.rsplit('/').next().unwrap_or(target)
+                } else {
+                    alt.trim()
+                };
+                out.push_str(&format!("[Bild: {name}]"));
+                rest = &after[used..];
+            }
+            None => {
+                out.push_str("![");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn render_inline_md(input: &str) -> String {
@@ -1059,6 +1129,18 @@ fn render_inline_md(input: &str) -> String {
                     i += rel + 2;
                     continue;
                 }
+            }
+        }
+        // Image: ![alt](path or https://…) – local files are embedded when the mail is built.
+        if input[i..].starts_with("![") {
+            if let Some((alt, target, used)) = parse_md_image(&input[i + 2..]) {
+                out.push_str("<img src=\"");
+                push_html_escaped(&mut out, target);
+                out.push_str("\" alt=\"");
+                push_html_escaped(&mut out, alt);
+                out.push_str("\" style=\"max-width:100%;height:auto;\">");
+                i += 2 + used;
+                continue;
             }
         }
         // Markdown link: [label](https://...)

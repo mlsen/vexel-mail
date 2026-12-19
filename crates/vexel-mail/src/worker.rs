@@ -115,6 +115,7 @@ pub enum WorkerCmd {
         name: String,
         signature: Option<String>,
         reply_to: Option<String>,
+        signature_html_file: Option<String>,
         caldav_url: Option<String>,
         carddav_url: Option<String>,
     },
@@ -1507,6 +1508,7 @@ fn run_worker_loop(
                 name,
                 signature,
                 reply_to,
+                signature_html_file,
                 caldav_url,
                 carddav_url,
             } => {
@@ -1523,6 +1525,7 @@ fn run_worker_loop(
                     }
                     acc.signature = signature.filter(|s| !s.trim().is_empty());
                     acc.reply_to = reply_to.filter(|s| !s.trim().is_empty());
+                    acc.signature_html_file = signature_html_file;
                     if acc.protocol == ProtocolKind::Imap {
                         acc.caldav_url = caldav_url.filter(|s| !s.trim().is_empty());
                         acc.carddav_url = carddav_url.filter(|s| !s.trim().is_empty());

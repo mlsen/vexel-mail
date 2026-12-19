@@ -18,7 +18,8 @@ use crate::model::{
     EventResponseStatus, ExternalAudience, Folder, FolderRole, MeetingInvite, Message,
     NewEventDraft, OutgoingDraft, ProtocolKind,
 };
-use crate::rich_html::{has_markdown_formatting, markdown_to_email_html, parse_ics_invite};
+use crate::outgoing_html::build_outgoing_body;
+use crate::rich_html::parse_ics_invite;
 use crate::secrets::CredentialStore;
 use crate::store::MailStore;
 
@@ -832,7 +833,7 @@ impl GraphBackend {
         if draft.to.is_empty() {
             return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
         }
-        let (mut msg_obj, graph_attachments) = draft_payload(draft)?;
+        let (mut msg_obj, graph_attachments) = draft_payload(draft, false)?;
         if let Some(remote_id) = reply_to_remote.filter(|id| !id.is_empty()) {
             match self.send_as_reply(remote_id, &msg_obj, &graph_attachments) {
                 Ok(()) => {
@@ -867,7 +868,7 @@ impl GraphBackend {
         struct Created {
             id: String,
         }
-        let (msg_obj, attachments) = draft_payload(draft)?;
+        let (msg_obj, attachments) = draft_payload(draft, true)?;
         let created: Created = graph_post_json_returning(
             &format!("{GRAPH_BASE}/me/messages"),
             &self.access_token,
@@ -1211,7 +1212,10 @@ struct GraphContactItem {
 }
 
 /// Graph `message` JSON (subject, body, recipients) and `fileAttachment`s of a draft.
-fn draft_payload(draft: &OutgoingDraft) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+fn draft_payload(
+    draft: &OutgoingDraft,
+    for_draft: bool,
+) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
     let to_recipients: Vec<serde_json::Value> = draft
         .to
         .iter()
@@ -1235,13 +1239,26 @@ fn draft_payload(draft: &OutgoingDraft) -> Result<(serde_json::Value, Vec<serde_
         .map(|addr| json!({ "emailAddress": { "address": addr } }))
         .collect();
 
-    let (content_type, content) = if has_markdown_formatting(&draft.body_text) {
-        ("HTML", markdown_to_email_html(&draft.body_text))
-    } else {
-        ("Text", draft.body_text.clone())
+    let body = build_outgoing_body(draft, for_draft)?;
+    let (content_type, content) = match &body.html {
+        Some(html) => ("HTML", html.clone()),
+        None => ("Text", body.plain.clone()),
     };
 
-    let mut graph_attachments: Vec<serde_json::Value> = Vec::new();
+    let mut graph_attachments: Vec<serde_json::Value> = body
+        .images
+        .iter()
+        .map(|img| {
+            json!({
+                "@odata.type": "#microsoft.graph.fileAttachment",
+                "name": img.filename,
+                "contentType": img.mime,
+                "contentBytes": BASE64_STD.encode(&img.data),
+                "isInline": true,
+                "contentId": img.cid
+            })
+        })
+        .collect();
     for path_str in &draft.attachments {
         let p = Path::new(path_str);
         let bytes = fs::read(p).map_err(|e| {

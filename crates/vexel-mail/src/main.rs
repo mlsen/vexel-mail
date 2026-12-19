@@ -666,6 +666,8 @@ struct MailApp {
     armed_delete: Option<UiHit>,
     /// Result channel of a running native file picker.
     attach_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
+    /// The open picker inserts images into the text instead of attaching files.
+    attach_picker_inline: bool,
     /// Default reminder lead time in minutes (config `reminder_minutes`; negative = off).
     reminder_default: i64,
     next_reminder_check: Instant,
@@ -860,11 +862,25 @@ impl MailApp {
         self.dirty = true;
     }
 
+    /// Text compose inserts as signature: the plain rendering of the HTML signature (swapped
+    /// back for the HTML when the mail is built), else the text signature.
     fn signature_for(&self, account_id: &str) -> Option<String> {
+        let cfg = self.account_configs.iter().find(|a| a.id == account_id)?;
+        if let Some(path) = cfg.signature_html_file.as_deref() {
+            match vexel_mail_core::outgoing_html::load_html_signature(path) {
+                Ok(sig) if !sig.plain.is_empty() => return Some(sig.plain),
+                Ok(_) => {}
+                Err(err) => warn!(error = %err, "HTML signature unavailable"),
+            }
+        }
+        cfg.signature.clone()
+    }
+
+    fn html_signature_for(&self, account_id: &str) -> Option<String> {
         self.account_configs
             .iter()
             .find(|a| a.id == account_id)
-            .and_then(|a| a.signature.clone())
+            .and_then(|a| a.signature_html_file.clone())
     }
 
     /// First click on a destructive button arms it ("Wirklich?"), the second one confirms.
@@ -1064,6 +1080,7 @@ impl MailApp {
                 .iter()
                 .find(|a| a.id == self.compose.account_id)
                 .and_then(|a| a.reply_to.clone()),
+            html_signature: self.html_signature_for(&self.compose.account_id),
         }
     }
 
@@ -1117,6 +1134,7 @@ impl MailApp {
             in_reply_to: None,
             bcc: vec![],
             reply_to: None,
+            html_signature: None,
             attachments: msg
                 .attachments
                 .iter()
@@ -1688,6 +1706,9 @@ impl MailApp {
                 .manage_caldav
                 .set_text(cfg.caldav_url.as_deref().unwrap_or(""));
             self.account_modal
+                .manage_sig_html
+                .set_text(cfg.signature_html_file.as_deref().unwrap_or(""));
+            self.account_modal
                 .manage_carddav
                 .set_text(cfg.carddav_url.as_deref().unwrap_or(""));
         } else if let Some(acc) = self.accounts.iter().find(|a| a.id == acc_id) {
@@ -1695,6 +1716,7 @@ impl MailApp {
             self.account_modal.manage_signature.clear();
             self.account_modal.manage_reply_to.clear();
             self.account_modal.manage_caldav.clear();
+            self.account_modal.manage_sig_html.clear();
             self.account_modal.manage_carddav.clear();
         }
     }
@@ -1704,6 +1726,7 @@ impl MailApp {
         let mut order = vec![
             FocusTarget::AccountManageName,
             FocusTarget::AccountManageSignature,
+            FocusTarget::AccountManageSigHtml,
             FocusTarget::AccountManageReplyTo,
         ];
         let imap = self
@@ -1877,7 +1900,48 @@ impl MailApp {
         if !self.compose.open {
             return;
         }
+        let inline = std::mem::take(&mut self.attach_picker_inline);
         match result {
+            PickerResult::Picked(paths) if inline => {
+                let mut inserted = 0;
+                for path in paths {
+                    let p = std::path::Path::new(&path);
+                    let is_image = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .is_some_and(|e| {
+                            matches!(
+                                e.as_str(),
+                                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp"
+                            )
+                        });
+                    if is_image {
+                        let name = p
+                            .file_stem()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Bild")
+                            .replace([']', '['], "");
+                        // Markdown can't hold `)` or line breaks in the target.
+                        if path.contains(')') || path.contains('\n') {
+                            self.compose.attachments.push(path);
+                        } else {
+                            self.compose
+                                .body
+                                .insert_str(&format!("![{name}]({path})\n"));
+                            inserted += 1;
+                        }
+                    } else if !self.compose.attachments.contains(&path) {
+                        self.compose.attachments.push(path);
+                    }
+                }
+                self.focus = FocusTarget::ComposeBody;
+                self.set_status(if inserted > 0 {
+                    format!("{inserted} Bild(er) eingefügt – werden beim Senden eingebettet")
+                } else {
+                    "Kein Bild ausgewählt – als Anhang hinzugefügt".to_string()
+                });
+            }
             PickerResult::Picked(paths) => {
                 let mut added = 0;
                 for path in paths {
@@ -2781,7 +2845,19 @@ impl MailApp {
                 self.focus = FocusTarget::ComposeSubject;
                 self.dirty = true;
             }
-            UiHit::ComposeAddAttachment => self.pick_or_toggle_attachment(),
+            UiHit::ComposeAddAttachment => {
+                self.attach_picker_inline = false;
+                self.pick_or_toggle_attachment();
+            }
+            UiHit::ComposeInsertImage => {
+                if self.compose.attach_path_open {
+                    self.compose.attach_path_open = false;
+                }
+                if self.attach_picker.is_none() {
+                    self.attach_picker_inline = true;
+                }
+                self.pick_or_toggle_attachment();
+            }
             UiHit::ComposeRemoveAttachment(idx) => {
                 if idx < self.compose.attachments.len() {
                     self.compose.attachments.remove(idx);
@@ -2964,6 +3040,10 @@ impl MailApp {
                 self.focus = FocusTarget::AccountManageReplyTo;
                 self.dirty = true;
             }
+            UiHit::AccountManageFieldSigHtml => {
+                self.focus = FocusTarget::AccountManageSigHtml;
+                self.dirty = true;
+            }
             UiHit::AccountManageFieldCalDav => {
                 self.focus = FocusTarget::AccountManageCalDav;
                 self.dirty = true;
@@ -2995,6 +3075,16 @@ impl MailApp {
                         let v = t.text().trim().to_string();
                         (!v.is_empty()).then_some(v)
                     };
+                    let signature_html_file = dav(&self.account_modal.manage_sig_html);
+                    if let Some(path) = signature_html_file.as_deref() {
+                        if let Err(err) = vexel_mail_core::outgoing_html::load_html_signature(path)
+                        {
+                            self.account_modal.error_msg = Some(err.to_string());
+                            self.focus = FocusTarget::AccountManageSigHtml;
+                            self.dirty = true;
+                            return;
+                        }
+                    }
                     let caldav_url = dav(&self.account_modal.manage_caldav);
                     let carddav_url = dav(&self.account_modal.manage_carddav);
                     for (url, ft) in [
@@ -3021,6 +3111,7 @@ impl MailApp {
                         name,
                         signature,
                         reply_to,
+                        signature_html_file,
                         caldav_url,
                         carddav_url,
                     });
@@ -3640,6 +3731,7 @@ impl MailApp {
                     FocusTarget::AccountManageSignature => &mut self.account_modal.manage_signature,
                     FocusTarget::AccountManageReplyTo => &mut self.account_modal.manage_reply_to,
                     FocusTarget::AccountManageCalDav => &mut self.account_modal.manage_caldav,
+                    FocusTarget::AccountManageSigHtml => &mut self.account_modal.manage_sig_html,
                     FocusTarget::AccountManageCardDav => &mut self.account_modal.manage_carddav,
                     _ => &mut self.account_modal.manage_name,
                 },
@@ -4517,6 +4609,7 @@ fn main() {
         compose_goal_x: None,
         armed_delete: None,
         attach_picker: None,
+        attach_picker_inline: false,
         save_job: None,
         reminder_default: cfg.reminder_minutes,
         next_reminder_check: Instant::now(),

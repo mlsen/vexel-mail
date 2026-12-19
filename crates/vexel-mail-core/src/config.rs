@@ -50,6 +50,9 @@ pub struct AccountConfig {
     /// `https://cloud.example.de/remote.php/dav/`; same login as IMAP.
     #[serde(default)]
     pub caldav_url: Option<String>,
+    /// HTML signature file (images next to it or with absolute paths are embedded).
+    #[serde(default)]
+    pub signature_html_file: Option<String>,
     /// CardDAV address book (or DAV root) of an IMAP account.
     #[serde(default)]
     pub carddav_url: Option<String>,
@@ -94,6 +97,7 @@ impl AccountConfig {
             signature: None,
             reply_to: None,
             caldav_url: None,
+            signature_html_file: None,
             carddav_url: None,
         }
     }
@@ -129,6 +133,7 @@ impl AccountConfig {
             signature: None,
             reply_to: None,
             caldav_url: None,
+            signature_html_file: None,
             carddav_url: None,
         }
     }

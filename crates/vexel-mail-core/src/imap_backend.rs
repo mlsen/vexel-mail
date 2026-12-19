@@ -21,7 +21,7 @@ use crate::config::{AccountConfig, TlsMode};
 use crate::error::{CoreError, Result};
 use crate::mime::{parse_rfc822, sanitize_filename};
 use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, ProtocolKind};
-use crate::rich_html::{has_markdown_formatting, markdown_to_email_html};
+use crate::outgoing_html::{build_outgoing_body, OutgoingBody};
 use crate::secrets::CredentialStore;
 use crate::store::MailStore;
 
@@ -838,34 +838,24 @@ impl ImapBackend {
             builder = builder.envelope(env);
         }
 
+        let body = build_outgoing_body(draft, for_draft)?;
+        let alternative = body_alternative(&body);
         let email = if draft.attachments.is_empty() {
-            if has_markdown_formatting(&draft.body_text) {
-                let html = markdown_to_email_html(&draft.body_text);
-                builder
-                    .multipart(MultiPart::alternative_plain_html(
-                        draft.body_text.clone(),
-                        html,
-                    ))
-                    .map_err(|e| {
-                        CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
-                    })?
-            } else {
-                builder
+            match alternative {
+                Some(alt) => builder.multipart(alt).map_err(|e| {
+                    CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
+                })?,
+                None => builder
                     .header(ContentType::TEXT_PLAIN)
-                    .body(draft.body_text.clone())
+                    .body(body.plain.clone())
                     .map_err(|e| {
                         CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
-                    })?
+                    })?,
             }
         } else {
-            let mut mixed = if has_markdown_formatting(&draft.body_text) {
-                let html = markdown_to_email_html(&draft.body_text);
-                MultiPart::mixed().multipart(MultiPart::alternative_plain_html(
-                    draft.body_text.clone(),
-                    html,
-                ))
-            } else {
-                MultiPart::mixed().singlepart(SinglePart::plain(draft.body_text.clone()))
+            let mut mixed = match alternative {
+                Some(alt) => MultiPart::mixed().multipart(alt),
+                None => MultiPart::mixed().singlepart(SinglePart::plain(body.plain.clone())),
             };
             for path_str in &draft.attachments {
                 let p = Path::new(path_str);
@@ -1123,6 +1113,24 @@ fn imap_quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// `multipart/alternative` (text + HTML, the HTML with its inline images as
+/// `multipart/related`), or `None` for a plain-text mail.
+fn body_alternative(body: &OutgoingBody) -> Option<MultiPart> {
+    let html = body.html.clone()?;
+    let alt = MultiPart::alternative().singlepart(SinglePart::plain(body.plain.clone()));
+    if body.images.is_empty() {
+        return Some(alt.singlepart(SinglePart::html(html)));
+    }
+    let mut related = MultiPart::related().singlepart(SinglePart::html(html));
+    for img in &body.images {
+        let ct = ContentType::parse(img.mime)
+            .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
+        related = related
+            .singlepart(LettreAttachment::new_inline(img.cid.clone()).body(img.data.clone(), ct));
+    }
+    Some(alt.multipart(related))
 }
 
 fn guess_mime_from_filename(name: &str) -> &'static str {
@@ -1416,6 +1424,50 @@ mod folder_name_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_images_go_into_multipart_related() {
+        let dir = std::env::temp_dir().join(format!("vexel-mime-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("logo.png");
+        fs::write(&img, b"\x89PNG").unwrap();
+        let backend = ImapBackend {
+            cfg: AccountConfig::new_imap(
+                "a",
+                "Me",
+                "me@example.de",
+                "imap.example.de",
+                993,
+                "smtp.example.de",
+                465,
+            ),
+            password: String::new(),
+        };
+        let draft = OutgoingDraft {
+            to: vec!["bob@example.de".into()],
+            subject: "Logo".into(),
+            body_text: format!("Hier:\n![Logo]({})", img.display()),
+            ..Default::default()
+        };
+        let raw = String::from_utf8(
+            backend
+                .build_message(&draft, None, false)
+                .unwrap()
+                .formatted(),
+        )
+        .unwrap();
+        let alt = raw.find("multipart/alternative").expect("alternative");
+        let rel = raw.find("multipart/related").expect("related");
+        assert!(alt < rel);
+        assert!(raw.contains("Content-Disposition: inline"));
+        assert!(raw.contains("Content-ID: <img1."));
+        assert!(raw.contains("[Bild: Logo]"));
+        assert!(
+            !raw.contains(&dir.display().to_string()),
+            "local path leaked"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn classifies_common_german_and_english_imap_folders() {

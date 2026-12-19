@@ -2136,6 +2136,7 @@ pub fn render_account_manage_tab(
     armed_delete: Option<&UiHit>,
     name_input: &mut TextInput,
     sig_input: &mut TextInput,
+    sig_html_input: &mut TextInput,
     reply_to_input: &mut TextInput,
     caldav_input: &mut TextInput,
     carddav_input: &mut TextInput,
@@ -2309,6 +2310,25 @@ pub fn render_account_manage_tab(
     );
     hits.push((sr.box_rect, UiHit::AccountManageFieldSignature));
     fy += fh + 7.0 * s;
+    draw_modal_row_input(
+        canvas,
+        text,
+        pal,
+        "HTML-Signatur",
+        sig_html_input,
+        FocusTarget::AccountManageSigHtml,
+        focus,
+        "optional: ~/Signaturen/firma.html (ersetzt die Text-Signatur)",
+        UiHit::AccountManageFieldSigHtml,
+        mx0 + 14.0 * s,
+        lbl_w,
+        fx,
+        fw,
+        fh,
+        &mut fy,
+        s,
+        hits,
+    );
     draw_modal_row_input(
         canvas,
         text,

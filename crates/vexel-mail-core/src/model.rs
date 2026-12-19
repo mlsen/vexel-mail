@@ -488,6 +488,10 @@ pub struct OutgoingDraft {
     /// `Reply-To` of the outgoing mail (the account's configured reply address).
     #[serde(default)]
     pub reply_to: Option<String>,
+    /// HTML signature file of the account: shown in the HTML part in place of its plain-text
+    /// rendering, if that is still in the body.
+    #[serde(default)]
+    pub html_signature: Option<String>,
 }
 
 impl OutgoingDraft {

@@ -7,6 +7,7 @@ pub mod graph_backend;
 pub mod imap_backend;
 pub mod mime;
 pub mod model;
+pub mod outgoing_html;
 pub mod rich_html;
 pub mod secrets;
 pub mod store;
