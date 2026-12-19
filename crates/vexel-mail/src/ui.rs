@@ -80,6 +80,12 @@ pub enum ComposeFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiHit {
+    /// Spell checking in compose on/off.
+    SpellToggle,
+    /// Replace the misspelled word at the caret with this suggestion.
+    SpellReplace(String),
+    /// Accept the word at the caret (personal dictionary).
+    SpellAddWord,
     /// "Drucken / PDF" for the open mail.
     PrintBtn,
     /// Report the selected mail(s) as spam, or – in the spam folder – as not spam.
@@ -1086,6 +1092,10 @@ pub struct MailRenderInput<'a> {
     /// Mails waiting to be sent (no connection); the dialog lists them when `outbox_open`.
     pub outbox: &'a [OutboxItem],
     pub outbox_open: bool,
+    /// Spell check results for the compose body (`None`: checking off).
+    pub spell: Option<&'a crate::spell::SpellCache>,
+    /// Label of the compose "ABC" toggle (language or state).
+    pub spell_label: &'a str,
     /// Other mails of the open mail's conversation (oldest first).
     pub conversation: &'a [Message],
     pub events: &'a [CalendarEvent],
@@ -3936,24 +3946,114 @@ impl MailRenderer {
                 s,
             );
             self.hits.push((img_btn_r, UiHit::ComposeInsertImage));
-            fbx = img_btn_r.x + img_btn_r.w + 6.0 * s;
-
-            text.draw_text(
-                canvas,
-                "Ctrl+B/I/E · Markdown",
-                fbx as i32,
-                fy as i32,
-                (mx0 + mw - 12.0 * s - fbx).max(30.0) as i32,
-                fmt_h as i32,
+            fbx = img_btn_r.x + img_btn_r.w + 4.0 * s;
+            let spell_btn_w = (text.measure_width(
+                input.spell_label,
                 TextStyle {
-                    font_family: mono_font,
-                    monospace: true,
-                    size: 9.6 * s,
-                    color: c_text_muted,
-                    align: TextAlign::Right,
+                    font_family: ui_font,
+                    size: 10.6 * s,
                     ..TextStyle::default()
                 },
+            ) + 16.0 * s)
+                .clamp(44.0 * s, 110.0 * s);
+            let spell_btn_r = UiRect::new(fbx, fy, spell_btn_w, fmt_h);
+            draw_subtle_button(
+                canvas,
+                text,
+                spell_btn_r,
+                input.spell_label,
+                spell_btn_r.contains(mx, my),
+                c_surface,
+                c_accent_soft,
+                c_border_soft,
+                if input.spell.is_some() {
+                    c_accent
+                } else {
+                    c_text_muted
+                },
+                ui_font,
+                10.6 * s,
+                s,
             );
+            self.hits.push((spell_btn_r, UiHit::SpellToggle));
+            fbx = spell_btn_r.x + spell_btn_r.w + 6.0 * s;
+
+            // Misspelled word at the caret: its suggestions replace the format hint.
+            let caret_word = input.spell.and_then(|cache| {
+                let (row, col) = (compose.body.row, compose.body.col);
+                let checkable = crate::spell::checkable_lines(&compose.body.lines);
+                if !checkable.get(row).copied().unwrap_or(false) {
+                    return None;
+                }
+                let line = compose.body.lines.get(row)?;
+                let (a, b) = crate::spell::spell_tokens(line)
+                    .into_iter()
+                    .find(|&(a, b)| a <= col && col <= b)?;
+                let sugg = cache.get(&line[a..b])?.as_ref()?;
+                Some((line[a..b].to_string(), sugg.clone()))
+            });
+            if let Some((word, sugg)) = caret_word {
+                let chip_style = TextStyle {
+                    font_family: ui_font,
+                    size: 10.6 * s,
+                    ..TextStyle::default()
+                };
+                let right = mx0 + mw - 12.0 * s;
+                let mut cx = fbx + 4.0 * s;
+                let mut chips: Vec<(String, UiHit, Color)> = sugg
+                    .iter()
+                    .take(4)
+                    .map(|w| (w.clone(), UiHit::SpellReplace(w.clone()), c_accent))
+                    .collect();
+                if chips.is_empty() {
+                    chips.push((
+                        "keine Vorschläge".into(),
+                        UiHit::ComposeFieldBody,
+                        c_text_muted,
+                    ));
+                }
+                chips.push((format!("„{word}“ lernen"), UiHit::SpellAddWord, c_text_sec));
+                for (label, hit, fg) in chips {
+                    let w = text.measure_width(&label, chip_style) + 14.0 * s;
+                    if cx + w > right {
+                        break;
+                    }
+                    let r = UiRect::new(cx, fy, w, fmt_h);
+                    draw_subtle_button(
+                        canvas,
+                        text,
+                        r,
+                        &label,
+                        r.contains(mx, my),
+                        c_surface,
+                        c_accent_soft,
+                        c_border_soft,
+                        fg,
+                        ui_font,
+                        10.6 * s,
+                        s,
+                    );
+                    self.hits.push((r, hit));
+                    cx += w + 4.0 * s;
+                }
+            } else {
+                text.draw_text(
+                    canvas,
+                    "Ctrl+B/I/E · Markdown",
+                    fbx as i32,
+                    fy as i32,
+                    (mx0 + mw - 12.0 * s - fbx).max(30.0) as i32,
+                    fmt_h as i32,
+                    TextStyle {
+                        font_family: mono_font,
+                        monospace: true,
+                        size: 9.6 * s,
+                        color: c_text_muted,
+                        align: TextAlign::Right,
+                        ..TextStyle::default()
+                    },
+                );
+            }
             fy += fmt_h + 6.0 * s;
 
             // Optional inline attachment file-path bar (works everywhere, even without zenity/kdialog)
@@ -4132,6 +4232,9 @@ impl MailRenderer {
                 let sel_range = compose.body.selection_range();
                 let sel_color = c_accent.with_alpha(82);
                 let visible_end = (first_line + max_vis_lines).min(self.compose_vrows.len());
+                let spell_lines = input
+                    .spell
+                    .map(|_| crate::spell::checkable_lines(&compose.body.lines));
 
                 for vis_idx in first_line..visible_end {
                     let (line_idx, a, b) = self.compose_vrows[vis_idx];
@@ -4175,6 +4278,45 @@ impl MailRenderer {
                             line_h as i32,
                             text_style,
                         );
+                    }
+                    if let (Some(cache), Some(ok)) = (input.spell, spell_lines.as_ref()) {
+                        if ok.get(line_idx).copied().unwrap_or(false) {
+                            for (ta, tb) in crate::spell::spell_tokens(line_str) {
+                                // Not the word being typed right now.
+                                let typing =
+                                    body_focused && line_idx == caret_row && tb == caret_col;
+                                if ta < a
+                                    || tb > b
+                                    || typing
+                                    || !matches!(cache.get(&line_str[ta..tb]), Some(Some(_)))
+                                {
+                                    continue;
+                                }
+                                let x0 = body_rect.x
+                                    + pad_in
+                                    + text.measure_width(&line_str[a..ta], text_style);
+                                let x1 = (body_rect.x
+                                    + pad_in
+                                    + text.measure_width(&line_str[a..tb], text_style))
+                                .min(body_rect.x + body_rect.w - pad_in);
+                                let base = ly + line_h - 3.0 * s;
+                                let step = 2.0 * s;
+                                let mut x = x0;
+                                let mut up = false;
+                                while x < x1 {
+                                    let w = step.min(x1 - x);
+                                    canvas.fill_rect(
+                                        x,
+                                        if up { base - 1.0 * s } else { base },
+                                        w,
+                                        1.2 * s,
+                                        c_err,
+                                    );
+                                    up = !up;
+                                    x += step;
+                                }
+                            }
+                        }
                     }
                     if body_focused && vis_idx == caret_vis {
                         let c = caret_col.clamp(a, line_str.len());
@@ -5887,6 +6029,8 @@ mod tests {
             undo_label: None,
             outbox: &[],
             outbox_open: false,
+            spell: None,
+            spell_label: "ABC",
             conversation: &[],
             events: &events,
             selected_event_id: events.first().map(|e| e.id.as_str()),

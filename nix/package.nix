@@ -88,8 +88,12 @@ pkgs.rustPlatform.buildRustPackage {
       $out/share/applications/vexel-mail.desktop
     install -Dm644 assets/vexel-mail.svg \
       $out/share/icons/hicolor/scalable/apps/vexel-mail.svg
+    # Spell checking: hunspell with German/English dictionaries as a fallback (suffix: a
+    # checker and dictionaries installed on the system win).
     wrapProgram $out/bin/vexel-mail \
-      --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}"
+      --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}" \
+      --suffix PATH : "${lib.makeBinPath [ pkgs.hunspell ]}" \
+      --suffix DICPATH : "${pkgs.hunspellDicts.de_DE}/share/hunspell:${pkgs.hunspellDicts.en_US}/share/hunspell"
   '';
 
   meta = with lib; {

@@ -8,6 +8,7 @@ Strikt getrennt in zwei Crates, damit die UI-Schicht jederzeit austauschbar blei
 
 - **`crates/vexel-mail-core` (UI-frei):**
   - **IMAP + SMTP** inkl. `IMAP IDLE` Push, `IMAP APPEND` in Gesendet, CC & Dateianhänge, `.ics`-Termineinladungen
+  - **Rechtschreibprüfung beim Schreiben:** rote Wellenlinie unter unbekannten Wörtern, Vorschläge für das Wort am Cursor in der Format-Leiste, „lernen“ schreibt in `~/.config/vexel-mail/dictionary.txt`; nutzt hunspell, enchant-2 oder aspell (Sprache aus dem Locale oder `spell_lang = "de_DE"` in der `config.toml`, `"off"` schaltet ab). Zitate und Signatur werden übersprungen
   - **HTML-Signatur & Inline-Bilder:** in *Konten → Verwalten* eine `.html`-Datei als Signatur hinterlegen (Bilder daneben werden eingebettet); im Verfassen-Fenster fügt `🖼 Bild` Bilder als `![Name](Pfad)` ein, die beim Senden als `cid:`-Teile eingebettet werden
   - **CalDAV/CardDAV für IMAP-Konten** (Nextcloud, mailbox.org, Posteo, Fastmail, …): in *Konten → Verwalten* Kalender- bzw. Adressbuch-Adresse (oder DAV-Wurzel, z. B. `https://cloud…/remote.php/dav/`) eintragen; Login wie IMAP. Kalenderfenster: 60 Tage zurück bis 1 Jahr voraus
   - **Microsoft 365 / Exchange 365 (Graph API)** inkl. OAuth2 (Browser-PKCE & Device Code), automatischer Token-Rotation, `@odata.deltaLink`-Sync, **Kalender** (`/me/calendarView`, RSVP, Termin erstellen) & **Kontakte** (`/me/contacts`)

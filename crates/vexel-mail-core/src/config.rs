@@ -264,6 +264,10 @@ pub struct AppConfig {
     #[serde(default = "default_reminder_minutes")]
     pub reminder_minutes: i64,
     /// Configured mail accounts.
+    /// Spell check language for compose (`de_DE`, `en_US`, …; `off` disables it). Default:
+    /// the locale.
+    #[serde(default)]
+    pub spell_lang: Option<String>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
 }
@@ -288,6 +292,7 @@ impl Default for AppConfig {
             db_path: None,
             sync_limit: default_sync_limit(),
             reminder_minutes: default_reminder_minutes(),
+            spell_lang: None,
             accounts: Vec::new(),
         }
     }

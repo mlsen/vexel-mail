@@ -1,5 +1,6 @@
 mod print;
 mod save;
+mod spell;
 mod theme;
 mod ui;
 mod views;
@@ -676,6 +677,11 @@ struct MailApp {
     save_job: Option<std::sync::mpsc::Receiver<String>>,
     /// Running "Drucken / PDF" conversion (status line when done).
     print_job: Option<std::sync::mpsc::Receiver<String>>,
+    /// Spell checker for compose, started when compose first opens.
+    spell: Option<spell::SpellChecker>,
+    spell_enabled: bool,
+    spell_lang: String,
+    spell_error_shown: bool,
     events: Vec<CalendarEvent>,
     selected_event_id: Option<String>,
     cal_year: i32,
@@ -1921,6 +1927,45 @@ impl MailApp {
         self.set_status("Erstelle PDF…");
     }
 
+    fn tick_spell(&mut self) {
+        if !self.compose.open || !self.spell_enabled {
+            return;
+        }
+        let lang = self.spell_lang.clone();
+        let waker = self.waker.clone();
+        let sp = self
+            .spell
+            .get_or_insert_with(|| spell::SpellChecker::start(&lang, waker));
+        if sp.poll() {
+            self.dirty = true;
+        }
+        sp.request(&self.compose.body.lines);
+        if let Some(err) = sp.failed.clone() {
+            if !self.spell_error_shown {
+                self.spell_error_shown = true;
+                self.set_status(err);
+            }
+        }
+    }
+
+    /// (row, byte range) of the word at the compose caret.
+    fn spell_word_at_caret(&self) -> Option<(usize, usize, usize)> {
+        let (row, col) = (self.compose.body.row, self.compose.body.col);
+        let line = self.compose.body.lines.get(row)?;
+        spell::spell_tokens(line)
+            .into_iter()
+            .find(|&(a, b)| a <= col && col <= b)
+            .map(|(a, b)| (row, a, b))
+    }
+
+    fn spell_label(&self) -> String {
+        match &self.spell {
+            _ if !self.spell_enabled => "ABC aus".into(),
+            Some(sp) if sp.failed.is_some() => "ABC –".into(),
+            _ => format!("ABC {}", self.spell_lang.split('_').next().unwrap_or("")),
+        }
+    }
+
     fn poll_print_job(&mut self) {
         let Some(rx) = self.print_job.as_ref() else {
             return;
@@ -2837,6 +2882,45 @@ impl MailApp {
                 }
             }
             UiHit::PrintBtn => self.print_selected(),
+            UiHit::SpellToggle => {
+                if self.spell.as_ref().and_then(|s| s.failed.clone()).is_some() {
+                    let err = self.spell.as_ref().and_then(|s| s.failed.clone());
+                    self.set_status(err.unwrap_or_default());
+                } else {
+                    self.spell_enabled = !self.spell_enabled;
+                    self.set_status(if self.spell_enabled {
+                        format!("Rechtschreibprüfung an ({})", self.spell_lang)
+                    } else {
+                        "Rechtschreibprüfung aus".to_string()
+                    });
+                }
+                self.focus = FocusTarget::ComposeBody;
+            }
+            UiHit::SpellReplace(word) => {
+                if let Some((row, a, b)) = self.spell_word_at_caret() {
+                    let line = &mut self.compose.body.lines[row];
+                    line.replace_range(a..b, &word);
+                    self.compose.body.col = a + word.len();
+                    self.compose.body.anchor = None;
+                }
+                self.focus = FocusTarget::ComposeBody;
+                self.dirty = true;
+            }
+            UiHit::SpellAddWord => {
+                if let Some((row, a, b)) = self.spell_word_at_caret() {
+                    let word = self.compose.body.lines[row][a..b].to_string();
+                    if let Some(sp) = self.spell.as_mut() {
+                        match sp.add_to_dictionary(&word) {
+                            Ok(()) => {
+                                self.set_status(format!("„{word}“ ins Wörterbuch aufgenommen"))
+                            }
+                            Err(err) => self.set_status(format!("Wörterbuch: {err}")),
+                        }
+                    }
+                }
+                self.focus = FocusTarget::ComposeBody;
+                self.dirty = true;
+            }
             UiHit::Undo => self.undo_last(),
             UiHit::ClearSelection => self.clear_multi_selection(),
             UiHit::ToastBody => {}
@@ -3378,6 +3462,7 @@ impl MailApp {
         if !self.configured {
             return;
         }
+        let spell_label = self.spell_label();
         let scale = self.scale.factor() as f32;
         let (phys_w, phys_h) = self.scale.buffer_size(self.width, self.height);
         let stride = (phys_w * 4) as i32;
@@ -3436,6 +3521,12 @@ impl MailApp {
                 undo_label: self.undo.as_ref().map(|u| u.label.as_str()),
                 outbox: &self.outbox,
                 outbox_open: self.outbox_open,
+                spell: self
+                    .spell
+                    .as_ref()
+                    .filter(|s| self.spell_enabled && s.failed.is_none())
+                    .map(|s| &s.cache),
+                spell_label: &spell_label,
                 conversation: &self.conversation,
                 events: &self.events,
                 selected_event_id: self.selected_event_id.as_deref(),
@@ -4691,6 +4782,10 @@ fn main() {
         attach_picker_inline: false,
         save_job: None,
         print_job: None,
+        spell: None,
+        spell_enabled: !matches!(cfg.spell_lang.as_deref(), Some("off")),
+        spell_lang: spell::default_lang(cfg.spell_lang.as_deref()),
+        spell_error_shown: false,
         reminder_default: cfg.reminder_minutes,
         next_reminder_check: Instant::now(),
         events: Vec::new(),
@@ -4784,6 +4879,7 @@ fn main() {
         app.poll_attachment_picker();
         app.poll_save_job();
         app.poll_print_job();
+        app.tick_spell();
         app.check_reminders();
         app.tick_outbox();
         while let Some(rk) = app.key_repeater.poll() {
