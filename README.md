@@ -41,7 +41,22 @@ Da `vexel-mail` keine fest einprogrammierten App-Secrets enthält, registrierst 
 
 ## Entwicklung, Packaging & Desktop-Integration
 
+VEXEL Mail nutzt `vexel-ui`, `vexel-protocol` und `vexel-i18n` aus [vexel-de](https://github.com/mlsen/vexel-de). Für `cargo` muss vexel-de neben diesem Checkout liegen:
+
 ```bash
+git clone https://github.com/mlsen/vexel-de ../vexel-de
+```
+
+Nix braucht das nicht: Das Flake holt vexel-de als gepinnten Input (`flake.lock`).
+
+```bash
+# Paket bauen (gegen das gepinnte vexel-de)
+nix build
+# … gegen den lokalen Checkout, z. B. für Änderungen an beiden Repos
+nix build --override-input vexel-de path:../vexel-de
+# Pin nachziehen, nachdem Änderungen in vexel-de gepusht sind
+nix flake update vexel-de
+
 # Entwicklungs-Shell mit Rust, Wayland-Libs & Fonts
 nix develop
 
@@ -67,4 +82,4 @@ vexel-mail account test <ACCOUNT_ID>
 vexel-mail account remove <ACCOUNT_ID>
 ```
 
-Für NixOS / Home-Manager / `vexel-de` stellt das Flake `vexel-mail.lib.mkPackage { inherit pkgs vexelDeSrc; }` (siehe [nix/package.nix](nix/package.nix)) inkl. `.desktop`-Datei, SVG-Icon und `LD_LIBRARY_PATH`-Wrapper bereit.
+Für NixOS / Home-Manager / `vexel-de` stellt das Flake `packages.<system>.default` sowie `vexel-mail.lib.mkPackage { inherit pkgs; }` (optional mit eigenem `vexelDeSrc`; siehe [nix/package.nix](nix/package.nix)) inkl. `.desktop`-Datei, SVG-Icon und `LD_LIBRARY_PATH`-Wrapper bereit.
