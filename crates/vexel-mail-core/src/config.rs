@@ -42,6 +42,10 @@ pub struct AccountConfig {
     pub client_id: Option<String>,
     #[serde(default)]
     pub signature: Option<String>,
+    /// Address replies to this account's mails should go to (`Reply-To`), if not the
+    /// account address itself.
+    #[serde(default)]
+    pub reply_to: Option<String>,
 }
 
 impl AccountConfig {
@@ -81,6 +85,7 @@ impl AccountConfig {
             tenant_id: None,
             client_id: None,
             signature: None,
+            reply_to: None,
         }
     }
 
@@ -113,6 +118,7 @@ impl AccountConfig {
             }),
             client_id: Some(client_id.into()),
             signature: None,
+            reply_to: None,
         }
     }
 

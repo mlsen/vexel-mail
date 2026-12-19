@@ -90,6 +90,7 @@ pub enum WorkerCmd {
         account_id: String,
         name: String,
         signature: Option<String>,
+        reply_to: Option<String>,
     },
     CancelOAuthLogin,
     /// Posted by the OAuth helper thread when a browser/device-code login ended.
@@ -1245,6 +1246,7 @@ fn run_worker_loop(
                 account_id,
                 name,
                 signature,
+                reply_to,
             } => {
                 let mut app_cfg = match AppConfig::load_for_update() {
                     Ok(c) => c,
@@ -1258,6 +1260,7 @@ fn run_worker_loop(
                         acc.name = name.trim().to_string();
                     }
                     acc.signature = signature.filter(|s| !s.trim().is_empty());
+                    acc.reply_to = reply_to.filter(|s| !s.trim().is_empty());
                     let updated = acc.clone();
                     if let Err(err) = app_cfg.save_default() {
                         emit(WorkerEvent::Error(format!("Config-Fehler: {err}")));

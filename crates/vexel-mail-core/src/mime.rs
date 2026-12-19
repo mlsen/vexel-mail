@@ -27,6 +27,8 @@ pub struct ParsedMail {
     pub message_id: Option<String>,
     /// `References` ids (without brackets), oldest first.
     pub references: Vec<String>,
+    /// `Reply-To` addresses.
+    pub reply_to: Vec<String>,
 }
 
 pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
@@ -44,6 +46,7 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
             attachments: vec![],
             message_id: None,
             references: vec![],
+            reply_to: vec![],
             invite: None,
         };
     };
@@ -68,6 +71,13 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         .to()
         .into_iter()
         .chain(parsed.cc())
+        .flat_map(|addrs| addrs.iter())
+        .filter_map(|a| a.address().map(String::from))
+        .collect();
+
+    let reply_to: Vec<String> = parsed
+        .reply_to()
+        .into_iter()
         .flat_map(|addrs| addrs.iter())
         .filter_map(|a| a.address().map(String::from))
         .collect();
@@ -158,6 +168,7 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         invite,
         message_id,
         references,
+        reply_to,
     }
 }
 
@@ -556,6 +567,14 @@ mod review_tests {
             Some(("x1@b.de".into(), "r1@b.de r2@b.de".into()))
         );
         assert_eq!(p.recipients, vec!["c@d.de", "e@f.de"]);
+        assert!(p.reply_to.is_empty());
+    }
+
+    #[test]
+    fn reply_to_header_is_extracted() {
+        let raw = b"From: Shop <noreply@shop.de>\r\nReply-To: Support <support@shop.de>\r\nTo: a@b.de\r\nSubject: x\r\n\r\nhi\r\n";
+        let p = parse_rfc822(raw);
+        assert_eq!(p.reply_to, vec!["support@shop.de"]);
     }
 
     use super::*;

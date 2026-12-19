@@ -24,6 +24,7 @@ pub enum FocusTarget {
     QuickReply,
     ComposeTo,
     ComposeCc,
+    ComposeBcc,
     ComposeSubject,
     ComposeAttachPath,
     ComposeBody,
@@ -36,6 +37,7 @@ pub enum FocusTarget {
     AccountM365TenantId,
     AccountManageName,
     AccountManageSignature,
+    AccountManageReplyTo,
     EventTitle,
     EventDate,
     EventStart,
@@ -105,6 +107,7 @@ pub enum UiHit {
     ComposeCycleAccount,
     ComposeFieldTo,
     ComposeFieldCc,
+    ComposeFieldBcc,
     ComposeFieldSubject,
     ComposeFieldBody,
     ComposeClearField(FocusTarget),
@@ -138,6 +141,7 @@ pub enum UiHit {
     AccountManageSelect(String),
     AccountManageFieldName,
     AccountManageFieldSignature,
+    AccountManageFieldReplyTo,
     AccountManageSave,
     AccountRemove(String),
     AccountSave,
@@ -196,6 +200,7 @@ pub struct AccountModalState {
     pub manage_selected_id: Option<String>,
     pub manage_name: TextInput,
     pub manage_signature: TextInput,
+    pub manage_reply_to: TextInput,
     pub error_msg: Option<String>,
 }
 
@@ -219,6 +224,8 @@ impl AccountModalState {
         manage_name.focused = false;
         let mut manage_signature = TextInput::new();
         manage_signature.focused = false;
+        let mut manage_reply_to = TextInput::new();
+        manage_reply_to.focused = false;
         Self {
             open: false,
             tab: AccountModalTab::Imap,
@@ -233,6 +240,7 @@ impl AccountModalState {
             manage_selected_id: None,
             manage_name,
             manage_signature,
+            manage_reply_to,
             error_msg: None,
         }
     }
@@ -738,6 +746,7 @@ pub struct ComposeState {
     pub account_protocol: ProtocolKind,
     pub to: TextInput,
     pub cc: TextInput,
+    pub bcc: TextInput,
     pub subject: TextInput,
     pub body: MultiLineBody,
     pub attachments: Vec<String>,
@@ -754,6 +763,8 @@ impl ComposeState {
         to.focused = false;
         let mut cc = TextInput::new();
         cc.focused = false;
+        let mut bcc = TextInput::new();
+        bcc.focused = false;
         let mut subject = TextInput::new();
         subject.focused = false;
         let mut attach_path_input = TextInput::new();
@@ -766,6 +777,7 @@ impl ComposeState {
             account_protocol: ProtocolKind::Exchange365,
             to,
             cc,
+            bcc,
             subject,
             body: MultiLineBody::new(),
             attachments: Vec::new(),
@@ -788,6 +800,7 @@ impl ComposeState {
         }
         self.to.clear();
         self.cc.clear();
+        self.bcc.clear();
         self.subject.clear();
         self.body.clear();
         self.attachments.clear();
@@ -813,6 +826,7 @@ impl ComposeState {
         }
         self.to.set_text(draft.to.join(", "));
         self.cc.set_text(draft.cc.join(", "));
+        self.bcc.set_text(draft.bcc.join(", "));
         self.subject.set_text(draft.subject.clone());
         self.body.insert_str(&draft.body_text);
         self.body.row = 0;
@@ -829,7 +843,8 @@ impl ComposeState {
         signature: Option<&str>,
     ) {
         self.open_new(account, None);
-        self.to.set_text(&msg.sender_email);
+        // Reply-To wins over From (mailing lists, ticket systems, no-reply senders).
+        self.to.set_text(msg.reply_addresses().join(", "));
         self.subject
             .set_text(vexel_mail_core::model::reply_subject(&msg.subject));
         self.in_reply_to = Some(msg.id.clone());
@@ -844,7 +859,12 @@ impl ComposeState {
     ) {
         self.open_reply(msg, account, signature);
         let self_email = self.account_email.to_ascii_lowercase();
-        let sender_email = msg.sender_email.to_ascii_lowercase();
+        let already_to: Vec<String> = msg
+            .reply_addresses()
+            .iter()
+            .chain(std::iter::once(&msg.sender_email))
+            .map(|a| a.to_ascii_lowercase())
+            .collect();
         let mut seen = std::collections::HashSet::new();
         let cc_list: Vec<String> = msg
             .recipients
@@ -852,7 +872,10 @@ impl ComposeState {
             .map(|r| r.trim())
             .filter(|r| {
                 let low = r.to_ascii_lowercase();
-                !low.is_empty() && low != self_email && low != sender_email && seen.insert(low)
+                !low.is_empty()
+                    && low != self_email
+                    && !already_to.contains(&low)
+                    && seen.insert(low)
             })
             .map(str::to_string)
             .collect();
@@ -3064,7 +3087,7 @@ impl MailRenderer {
             self.hits
                 .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
             let mw = (540.0 * s).min(w - 32.0 * s);
-            let mh = (380.0 * s).min(h - 52.0 * s);
+            let mh = (412.0 * s).min(h - 52.0 * s);
             let mx0 = (w - mw - 18.0 * s).max(16.0 * s);
             let my0 = (h - status_h - mh - 12.0 * s).max(toolbar_h + 8.0 * s);
 
@@ -3269,6 +3292,43 @@ impl MailRenderer {
                     .push((act, UiHit::ComposeClearField(FocusTarget::ComposeCc)));
             }
             let cc_bottom_y = fy + field_h;
+            fy += field_h + 6.0 * s;
+
+            // BCC field
+            text.draw_text(
+                canvas,
+                "BCC",
+                (mx0 + 12.0 * s) as i32,
+                fy as i32,
+                lbl_w as i32,
+                field_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.5 * s,
+                    color: c_text_muted,
+                    ..TextStyle::default()
+                },
+            );
+            compose.bcc.focused = input.focus == FocusTarget::ComposeBcc;
+            let bcc_res = compose.bcc.render(
+                canvas,
+                text,
+                field_x,
+                fy,
+                field_w,
+                field_h,
+                s,
+                theme,
+                "optional: blindkopie@domain.de",
+                11.8 * s,
+                None,
+            );
+            self.hits.push((bcc_res.box_rect, UiHit::ComposeFieldBcc));
+            if let Some(act) = bcc_res.action_rect {
+                self.hits
+                    .push((act, UiHit::ComposeClearField(FocusTarget::ComposeBcc)));
+            }
+            let bcc_bottom_y = fy + field_h;
             fy += field_h + 6.0 * s;
 
             // Betreff field
@@ -3706,6 +3766,9 @@ impl MailRenderer {
                 FocusTarget::ComposeCc => {
                     Some((FocusTarget::ComposeCc, compose.cc.text(), cc_bottom_y))
                 }
+                FocusTarget::ComposeBcc => {
+                    Some((FocusTarget::ComposeBcc, compose.bcc.text(), bcc_bottom_y))
+                }
                 _ => None,
             };
             if let Some((ft, raw_text, pop_y)) = ac_target {
@@ -3821,7 +3884,7 @@ impl MailRenderer {
                 AccountModalTab::Exchange365 => 278.0 * s + prompt_h,
                 // Grows with the account list (it used to show only the first four accounts).
                 AccountModalTab::Manage => {
-                    348.0 * s
+                    381.0 * s
                         + (input.accounts.len().clamp(4, MAX_MANAGED_ACCOUNTS_SHOWN) - 4) as f32
                             * 34.0
                             * s
@@ -4271,6 +4334,7 @@ impl MailRenderer {
                         input.armed_delete,
                         &mut account_modal.manage_name,
                         &mut account_modal.manage_signature,
+                        &mut account_modal.manage_reply_to,
                         input.focus,
                         input.pointer_pos,
                         mx0,

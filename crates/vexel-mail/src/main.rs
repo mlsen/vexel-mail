@@ -864,11 +864,17 @@ impl MailApp {
             account_id: self.compose.account_id.clone(),
             to: split(self.compose.to.text()),
             cc: split(self.compose.cc.text()),
+            bcc: split(self.compose.bcc.text()),
             subject: self.compose.subject.text().to_string(),
             body_text: self.compose.body.text(),
             in_reply_to: self.compose.in_reply_to.clone(),
             attachments: self.compose.attachments.clone(),
             draft_id: self.compose.draft_id.clone(),
+            reply_to: self
+                .account_configs
+                .iter()
+                .find(|a| a.id == self.compose.account_id)
+                .and_then(|a| a.reply_to.clone()),
         }
     }
 
@@ -920,6 +926,8 @@ impl MailApp {
             subject: msg.subject.trim().to_string(),
             body_text: msg.body_text.clone(),
             in_reply_to: None,
+            bcc: vec![],
+            reply_to: None,
             attachments: msg
                 .attachments
                 .iter()
@@ -1232,7 +1240,7 @@ impl MailApp {
         let subject = vexel_mail_core::model::reply_subject(&msg.subject);
         let draft = OutgoingDraft {
             account_id: msg.account_id.clone(),
-            to: vec![msg.sender_email.clone()],
+            to: msg.reply_addresses(),
             cc: vec![],
             subject,
             body_text: body,
@@ -1422,6 +1430,12 @@ impl MailApp {
         let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
         self.compose
             .open_forward(&msg, acc.as_ref(), sig.as_deref());
+        let missing = msg.attachments.len() - self.compose.attachments.len();
+        if missing > 0 {
+            self.set_status(format!(
+                "{missing} Anhang/Anhänge nicht lokal verfügbar – werden nicht weitergeleitet"
+            ));
+        }
         self.focus = FocusTarget::ComposeTo;
         self.dirty = true;
     }
@@ -1443,9 +1457,13 @@ impl MailApp {
             self.account_modal
                 .manage_signature
                 .set_text(cfg.signature.as_deref().unwrap_or(""));
+            self.account_modal
+                .manage_reply_to
+                .set_text(cfg.reply_to.as_deref().unwrap_or(""));
         } else if let Some(acc) = self.accounts.iter().find(|a| a.id == acc_id) {
             self.account_modal.manage_name.set_text(&acc.name);
             self.account_modal.manage_signature.clear();
+            self.account_modal.manage_reply_to.clear();
         }
     }
 
@@ -2029,6 +2047,10 @@ impl MailApp {
                 self.focus = FocusTarget::ComposeCc;
                 self.dirty = true;
             }
+            UiHit::ComposeFieldBcc => {
+                self.focus = FocusTarget::ComposeBcc;
+                self.dirty = true;
+            }
             UiHit::ComposeFieldSubject => {
                 self.focus = FocusTarget::ComposeSubject;
                 self.dirty = true;
@@ -2048,6 +2070,7 @@ impl MailApp {
             UiHit::ComposePickAutocomplete(ft, email) => {
                 let input = match ft {
                     FocusTarget::ComposeCc => &mut self.compose.cc,
+                    FocusTarget::ComposeBcc => &mut self.compose.bcc,
                     _ => &mut self.compose.to,
                 };
                 let existing = input.text().to_string();
@@ -2095,6 +2118,7 @@ impl MailApp {
                 match target {
                     FocusTarget::ComposeTo => self.compose.to.clear(),
                     FocusTarget::ComposeCc => self.compose.cc.clear(),
+                    FocusTarget::ComposeBcc => self.compose.bcc.clear(),
                     FocusTarget::ComposeSubject => self.compose.subject.clear(),
                     _ => {}
                 }
@@ -2210,6 +2234,10 @@ impl MailApp {
                 self.focus = FocusTarget::AccountManageSignature;
                 self.dirty = true;
             }
+            UiHit::AccountManageFieldReplyTo => {
+                self.focus = FocusTarget::AccountManageReplyTo;
+                self.dirty = true;
+            }
             UiHit::AccountManageSave => {
                 if let Some(acc_id) = self.account_modal.manage_selected_id.clone() {
                     let name = self.account_modal.manage_name.text().trim().to_string();
@@ -2220,10 +2248,20 @@ impl MailApp {
                         .trim()
                         .to_string();
                     let signature = (!sig_raw.is_empty()).then_some(sig_raw);
+                    let rt_raw = self.account_modal.manage_reply_to.text().trim().to_string();
+                    if !rt_raw.is_empty() && !rt_raw.contains('@') {
+                        self.account_modal.error_msg =
+                            Some("„Antwort an“ muss eine E-Mail-Adresse sein.".into());
+                        self.focus = FocusTarget::AccountManageReplyTo;
+                        self.dirty = true;
+                        return;
+                    }
+                    let reply_to = (!rt_raw.is_empty()).then_some(rt_raw);
                     self.worker.send(WorkerCmd::SaveAccountSettings {
                         account_id: acc_id,
                         name,
                         signature,
+                        reply_to,
                     });
                 }
             }
@@ -2709,8 +2747,17 @@ impl MailApp {
                         FocusTarget::AccountM365ClientId => FocusTarget::AccountM365TenantId,
                         _ => FocusTarget::AccountM365ClientId,
                     },
-                    AccountModalTab::Manage => match self.focus {
-                        FocusTarget::AccountManageName => FocusTarget::AccountManageSignature,
+                    AccountModalTab::Manage => match (self.focus, backwards) {
+                        (FocusTarget::AccountManageName, false) => {
+                            FocusTarget::AccountManageSignature
+                        }
+                        (FocusTarget::AccountManageSignature, false) => {
+                            FocusTarget::AccountManageReplyTo
+                        }
+                        (FocusTarget::AccountManageReplyTo, true) => {
+                            FocusTarget::AccountManageSignature
+                        }
+                        (FocusTarget::AccountManageName, true) => FocusTarget::AccountManageReplyTo,
                         _ => FocusTarget::AccountManageName,
                     },
                 };
@@ -2732,6 +2779,7 @@ impl MailApp {
                 },
                 AccountModalTab::Manage => match self.focus {
                     FocusTarget::AccountManageSignature => &mut self.account_modal.manage_signature,
+                    FocusTarget::AccountManageReplyTo => &mut self.account_modal.manage_reply_to,
                     _ => &mut self.account_modal.manage_name,
                 },
             };
@@ -2759,6 +2807,8 @@ impl MailApp {
                     AccountModalTab::Manage => {
                         if self.focus == FocusTarget::AccountManageName {
                             self.focus = FocusTarget::AccountManageSignature;
+                        } else if self.focus == FocusTarget::AccountManageSignature {
+                            self.focus = FocusTarget::AccountManageReplyTo;
                         } else {
                             self.handle_hit(UiHit::AccountManageSave);
                         }
@@ -2789,13 +2839,15 @@ impl MailApp {
                     match self.focus {
                         FocusTarget::ComposeTo => FocusTarget::ComposeBody,
                         FocusTarget::ComposeCc => FocusTarget::ComposeTo,
-                        FocusTarget::ComposeSubject => FocusTarget::ComposeCc,
+                        FocusTarget::ComposeBcc => FocusTarget::ComposeCc,
+                        FocusTarget::ComposeSubject => FocusTarget::ComposeBcc,
                         _ => FocusTarget::ComposeSubject,
                     }
                 } else {
                     match self.focus {
                         FocusTarget::ComposeTo => FocusTarget::ComposeCc,
-                        FocusTarget::ComposeCc => FocusTarget::ComposeSubject,
+                        FocusTarget::ComposeCc => FocusTarget::ComposeBcc,
+                        FocusTarget::ComposeBcc => FocusTarget::ComposeSubject,
                         FocusTarget::ComposeSubject => FocusTarget::ComposeBody,
                         _ => FocusTarget::ComposeTo,
                     }
@@ -2866,6 +2918,7 @@ impl MailApp {
             let key = keysym_to_input_key(keysym, utf8);
             let target = match self.focus {
                 FocusTarget::ComposeCc => &mut self.compose.cc,
+                FocusTarget::ComposeBcc => &mut self.compose.bcc,
                 FocusTarget::ComposeSubject => &mut self.compose.subject,
                 _ => &mut self.compose.to,
             };
@@ -2873,7 +2926,8 @@ impl MailApp {
                 TextInputEvent::Submitted => {
                     self.focus = match self.focus {
                         FocusTarget::ComposeTo => FocusTarget::ComposeCc,
-                        FocusTarget::ComposeCc => FocusTarget::ComposeSubject,
+                        FocusTarget::ComposeCc => FocusTarget::ComposeBcc,
+                        FocusTarget::ComposeBcc => FocusTarget::ComposeSubject,
                         _ => FocusTarget::ComposeBody,
                     };
                 }

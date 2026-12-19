@@ -2067,6 +2067,7 @@ pub fn render_account_manage_tab(
     armed_delete: Option<&UiHit>,
     name_input: &mut TextInput,
     sig_input: &mut TextInput,
+    reply_to_input: &mut TextInput,
     focus: FocusTarget,
     pointer: (f32, f32),
     mx0: f32,
@@ -2236,7 +2237,27 @@ pub fn render_account_manage_tab(
         None,
     );
     hits.push((sr.box_rect, UiHit::AccountManageFieldSignature));
-    fy + fh + 6.0 * s
+    fy += fh + 7.0 * s;
+    draw_modal_row_input(
+        canvas,
+        text,
+        pal,
+        "Antwort an",
+        reply_to_input,
+        FocusTarget::AccountManageReplyTo,
+        focus,
+        "optional: Reply-To, z. B. team@firma.de",
+        UiHit::AccountManageFieldReplyTo,
+        mx0 + 14.0 * s,
+        lbl_w,
+        fx,
+        fw,
+        fh,
+        &mut fy,
+        s,
+        hits,
+    );
+    fy - 1.0 * s
 }
 
 #[allow(clippy::too_many_arguments)]

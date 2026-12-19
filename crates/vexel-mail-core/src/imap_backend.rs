@@ -425,6 +425,7 @@ impl ImapBackend {
                     flagged,
                     attachments: saved_attachments,
                     invite: parsed.invite,
+                    reply_to: parsed.reply_to,
                 };
                 store.upsert_message(&msg)?;
                 if let Some((mid, refs)) = thread_ids {
@@ -691,7 +692,11 @@ impl ImapBackend {
             return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
         }
         let mut any_rcpt = false;
-        for (kind, list) in [("Empfänger", &draft.to), ("CC", &draft.cc)] {
+        for (kind, list) in [
+            ("Empfänger", &draft.to),
+            ("CC", &draft.cc),
+            ("BCC", &draft.bcc),
+        ] {
             for rcpt in list {
                 let mb: Mailbox = match rcpt.parse() {
                     Ok(mb) => mb,
@@ -704,12 +709,27 @@ impl ImapBackend {
                     }
                 };
                 any_rcpt = true;
-                builder = if kind == "CC" {
-                    builder.cc(mb)
-                } else {
-                    builder.to(mb)
+                builder = match kind {
+                    "CC" => builder.cc(mb),
+                    "BCC" => builder.bcc(mb),
+                    _ => builder.to(mb),
                 };
             }
+        }
+        if let Some(rt) = draft
+            .reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            let mb: Mailbox = rt.parse().map_err(|e| {
+                CoreError::Backend(format!("Ungültige Antwort-an-Adresse '{rt}': {e}"))
+            })?;
+            builder = builder.reply_to(mb);
+        }
+        if for_draft {
+            // A saved draft must still show its BCC list when it is reopened.
+            builder = builder.keep_bcc();
         }
         if !any_rcpt {
             // lettre derives the SMTP envelope from the recipients and refuses an empty one;

@@ -184,6 +184,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 meeting_url: Some("https://teams.microsoft.com/l/meetup-join/demo".into()),
                 status: EventResponseStatus::None,
             }),
+            reply_to: Vec::new(),
         },
         Message {
             id: "msg-2".into(),
@@ -211,6 +212,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             flagged: false,
             attachments: vec![],
             invite: None,
+            reply_to: Vec::new(),
         },
         Message {
             id: "msg-3".into(),
@@ -236,6 +238,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             flagged: false,
             attachments: vec![],
             invite: None,
+            reply_to: Vec::new(),
         },
         Message {
             id: "msg-4".into(),
@@ -267,6 +270,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 local_path: None,
             }],
             invite: None,
+            reply_to: Vec::new(),
         },
         Message {
             id: "msg-5".into(),
@@ -298,6 +302,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
                 local_path: None,
             }],
             invite: None,
+            reply_to: Vec::new(),
         },
         Message {
             id: "msg-draft-1".into(),
@@ -318,6 +323,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             flagged: false,
             attachments: vec![],
             invite: None,
+            reply_to: Vec::new(),
         },
     ];
 

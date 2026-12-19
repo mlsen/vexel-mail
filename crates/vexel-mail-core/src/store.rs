@@ -177,6 +177,9 @@ impl MailStore {
         let _ = self
             .conn
             .execute("ALTER TABLE folders ADD COLUMN status_key TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE messages ADD COLUMN reply_to_json TEXT", []);
         // Without it every list query (attachment count subquery), every upsert and every
         // cascade delete scanned the whole attachments table.
         self.conn.execute(
@@ -657,6 +660,11 @@ impl MailStore {
     pub fn upsert_message(&self, msg: &Message) -> Result<()> {
         let recipients_json = serde_json::to_string(&msg.recipients)?;
         let invite_json = msg.invite.as_ref().map(serde_json::to_string).transpose()?;
+        let reply_to_json = if msg.reply_to.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&msg.reply_to)?)
+        };
 
         // One transaction: faster, and a crash can't leave FTS/attachments half-updated.
         let tx = self.conn.unchecked_transaction()?;
@@ -665,9 +673,9 @@ impl MailStore {
             INSERT INTO messages (
                 id, account_id, folder_id, remote_uid, sender_name, sender_email,
                 recipients_json, subject, snippet, body_text, body_html, html_synced,
-                received_at, unread, flagged, invite_json
+                received_at, unread, flagged, invite_json, reply_to_json
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?16)
             ON CONFLICT(id) DO UPDATE SET
                 folder_id = excluded.folder_id,
                 sender_name = excluded.sender_name,
@@ -682,7 +690,8 @@ impl MailStore {
                 unread = excluded.unread,
                 flagged = excluded.flagged,
                 -- A sync that could not fetch the invite must not erase a known one.
-                invite_json = COALESCE(excluded.invite_json, invite_json)
+                invite_json = COALESCE(excluded.invite_json, invite_json),
+                reply_to_json = excluded.reply_to_json
             "#,
             params![
                 msg.id,
@@ -700,6 +709,7 @@ impl MailStore {
                 i32::from(msg.unread),
                 i32::from(msg.flagged),
                 invite_json,
+                reply_to_json,
             ],
         )?;
 
@@ -747,7 +757,8 @@ impl MailStore {
                 SELECT
                     m.id, m.account_id, a.protocol, m.folder_id, f.role, m.remote_uid,
                     m.sender_name, m.sender_email, m.recipients_json, m.subject,
-                    m.snippet, m.body_text, m.body_html, m.received_at, m.unread, m.flagged, m.invite_json
+                    m.snippet, m.body_text, m.body_html, m.received_at, m.unread, m.flagged, m.invite_json,
+                    m.reply_to_json
                 FROM messages m
                 JOIN accounts a ON a.id = m.account_id
                 JOIN folders f ON f.id = m.folder_id
@@ -773,6 +784,7 @@ impl MailStore {
                         row.get::<_, i32>(14)?,
                         row.get::<_, i32>(15)?,
                         row.get::<_, Option<String>>(16)?,
+                        row.get::<_, Option<String>>(17)?,
                     ))
                 },
             )
@@ -796,10 +808,15 @@ impl MailStore {
             unread_i,
             flagged_i,
             invite_json,
+            reply_to_json,
         )) = row
         else {
             return Ok(None);
         };
+        let reply_to: Vec<String> = reply_to_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
 
         let recipients: Vec<String> = serde_json::from_str(&recipients_json).unwrap_or_default();
         let invite: Option<MeetingInvite> = invite_json
@@ -829,6 +846,7 @@ impl MailStore {
             flagged: flagged_i != 0,
             attachments,
             invite,
+            reply_to,
         }))
     }
 
@@ -952,6 +970,7 @@ impl MailStore {
                     flagged: row.get::<_, i32>(12)? != 0,
                     attachments: Vec::new(),
                     invite: None,
+                    reply_to: Vec::new(),
                 },
                 att_count,
             ))
@@ -1112,6 +1131,7 @@ impl MailStore {
                 flagged: flagged_i != 0,
                 attachments,
                 invite,
+                reply_to: Vec::new(),
             });
         }
 
@@ -1658,6 +1678,7 @@ impl MailStore {
             flagged: false,
             attachments,
             invite: None,
+            reply_to: Vec::new(),
         };
         self.upsert_message(&msg)?;
         Ok(msg)

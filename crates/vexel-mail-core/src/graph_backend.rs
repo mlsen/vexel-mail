@@ -22,7 +22,7 @@ use crate::secrets::CredentialStore;
 use crate::store::MailStore;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
-const MESSAGE_SELECT: &str = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments";
+const MESSAGE_SELECT: &str = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,replyTo,receivedDateTime,isRead,flag,hasAttachments";
 
 #[derive(Debug, Clone)]
 pub struct GraphProfile {
@@ -80,6 +80,8 @@ struct GraphMessage {
     to_recipients: Vec<GraphRecipient>,
     #[serde(rename = "ccRecipients", default)]
     cc_recipients: Vec<GraphRecipient>,
+    #[serde(rename = "replyTo", default)]
+    reply_to: Vec<GraphRecipient>,
     #[serde(rename = "receivedDateTime", default)]
     received_date_time: Option<String>,
     #[serde(rename = "isRead", default)]
@@ -530,6 +532,11 @@ impl GraphBackend {
             })
             .unwrap_or_else(|| ("Unbekannt".into(), "unknown@invalid".into()));
 
+        let reply_to: Vec<String> = gm
+            .reply_to
+            .into_iter()
+            .filter_map(|r| r.email_address.and_then(|a| a.address))
+            .collect();
         // To + Cc: "Allen antworten" needs both.
         let recipients: Vec<String> = gm
             .to_recipients
@@ -618,6 +625,7 @@ impl GraphBackend {
             flagged,
             attachments,
             invite,
+            reply_to,
         };
         store.upsert_message(&msg)
     }
@@ -1105,6 +1113,18 @@ fn draft_payload(draft: &OutgoingDraft) -> Result<(serde_json::Value, Vec<serde_
         .iter()
         .map(|addr| json!({ "emailAddress": { "address": addr } }))
         .collect();
+    let bcc_recipients: Vec<serde_json::Value> = draft
+        .bcc
+        .iter()
+        .map(|addr| json!({ "emailAddress": { "address": addr } }))
+        .collect();
+    let reply_to: Vec<serde_json::Value> = draft
+        .reply_to
+        .iter()
+        .map(|r| r.trim())
+        .filter(|r| !r.is_empty())
+        .map(|addr| json!({ "emailAddress": { "address": addr } }))
+        .collect();
 
     let (content_type, content) = if has_markdown_formatting(&draft.body_text) {
         ("HTML", markdown_to_email_html(&draft.body_text))
@@ -1139,7 +1159,9 @@ fn draft_payload(draft: &OutgoingDraft) -> Result<(serde_json::Value, Vec<serde_
             "content": content
         },
         "toRecipients": to_recipients,
-        "ccRecipients": cc_recipients
+        "ccRecipients": cc_recipients,
+        "bccRecipients": bcc_recipients,
+        "replyTo": reply_to
     });
     Ok((msg_obj, graph_attachments))
 }

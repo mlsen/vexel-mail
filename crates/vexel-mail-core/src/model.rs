@@ -196,9 +196,22 @@ pub struct Message {
     pub flagged: bool,
     pub attachments: Vec<Attachment>,
     pub invite: Option<MeetingInvite>,
+    /// `Reply-To` addresses: answers go there instead of to the sender (mailing lists,
+    /// no-reply senders with a support address).
+    #[serde(default)]
+    pub reply_to: Vec<String>,
 }
 
 impl Message {
+    /// Where "Antworten" sends to: the `Reply-To` addresses if the sender set any.
+    pub fn reply_addresses(&self) -> Vec<String> {
+        if self.reply_to.is_empty() {
+            vec![self.sender_email.clone()]
+        } else {
+            self.reply_to.clone()
+        }
+    }
+
     pub fn sender_initials(&self) -> String {
         // Only words that start with a letter/digit: "IT-Betrieb (On-Prem)" → "IO", not "I(";
         // quoted names ("'Max Mustermann'") skip the quote.
@@ -301,6 +314,12 @@ pub struct OutgoingDraft {
     /// saved again, deleted once the mail is sent.
     #[serde(default)]
     pub draft_id: Option<String>,
+    /// Blind copies: delivered, but not listed in the headers the recipients see.
+    #[serde(default)]
+    pub bcc: Vec<String>,
+    /// `Reply-To` of the outgoing mail (the account's configured reply address).
+    #[serde(default)]
+    pub reply_to: Option<String>,
 }
 
 impl OutgoingDraft {
@@ -308,6 +327,7 @@ impl OutgoingDraft {
     pub fn has_content(&self) -> bool {
         !self.to.is_empty()
             || !self.cc.is_empty()
+            || !self.bcc.is_empty()
             || !self.subject.trim().is_empty()
             || !self.body_text.trim().is_empty()
             || !self.attachments.is_empty()
@@ -654,6 +674,40 @@ mod subject_tests {
         assert!(!ev.covers_day(d(22)), "exclusive end at midnight");
         ev.end_at = ev.start_at;
         assert_eq!(ev.day_span(), (d(20), d(20)));
+    }
+
+    #[test]
+    fn replies_go_to_reply_to_when_set() {
+        let mut m = Message {
+            id: "m".into(),
+            account_id: "a".into(),
+            account_protocol: ProtocolKind::Imap,
+            folder_id: "f".into(),
+            folder_role: FolderRole::Inbox,
+            remote_uid: "1".into(),
+            sender_name: "Shop".into(),
+            sender_email: "noreply@shop.de".into(),
+            recipients: vec![],
+            subject: String::new(),
+            snippet: String::new(),
+            body_text: String::new(),
+            body_html: None,
+            received_at: Utc::now(),
+            unread: false,
+            flagged: false,
+            attachments: vec![],
+            invite: None,
+            reply_to: vec![],
+        };
+        assert_eq!(m.reply_addresses(), vec!["noreply@shop.de"]);
+        m.reply_to = vec!["support@shop.de".into()];
+        assert_eq!(m.reply_addresses(), vec!["support@shop.de"]);
+        let d = OutgoingDraft {
+            bcc: vec!["x@y.de".into()],
+            ..Default::default()
+        };
+        assert!(d.has_content());
+        assert!(!OutgoingDraft::default().has_content());
     }
 
     #[test]
