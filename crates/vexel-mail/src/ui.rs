@@ -107,6 +107,10 @@ pub enum UiHit {
     OpenHtmlInBrowser,
     OpenUrl(String),
     OpenAttachment(String),
+    /// "Speichern unter" for the open mail's attachment at this index.
+    SaveAttachment(usize),
+    /// Save all locally available attachments of the open mail into a folder.
+    SaveAllAttachments,
     QuickReplyBox,
     QuickReplySend,
     ComposeClose,
@@ -2515,16 +2519,37 @@ impl MailRenderer {
                     canvas.fill_rect(rx, ry, body_max_w as f32, 1.0, c_border_soft);
                     ry += 10.0 * s;
                     let mut ax = rx;
-                    for att in &msg.attachments {
-                        let lbl = format!("📎 {} ({})", att.filename, att.formatted_size());
-                        let aw = (text.measure_width(
-                            &lbl,
-                            TextStyle {
-                                font_family: ui_font,
-                                size: 11.2 * s,
-                                ..TextStyle::default()
-                            },
-                        ) + 20.0 * s)
+                    let chip_style = TextStyle {
+                        font_family: ui_font,
+                        size: 11.2 * s,
+                        ..TextStyle::default()
+                    };
+                    let save_w = 26.0 * s;
+                    let local_count = msg
+                        .attachments
+                        .iter()
+                        .filter(|a| a.local_path.is_some())
+                        .count();
+                    let mut chips: Vec<(String, Option<usize>)> = msg
+                        .attachments
+                        .iter()
+                        .enumerate()
+                        .map(|(i, att)| {
+                            (
+                                format!("📎 {} ({})", att.filename, att.formatted_size()),
+                                Some(i),
+                            )
+                        })
+                        .collect();
+                    if local_count >= 2 {
+                        chips.push(("↓ Alle speichern".to_string(), None));
+                    }
+                    for (lbl, idx) in chips {
+                        let local = idx
+                            .and_then(|i| msg.attachments.get(i))
+                            .and_then(|a| a.local_path.as_ref());
+                        let extra = if local.is_some() { save_w } else { 0.0 };
+                        let aw = (text.measure_width(&lbl, chip_style) + 20.0 * s + extra)
                             .min(body_max_w as f32);
                         if ax + aw > rx + body_max_w as f32 {
                             ax = rx;
@@ -2555,17 +2580,62 @@ impl MailRenderer {
                                 &lbl,
                                 (ax + 9.0 * s) as i32,
                                 ry as i32,
-                                (aw - 18.0 * s) as i32,
+                                (aw - 18.0 * s - extra) as i32,
                                 (25.0 * s) as i32,
                                 TextStyle {
-                                    font_family: ui_font,
-                                    size: 11.2 * s,
-                                    color: c_text,
-                                    ..TextStyle::default()
+                                    color: if idx.is_none() { c_accent } else { c_text },
+                                    ..chip_style
                                 },
                             );
-                            if let Some(ref lp) = att.local_path {
-                                self.hits.push((chip_r, UiHit::OpenAttachment(lp.clone())));
+                            match (idx, local) {
+                                (Some(i), Some(lp)) => {
+                                    // Chip body opens, the ↓ at its end saves ("Speichern
+                                    // unter").
+                                    let save_r =
+                                        UiRect::new(ax + aw - save_w, ry, save_w, 25.0 * s);
+                                    canvas.fill_rect(
+                                        save_r.x,
+                                        ry + 5.0 * s,
+                                        1.0,
+                                        15.0 * s,
+                                        c_border_soft,
+                                    );
+                                    if save_r.contains(mx, my) {
+                                        canvas.fill_rounded_rect(
+                                            save_r.x + 2.0 * s,
+                                            ry + 3.0 * s,
+                                            save_r.w - 5.0 * s,
+                                            19.0 * s,
+                                            4.0 * s,
+                                            c_accent_soft,
+                                        );
+                                    }
+                                    text.draw_text(
+                                        canvas,
+                                        "↓",
+                                        save_r.x as i32,
+                                        ry as i32,
+                                        save_r.w as i32,
+                                        (25.0 * s) as i32,
+                                        TextStyle {
+                                            font_family: ui_font,
+                                            size: 12.0 * s,
+                                            bold: true,
+                                            color: c_accent,
+                                            align: TextAlign::Center,
+                                            ..TextStyle::default()
+                                        },
+                                    );
+                                    self.hits.push((
+                                        UiRect::new(ax, ry, aw - save_w, 25.0 * s),
+                                        UiHit::OpenAttachment(lp.clone()),
+                                    ));
+                                    self.hits.push((save_r, UiHit::SaveAttachment(i)));
+                                }
+                                (None, _) => {
+                                    self.hits.push((chip_r, UiHit::SaveAllAttachments));
+                                }
+                                _ => {}
                             }
                         }
                         ax += aw + 8.0 * s;

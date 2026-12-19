@@ -1,3 +1,4 @@
+mod save;
 mod theme;
 mod ui;
 mod views;
@@ -661,6 +662,8 @@ struct MailApp {
     armed_delete: Option<UiHit>,
     /// Result channel of a running native file picker.
     attach_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
+    /// Status line of a running "Anhang speichern unter" job.
+    save_job: Option<std::sync::mpsc::Receiver<String>>,
     events: Vec<CalendarEvent>,
     selected_event_id: Option<String>,
     cal_year: i32,
@@ -1524,6 +1527,59 @@ impl MailApp {
         self.set_status("Dateiauswahl geöffnet…");
     }
 
+    /// "Speichern unter" for one attachment of the open mail (`Some(index)`) or all of them.
+    fn save_attachments(&mut self, which: Option<usize>) {
+        if self.save_job.is_some() {
+            self.set_status("Ein Speichern-Dialog ist bereits geöffnet");
+            return;
+        }
+        let Some(msg) = self.selected_message() else {
+            return;
+        };
+        let items: Vec<save::SaveItem> = msg
+            .attachments
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| which.is_none_or(|w| w == *i))
+            .filter_map(|(_, a)| {
+                let path = PathBuf::from(a.local_path.as_ref()?);
+                path.is_file().then(|| save::SaveItem {
+                    source: path,
+                    filename: a.filename.clone(),
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            self.set_status("Anhang ist (noch) nicht lokal verfügbar");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(save::run_save_job(items));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.save_job = Some(rx);
+        self.set_status("Speichern-Dialog geöffnet…");
+    }
+
+    fn poll_save_job(&mut self) {
+        let Some(rx) = self.save_job.as_ref() else {
+            return;
+        };
+        let msg = match rx.try_recv() {
+            Ok(msg) => msg,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                "Speichern fehlgeschlagen".to_string()
+            }
+        };
+        self.save_job = None;
+        self.set_status(msg);
+    }
+
     fn poll_attachment_picker(&mut self) {
         let Some(rx) = self.attach_picker.as_ref() else {
             return;
@@ -2248,6 +2304,8 @@ impl MailApp {
                 spawn_detached(Command::new("xdg-open").arg(&path));
                 self.set_status(format!("Öffne Anhang: {path}"));
             }
+            UiHit::SaveAttachment(idx) => self.save_attachments(Some(idx)),
+            UiHit::SaveAllAttachments => self.save_attachments(None),
             UiHit::QuickReplyBox => {
                 self.focus = FocusTarget::QuickReply;
                 self.dirty = true;
@@ -3891,6 +3949,7 @@ fn main() {
         compose_goal_x: None,
         armed_delete: None,
         attach_picker: None,
+        save_job: None,
         events: Vec::new(),
         selected_event_id: None,
         cal_year: today_now.year(),
@@ -3973,6 +4032,7 @@ fn main() {
         app.tick_undo();
         app.autosave_compose();
         app.poll_attachment_picker();
+        app.poll_save_job();
         while let Some(rk) = app.key_repeater.poll() {
             app.handle_key_input(rk.keysym, rk.utf8.as_deref());
         }
