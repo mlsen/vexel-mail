@@ -310,12 +310,37 @@ impl CryptoInfo {
 }
 
 impl Message {
-    /// Where "Antworten" sends to: the `Reply-To` addresses if the sender set any.
+    /// Where "Antworten" sends to: the `Reply-To` addresses if the sender set any; for a mail
+    /// we sent ourselves (Gesendet, Entwürfe), its recipients rather than our own address.
     pub fn reply_addresses(&self) -> Vec<String> {
-        if self.reply_to.is_empty() {
+        if self.is_own_mail() && !self.recipients.is_empty() {
+            self.recipients.clone()
+        } else if self.reply_to.is_empty() {
             vec![self.sender_email.clone()]
         } else {
             self.reply_to.clone()
+        }
+    }
+
+    /// A mail from us (Sent or Drafts folder): lists show who it went to, not who wrote it.
+    pub fn is_own_mail(&self) -> bool {
+        matches!(self.folder_role, FolderRole::Sent | FolderRole::Drafts)
+    }
+
+    /// Mail list name column: the sender, or "An: …" for our own mail.
+    pub fn list_party(&self) -> String {
+        if !self.is_own_mail() || self.recipients.is_empty() {
+            return self.sender_name.clone();
+        }
+        let first = self.recipients[0].trim();
+        // "Anna Weber <a@b.de>" → "Anna Weber"
+        let first = match first.find('<') {
+            Some(pos) if pos > 0 => first[..pos].trim().trim_matches('"'),
+            _ => first,
+        };
+        match self.recipients.len() {
+            1 => format!("An: {first}"),
+            n => format!("An: {first} +{}", n - 1),
         }
     }
 

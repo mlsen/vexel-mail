@@ -2016,7 +2016,7 @@ impl MailRenderer {
                         let time_w = 56.0 * s;
                         text.draw_text_ellipsized(
                             canvas,
-                            &msg.sender_name,
+                            &msg.list_party(),
                             (cx + pad + 11.0 * s) as i32,
                             line1_y as i32,
                             (cw - pad * 2.0 - 14.0 * s - time_w) as i32,
@@ -2285,7 +2285,12 @@ impl MailRenderer {
             // ===================================================================
             let selected_msg = input.selected_message;
 
-            let quick_h = (44.0 * s).round();
+            // No quick reply under a draft: it's continued with "Bearbeiten".
+            let quick_h = if selected_msg.is_some_and(|m| m.folder_role == FolderRole::Drafts) {
+                0.0
+            } else {
+                (44.0 * s).round()
+            };
             let reader_top_h = (body_h - quick_h).max(1.0);
             self.reader_viewport = UiRect::new(reader_x, body_y, reader_w, reader_top_h);
 
@@ -3157,8 +3162,19 @@ impl MailRenderer {
                     },
                     ("Drucken", 58.0, 9, UiHit::PrintBtn, c_text_sec, 10.5),
                 ];
+                // Not offered: answering/reading state/spam for a draft, spam for sent mail.
+                let offered = |hit: &UiHit| match msg.folder_role {
+                    FolderRole::Drafts => !matches!(
+                        hit,
+                        UiHit::ReplyAllBtn | UiHit::ToggleUnreadBtn | UiHit::SpamBtn
+                    ),
+                    FolderRole::Sent => !matches!(hit, UiHit::SpamBtn),
+                    _ => true,
+                };
                 let avail_w = reader_w - pad * 2.0;
-                let mut by_priority: Vec<usize> = (0..actions.len()).collect();
+                let mut by_priority: Vec<usize> = (0..actions.len())
+                    .filter(|&i| offered(&actions[i].3))
+                    .collect();
                 by_priority.sort_by_key(|&i| actions[i].2);
                 let mut shown = [false; 10];
                 let mut used_w = 0.0;
@@ -3330,52 +3346,68 @@ impl MailRenderer {
                 );
 
                 // Quick Reply Bar docked at bottom of Reader
-                let qr_y = body_y + reader_top_h;
-                canvas.fill_rect(reader_x, qr_y, reader_w, quick_h, c_surface);
-                canvas.fill_rect(reader_x, qr_y, reader_w, 1.0, c_border_soft);
+                if quick_h > 0.0 {
+                    let qr_y = body_y + reader_top_h;
+                    canvas.fill_rect(reader_x, qr_y, reader_w, quick_h, c_surface);
+                    canvas.fill_rect(reader_x, qr_y, reader_w, 1.0, c_border_soft);
 
-                let send_w = (76.0 * s).round();
-                let input_h = (28.0 * s).round();
-                let input_y = qr_y + (quick_h - input_h) * 0.5;
-                let input_w = (reader_w - pad * 2.0 - send_w - 8.0 * s).max(80.0 * s);
+                    let send_w = (76.0 * s).round();
+                    let input_h = (28.0 * s).round();
+                    let input_y = qr_y + (quick_h - input_h) * 0.5;
+                    let input_w = (reader_w - pad * 2.0 - send_w - 8.0 * s).max(80.0 * s);
 
-                quick_reply_input.focused = input.focus == FocusTarget::QuickReply;
-                let qr_placeholder = format!("Schnellantwort an {}...", msg.sender_name);
-                let qr_res = quick_reply_input.render(
-                    canvas,
-                    text,
-                    reader_x + pad,
-                    input_y,
-                    input_w,
-                    input_h,
-                    s,
-                    theme,
-                    &qr_placeholder,
-                    12.0 * s,
-                    None,
-                );
-                self.hits.push((qr_res.box_rect, UiHit::QuickReplyBox));
+                    quick_reply_input.focused = input.focus == FocusTarget::QuickReply;
+                    let qr_placeholder = if msg.is_own_mail() {
+                        format!(
+                            "Schnellantwort {}...",
+                            msg.list_party().replacen("An:", "an", 1)
+                        )
+                    } else {
+                        format!("Schnellantwort an {}...", msg.sender_name)
+                    };
+                    let qr_res = quick_reply_input.render(
+                        canvas,
+                        text,
+                        reader_x + pad,
+                        input_y,
+                        input_w,
+                        input_h,
+                        s,
+                        theme,
+                        &qr_placeholder,
+                        12.0 * s,
+                        None,
+                    );
+                    self.hits.push((qr_res.box_rect, UiHit::QuickReplyBox));
 
-                let send_r =
-                    UiRect::new(reader_x + pad + input_w + 8.0 * s, input_y, send_w, input_h);
-                canvas.fill_rounded_rect(send_r.x, send_r.y, send_r.w, send_r.h, 5.0 * s, c_accent);
-                text.draw_text(
-                    canvas,
-                    "Senden",
-                    send_r.x as i32,
-                    send_r.y as i32,
-                    send_r.w as i32,
-                    send_r.h as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.0 * s,
-                        bold: true,
-                        color: c_accent_text,
-                        align: TextAlign::Center,
-                        ..TextStyle::default()
-                    },
-                );
-                self.hits.push((send_r, UiHit::QuickReplySend));
+                    let send_r =
+                        UiRect::new(reader_x + pad + input_w + 8.0 * s, input_y, send_w, input_h);
+                    canvas.fill_rounded_rect(
+                        send_r.x,
+                        send_r.y,
+                        send_r.w,
+                        send_r.h,
+                        5.0 * s,
+                        c_accent,
+                    );
+                    text.draw_text(
+                        canvas,
+                        "Senden",
+                        send_r.x as i32,
+                        send_r.y as i32,
+                        send_r.w as i32,
+                        send_r.h as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 12.0 * s,
+                            bold: true,
+                            color: c_accent_text,
+                            align: TextAlign::Center,
+                            ..TextStyle::default()
+                        },
+                    );
+                    self.hits.push((send_r, UiHit::QuickReplySend));
+                }
             } else {
                 self.reader_max_scroll = 0.0;
                 text.draw_text(

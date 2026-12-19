@@ -1082,7 +1082,8 @@ impl MailStore {
                 m.id, m.account_id, a.protocol, m.folder_id, f.role, m.remote_uid,
                 m.sender_name, m.sender_email, m.subject, m.snippet,
                 m.received_at, m.unread, m.flagged,
-                (SELECT COUNT(*) FROM attachments att WHERE att.message_id = m.id)
+                (SELECT COUNT(*) FROM attachments att WHERE att.message_id = m.id),
+                CASE WHEN f.role IN ('sent', 'drafts') THEN m.recipients_json ELSE '[]' END
             FROM messages m
             JOIN accounts a ON a.id = m.account_id
             JOIN folders f ON f.id = m.folder_id
@@ -1101,6 +1102,12 @@ impl MailStore {
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
             let att_count = row.get::<_, i64>(13)?.max(0) as usize;
+            // Only for our own mail: the list shows "An: …" there.
+            let recipients: Vec<String> = row
+                .get::<_, String>(14)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
             Ok((
                 Message {
                     id: row.get(0)?,
@@ -1111,7 +1118,7 @@ impl MailStore {
                     remote_uid: row.get(5)?,
                     sender_name: row.get(6)?,
                     sender_email: row.get(7)?,
-                    recipients: Vec::new(),
+                    recipients,
                     subject: row.get(8)?,
                     snippet: row.get(9)?,
                     body_text: String::new(),
