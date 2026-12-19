@@ -193,7 +193,7 @@ fn strip_scripts(html: &str) -> String {
 }
 
 /// Calls `f` for every `<img … src="…">` value and replaces it with the result.
-fn rewrite_img_srcs(
+pub(crate) fn rewrite_img_srcs(
     html: &str,
     mut f: impl FnMut(&str) -> Result<Option<String>>,
 ) -> Result<String> {

@@ -2819,3 +2819,81 @@ mod ics_event_tests {
         assert_eq!(evs[2].recurrence_id.as_deref(), Some("20261216T090000Z"));
     }
 }
+
+/// A print-ready HTML page of a mail: header block (subject, `rows` like Von/An/Datum) and the
+/// body. Scripts, refresh redirects and every non-`data:` image are removed, so printing or
+/// converting it to PDF loads nothing from the network (no tracking pixels).
+pub fn print_view_html(
+    subject: &str,
+    rows: &[(&str, String)],
+    body_html: Option<&str>,
+    body_text: &str,
+) -> String {
+    let esc = |s: &str| {
+        let mut out = String::with_capacity(s.len());
+        push_html_escaped(&mut out, s);
+        out
+    };
+    let mut head_rows = String::new();
+    for (label, value) in rows.iter().filter(|(_, v)| !v.trim().is_empty()) {
+        head_rows.push_str(&format!(
+            "<tr><th>{}</th><td>{}</td></tr>",
+            esc(label),
+            esc(value)
+        ));
+    }
+    let body = match body_html {
+        Some(html) => {
+            let cleaned = strip_script_blocks(html);
+            let cleaned = neutralize_meta_refresh(&cleaned);
+            crate::outgoing_html::rewrite_img_srcs(&cleaned, |src| {
+                Ok((!src.trim_start().to_ascii_lowercase().starts_with("data:")).then(String::new))
+            })
+            .unwrap_or(cleaned)
+        }
+        None => format!("<div class=\"plain\">{}</div>", esc(body_text)),
+    };
+    format!(
+        "\u{FEFF}<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"><title>{title}</title><style>@page{{margin:16mm 14mm;}}body{{font-family:Inter,system-ui,sans-serif;font-size:11pt;line-height:1.5;color:#111;background:#fff;margin:0;}}.vx-head{{border-bottom:1.5px solid #444;padding-bottom:8px;margin-bottom:14px;}}.vx-head h1{{font-size:15pt;margin:0 0 6px 0;}}.vx-head table{{border-collapse:collapse;font-size:9.5pt;}}.vx-head th{{text-align:left;color:#555;font-weight:600;padding:1px 12px 1px 0;vertical-align:top;white-space:nowrap;}}.vx-head td{{padding:1px 0;}}.plain{{white-space:pre-wrap;word-wrap:break-word;}}img{{max-width:100%;}}</style></head><body><div class=\"vx-head\"><h1>{title}</h1><table>{head_rows}</table></div>{body}</body></html>",
+        title = esc(subject),
+    )
+}
+
+/// Removes `<script>…</script>` blocks (best effort; the CSP is the real protection).
+fn strip_script_blocks(raw_html: &str) -> String {
+    let mut cleaned = String::with_capacity(raw_html.len());
+    let lower = raw_html.to_ascii_lowercase();
+    let mut i = 0usize;
+    while let Some(start) = lower[i..].find("<script") {
+        cleaned.push_str(&raw_html[i..i + start]);
+        match lower[i + start..].find("</script>") {
+            Some(end) => i = i + start + end + "</script>".len(),
+            None => return cleaned,
+        }
+    }
+    cleaned.push_str(&raw_html[i..]);
+    cleaned
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::*;
+
+    #[test]
+    fn print_view_blocks_remote_content() {
+        let html = print_view_html(
+            "Rechnung <42>",
+            &[("Von", "Anna <a@x.de>".into()), ("Cc", String::new())],
+            Some("<p>Hallo</p><img src=\"https://track.example/p.gif\"><img src='data:image/png;base64,AA'><script>alert(1)</script>"),
+            "",
+        );
+        assert!(html.contains("<h1>Rechnung &lt;42&gt;</h1>"));
+        assert!(html.contains("Anna &lt;a@x.de&gt;"));
+        assert!(!html.contains("<th>Cc</th>"));
+        assert!(!html.contains("track.example"));
+        assert!(html.contains("data:image/png"));
+        assert!(!html.contains("alert(1)"));
+        let plain = print_view_html("S", &[], None, "a < b\nzweite");
+        assert!(plain.contains("a &lt; b\nzweite"));
+    }
+}

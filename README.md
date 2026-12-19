@@ -18,7 +18,7 @@ Strikt getrennt in zwei Crates, damit die UI-Schicht jederzeit austauschbar blei
   - **Mail:** Variante-A Three-Pane-Layout, Ungelesen-Zähler pro Konto & Ordner, nativer Rich-HTML-Lesebereich mit Datenschutz-Banner für blockierte externe Bilder, interaktive Termineinladungen, Verschieben in beliebige Ordner, Antworten mit Zitat, Allen antworten, Weiterleiten, Absender-Umschalter, CC, Dateianhänge, Kontakt-Autocomplete, Signaturen & Kontenverwaltung
   - **Kalender:** Monats-Mini-Kalender, Tages-Agenda, Detailansicht mit RSVP (`Zusagen`/`Vorbehalt`/`Ablehnen`), Teams/Zoom/Meet-Beitrittsbutton & `+ Termin`-Dialog
   - **Kontakte:** Adressbuch (M365, Lokal & automatisch aus Mails erkannt), Schnellsuche, Detailansicht mit Direkt-Mail & `+ Kontakt`-Dialog
-  - **Shortcuts:** `Alt+1/2/3` (Mail/Kalender/Kontakte), `j`/`k` (Navigation), `/` (Suche), `c` (Verfassen), `r` (Antworten), `a` (Allen antworten), `f` (Weiterleiten), `m` (Ordner), `s` (Markieren), `u` (Ungelesen), `e` (Archiv), `d` (Löschen), `!` (Spam / Kein Spam), `F5` (Sync), `Alt+t` (Theme)
+  - **Shortcuts:** `Alt+1/2/3` (Mail/Kalender/Kontakte), `j`/`k` (Navigation), `/` (Suche), `c` (Verfassen), `r` (Antworten), `a` (Allen antworten), `f` (Weiterleiten), `m` (Ordner), `s` (Markieren), `u` (Ungelesen), `e` (Archiv), `d` (Löschen), `!` (Spam / Kein Spam), `Strg+P` (Drucken / PDF), `F5` (Sync), `Alt+t` (Theme)
 
 ## Exchange 365 / Microsoft 365 einrichten (Entra ID)
 

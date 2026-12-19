@@ -80,6 +80,8 @@ pub enum ComposeFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiHit {
+    /// "Drucken / PDF" for the open mail.
+    PrintBtn,
     /// Report the selected mail(s) as spam, or – in the spam folder – as not spam.
     SpamBtn,
     SetMode(AppMode),
@@ -2945,7 +2947,7 @@ impl MailRenderer {
                 let act_y = body_y + 40.0 * s;
                 let gap = 4.0 * s;
                 // (label, width, priority: lower = kept longer, hit, label color, font size)
-                let actions: [(&str, f32, u8, UiHit, Color, f32); 9] = [
+                let actions: [(&str, f32, u8, UiHit, Color, f32); 10] = [
                     if msg.folder_role == FolderRole::Drafts {
                         ("Bearbeiten", 72.0, 0, UiHit::EditDraft, c_accent, 10.8)
                     } else {
@@ -2977,11 +2979,12 @@ impl MailRenderer {
                     } else {
                         ("Spam", 44.0, 8, UiHit::SpamBtn, c_text_sec, 10.5)
                     },
+                    ("Drucken", 58.0, 9, UiHit::PrintBtn, c_text_sec, 10.5),
                 ];
                 let avail_w = reader_w - pad * 2.0;
                 let mut by_priority: Vec<usize> = (0..actions.len()).collect();
                 by_priority.sort_by_key(|&i| actions[i].2);
-                let mut shown = [false; 9];
+                let mut shown = [false; 10];
                 let mut used_w = 0.0;
                 for i in by_priority {
                     let w = (actions[i].1 * s).round() + gap;

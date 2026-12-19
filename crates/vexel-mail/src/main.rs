@@ -1,3 +1,4 @@
+mod print;
 mod save;
 mod theme;
 mod ui;
@@ -673,6 +674,8 @@ struct MailApp {
     next_reminder_check: Instant,
     /// Status line of a running "Anhang speichern unter" job.
     save_job: Option<std::sync::mpsc::Receiver<String>>,
+    /// Running "Drucken / PDF" conversion (status line when done).
+    print_job: Option<std::sync::mpsc::Receiver<String>>,
     events: Vec<CalendarEvent>,
     selected_event_id: Option<String>,
     cal_year: i32,
@@ -1872,6 +1875,65 @@ impl MailApp {
         }
     }
 
+    /// "Drucken / PDF" for the open mail: print view → PDF in Downloads (or the browser).
+    fn print_selected(&mut self) {
+        if self.print_job.is_some() {
+            self.set_status("PDF wird bereits erstellt…");
+            return;
+        }
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let attachments = msg
+            .attachments
+            .iter()
+            .map(|a| a.filename.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let html = vexel_mail_core::rich_html::print_view_html(
+            &msg.subject,
+            &[
+                ("Von", msg.sender_display()),
+                ("An", msg.recipients.join(", ")),
+                ("Datum", msg.formatted_datetime()),
+                ("Anhänge", attachments),
+            ],
+            msg.body_html.as_deref(),
+            &msg.body_text,
+        );
+        let path = match write_private_preview(&html) {
+            Ok(p) => p,
+            Err(err) => {
+                self.set_status(format!("Druckansicht fehlgeschlagen: {err}"));
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        let subject = msg.subject.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(print::run_print_job(path, subject));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.print_job = Some(rx);
+        self.set_status("Erstelle PDF…");
+    }
+
+    fn poll_print_job(&mut self) {
+        let Some(rx) = self.print_job.as_ref() else {
+            return;
+        };
+        let msg = match rx.try_recv() {
+            Ok(msg) => msg,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => "Drucken fehlgeschlagen".into(),
+        };
+        self.print_job = None;
+        self.set_status(msg);
+    }
+
     fn poll_save_job(&mut self) {
         let Some(rx) = self.save_job.as_ref() else {
             return;
@@ -2774,6 +2836,7 @@ impl MailApp {
                     self.move_selected_to_role(FolderRole::Spam);
                 }
             }
+            UiHit::PrintBtn => self.print_selected(),
             UiHit::Undo => self.undo_last(),
             UiHit::ClearSelection => self.clear_multi_selection(),
             UiHit::ToastBody => {}
@@ -3966,6 +4029,7 @@ impl MailApp {
                 match keysym {
                     Keysym::a | Keysym::A => self.select_all_listed(),
                     Keysym::z | Keysym::Z => self.undo_last(),
+                    Keysym::p | Keysym::P => self.print_selected(),
                     _ => {}
                 }
             }
@@ -4626,6 +4690,7 @@ fn main() {
         attach_picker: None,
         attach_picker_inline: false,
         save_job: None,
+        print_job: None,
         reminder_default: cfg.reminder_minutes,
         next_reminder_check: Instant::now(),
         events: Vec::new(),
@@ -4718,6 +4783,7 @@ fn main() {
         app.autosave_compose();
         app.poll_attachment_picker();
         app.poll_save_job();
+        app.poll_print_job();
         app.check_reminders();
         app.tick_outbox();
         while let Some(rk) = app.key_repeater.poll() {
