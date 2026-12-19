@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use vexel_mail_core::i18n::{t, tf};
+
 use crate::save::{downloads_dir, safe_name, unique_path};
 use crate::worker::spawn_detached;
 
@@ -18,7 +20,7 @@ pub fn run_print_job(html_path: PathBuf, subject: String) -> String {
     let stem = safe_name(subject.trim());
     let stem: String = stem.chars().take(80).collect();
     let stem = if stem.trim().is_empty() {
-        "E-Mail".to_string()
+        t("mail.app.print.fallback_name")
     } else {
         stem
     };
@@ -27,14 +29,14 @@ pub fn run_print_job(html_path: PathBuf, subject: String) -> String {
         Some(tool) => {
             spawn_detached(Command::new("xdg-open").arg(&pdf));
             tracing::info!(%tool, pdf = %pdf.display(), "mail printed to PDF");
-            format!(
-                "PDF gespeichert: {} – zum Drucken im Viewer Strg+P",
-                pdf.display()
+            tf(
+                "mail.app.print.pdf_saved",
+                &[("path", &pdf.display().to_string())],
             )
         }
         None => {
             spawn_detached(Command::new("xdg-open").arg(&html_path));
-            "Druckansicht im Browser geöffnet – Strg+P (auch „Als PDF speichern“)".into()
+            t("mail.app.print.browser_opened")
         }
     }
 }

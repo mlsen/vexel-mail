@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use clap::{Parser, Subcommand};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -43,6 +43,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use vexel_mail_core::i18n::{format_time, t, tf, tn, tnf};
 use vexel_mail_core::store::DEFAULT_LIST_LIMIT;
 use vexel_mail_core::{
     delete_token_bundle, fetch_profile, guess_imap_smtp_hosts, login_pkce_loopback,
@@ -151,6 +152,14 @@ enum DesktopCommand {
 }
 
 const EMBEDDED_SVG_ICON: &str = include_str!("../../../assets/vexel-mail.svg");
+/// The shipped desktop entry (English with `[de]` variants), run as `vexel-mail %u`.
+const DESKTOP_ENTRY_TEMPLATE: &str = include_str!("../../../assets/vexel-mail.desktop");
+const DESKTOP_ENTRY_EXEC: &str = "Exec=vexel-mail %u";
+
+/// The desktop entry for `desktop install`, starting `exec` (already quoted for `Exec=`).
+fn desktop_entry(exec: &str) -> String {
+    DESKTOP_ENTRY_TEMPLATE.replace(DESKTOP_ENTRY_EXEC, &format!("Exec={exec} %u"))
+}
 
 fn run_desktop_cli(action: DesktopCommand) -> i32 {
     match action {
@@ -158,7 +167,7 @@ fn run_desktop_cli(action: DesktopCommand) -> i32 {
             let home = match std::env::var("HOME") {
                 Ok(h) if !h.is_empty() => PathBuf::from(h),
                 _ => {
-                    eprintln!("HOME ist nicht gesetzt.");
+                    eprintln!("{}", t("mail.app.cli.home_unset"));
                     return 1;
                 }
             };
@@ -172,27 +181,55 @@ fn run_desktop_cli(action: DesktopCommand) -> i32 {
             let app_dir = home.join(".local/share/applications");
             let icon_dir = home.join(".local/share/icons/hicolor/scalable/apps");
             if let Err(err) = std::fs::create_dir_all(&app_dir) {
-                eprintln!("Konnte {} nicht anlegen: {err}", app_dir.display());
+                eprintln!(
+                    "{}",
+                    tf(
+                        "mail.app.cli.create_dir_failed",
+                        &[
+                            ("path", &app_dir.display().to_string()),
+                            ("err", &err.to_string())
+                        ]
+                    )
+                );
                 return 1;
             }
             if let Err(err) = std::fs::create_dir_all(&icon_dir) {
-                eprintln!("Konnte {} nicht anlegen: {err}", icon_dir.display());
+                eprintln!(
+                    "{}",
+                    tf(
+                        "mail.app.cli.create_dir_failed",
+                        &[
+                            ("path", &icon_dir.display().to_string()),
+                            ("err", &err.to_string())
+                        ]
+                    )
+                );
                 return 1;
             }
 
             let icon_path = icon_dir.join("vexel-mail.svg");
             if let Err(err) = std::fs::write(&icon_path, EMBEDDED_SVG_ICON) {
-                eprintln!("Icon konnte nicht geschrieben werden: {err}");
+                eprintln!(
+                    "{}",
+                    tf(
+                        "mail.app.cli.icon_write_failed",
+                        &[("err", &err.to_string())]
+                    )
+                );
                 return 1;
             }
 
             let exec = desktop_exec_quote(&exe_path);
-            let desktop_content = format!(
-                "[Desktop Entry]\nType=Application\nName=VEXEL Mail\nGenericName=E-Mail, Kalender & Kontakte\nComment=Schlanker nativer Wayland E-Mail-Client (IMAP, Exchange 365)\nExec={exec} %u\nIcon=vexel-mail\nTerminal=false\nCategories=Network;Email;Office;Calendar;ContactManagement;\nMimeType=x-scheme-handler/mailto;\nStartupWMClass=vexel-mail\nKeywords=mail;email;imap;exchange;m365;calendar;contacts;vexel;\n"
-            );
+            let desktop_content = desktop_entry(&exec);
             let desktop_path = app_dir.join("vexel-mail.desktop");
             if let Err(err) = std::fs::write(&desktop_path, desktop_content) {
-                eprintln!(".desktop Datei konnte nicht geschrieben werden: {err}");
+                eprintln!(
+                    "{}",
+                    tf(
+                        "mail.app.cli.desktop_write_failed",
+                        &[("err", &err.to_string())]
+                    )
+                );
                 return 1;
             }
 
@@ -201,15 +238,13 @@ fn run_desktop_cli(action: DesktopCommand) -> i32 {
                 .status()
                 .is_ok_and(|st| st.success());
             if !mime_ok {
-                eprintln!(
-                    "Hinweis: xdg-mime fehlt oder schlug fehl – mailto:-Links öffnen evtl. nicht VEXEL Mail."
-                );
+                eprintln!("{}", t("mail.app.cli.xdg_mime_hint"));
             }
             let _ = Command::new("update-desktop-database")
                 .arg(&app_dir)
                 .status();
 
-            println!("Desktop-Integration installiert:");
+            println!("{}", t("mail.app.cli.desktop_installed"));
             println!("  .desktop : {}", desktop_path.display());
             println!("  Icon     : {}", icon_path.display());
             println!("  Exec     : {exe_path} %u");
@@ -314,7 +349,7 @@ fn run_account_cli(action: AccountCommand) -> i32 {
     let mut cfg = match AppConfig::load_for_update() {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("Fehler: {err}");
+            eprintln!("{}", tf("mail.app.cli.error", &[("err", &err.to_string())]));
             return 1;
         }
     };
@@ -323,11 +358,9 @@ fn run_account_cli(action: AccountCommand) -> i32 {
     match action {
         AccountCommand::List => {
             if cfg.accounts.is_empty() {
-                println!(
-                    "Keine Konten konfiguriert ({}).",
-                    AppConfig::default_config_path().display()
-                );
-                println!("Tipp: vexel-mail account add --email name@mailbox.org");
+                let path = AppConfig::default_config_path().display().to_string();
+                println!("{}", tf("mail.app.cli.no_accounts", &[("path", &path)]));
+                println!("{}", t("mail.app.cli.tip_add"));
                 return 0;
             }
             for acc in &cfg.accounts {
@@ -358,7 +391,7 @@ fn run_account_cli(action: AccountCommand) -> i32 {
 
         AccountCommand::Test { id } => {
             let Some(acc) = cfg.accounts.iter().find(|a| a.id == id) else {
-                eprintln!("Konto '{id}' nicht gefunden.");
+                eprintln!("{}", tf("mail.app.cli.account_not_found", &[("id", &id)]));
                 return 1;
             };
             let result = match acc.protocol {
@@ -369,7 +402,7 @@ fn run_account_cli(action: AccountCommand) -> i32 {
                     GraphBackend::from_config(acc, &secrets).and_then(|b| b.test_connection())
                 }
                 ProtocolKind::ExchangeOnPrem => {
-                    eprintln!("On-Premises Exchange (EWS) ist noch nicht implementiert.");
+                    eprintln!("{}", t("mail.app.cli.ews_not_implemented"));
                     return 1;
                 }
             };
@@ -379,7 +412,10 @@ fn run_account_cli(action: AccountCommand) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("FEHLER: {err}");
+                    eprintln!(
+                        "{}",
+                        tf("mail.app.cli.test_error", &[("err", &err.to_string())])
+                    );
                     1
                 }
             }
@@ -387,11 +423,17 @@ fn run_account_cli(action: AccountCommand) -> i32 {
 
         AccountCommand::Remove { id } => {
             if !cfg.remove_account_config(&id) {
-                eprintln!("Konto '{id}' nicht gefunden.");
+                eprintln!("{}", tf("mail.app.cli.account_not_found", &[("id", &id)]));
                 return 1;
             }
             if let Err(err) = cfg.save_default() {
-                eprintln!("Config konnte nicht gespeichert werden: {err}");
+                eprintln!(
+                    "{}",
+                    tf(
+                        "mail.app.cli.config_save_failed",
+                        &[("err", &err.to_string())]
+                    )
+                );
                 return 1;
             }
             secrets.delete_password(&id);
@@ -399,7 +441,7 @@ fn run_account_cli(action: AccountCommand) -> i32 {
             if let Ok(store) = MailStore::open(&cfg.resolved_db_path()) {
                 let _ = store.remove_account(&id);
             }
-            println!("Konto '{id}' entfernt.");
+            println!("{}", tf("mail.app.cli.account_removed", &[("id", &id)]));
             0
         }
 
@@ -412,28 +454,52 @@ fn run_account_cli(action: AccountCommand) -> i32 {
         } => {
             let stop = AtomicBool::new(false);
             let bundle = if device_code {
-                println!("Starte Microsoft Device-Code Login (Tenant: {tenant_id})...");
+                println!(
+                    "{}",
+                    tf(
+                        "mail.app.cli.device_code_starting",
+                        &[("tenant", &tenant_id)]
+                    )
+                );
                 let prompt = match start_device_code(&tenant_id, &client_id) {
                     Ok(p) => p,
                     Err(err) => {
-                        eprintln!("Device-Code Start fehlgeschlagen: {err}");
+                        eprintln!(
+                            "{}",
+                            tf(
+                                "mail.app.cli.device_code_start_failed",
+                                &[("err", &err.to_string())]
+                            )
+                        );
                         return 1;
                     }
                 };
                 println!("\n  URL : {}", prompt.verification_uri);
                 println!("  Code: {}\n", prompt.user_code);
-                println!("Warte auf Bestätigung im Browser...");
+                println!("{}", t("mail.app.cli.waiting_for_browser"));
                 match poll_device_code(&tenant_id, &client_id, &prompt, &stop) {
                     Ok(b) => b,
                     Err(err) => {
-                        eprintln!("Device-Code Anmeldung fehlgeschlagen: {err}");
+                        eprintln!(
+                            "{}",
+                            tf(
+                                "mail.app.cli.device_code_failed",
+                                &[("err", &err.to_string())]
+                            )
+                        );
                         return 1;
                     }
                 }
             } else {
-                println!("Starte Microsoft OAuth2 PKCE Login (Tenant: {tenant_id})...");
+                println!(
+                    "{}",
+                    tf("mail.app.cli.pkce_starting", &[("tenant", &tenant_id)])
+                );
                 match login_pkce_loopback(&tenant_id, &client_id, &stop, |auth_url| {
-                    println!("Öffne im Browser:\n  {auth_url}\n");
+                    println!(
+                        "{}",
+                        tf("mail.app.cli.open_in_browser", &[("url", auth_url)])
+                    );
                     let _ = Command::new("xdg-open")
                         .arg(auth_url)
                         .stdin(Stdio::null())
@@ -443,7 +509,10 @@ fn run_account_cli(action: AccountCommand) -> i32 {
                 }) {
                     Ok(b) => b,
                     Err(err) => {
-                        eprintln!("PKCE Anmeldung fehlgeschlagen: {err}");
+                        eprintln!(
+                            "{}",
+                            tf("mail.app.cli.pkce_failed", &[("err", &err.to_string())])
+                        );
                         return 1;
                     }
                 }
@@ -452,7 +521,10 @@ fn run_account_cli(action: AccountCommand) -> i32 {
             let profile = match fetch_profile(&bundle.access_token) {
                 Ok(p) => p,
                 Err(err) => {
-                    eprintln!("Microsoft Graph Profilabfrage fehlgeschlagen: {err}");
+                    eprintln!(
+                        "{}",
+                        tf("mail.app.cli.profile_failed", &[("err", &err.to_string())])
+                    );
                     return 1;
                 }
             };
@@ -469,22 +541,29 @@ fn run_account_cli(action: AccountCommand) -> i32 {
 
             match save_token_bundle(&secrets, &acc_id, &bundle) {
                 Ok(SecretStorageKind::SecretService) => {
-                    println!("OAuth2-Tokens im System-Keyring (Secret Service) gespeichert.");
+                    println!("{}", t("mail.app.cli.tokens_keyring"));
                 }
                 Ok(SecretStorageKind::LocalProtectedFile) => {
-                    println!(
-                        "OAuth2-Tokens in ~/.config/vexel-mail/secrets.toml (0600) gespeichert."
-                    );
+                    println!("{}", t("mail.app.cli.tokens_file"));
                 }
                 Err(err) => {
-                    eprintln!("OAuth2-Tokens konnten nicht gespeichert werden: {err}");
+                    eprintln!(
+                        "{}",
+                        tf("mail.app.cli.tokens_failed", &[("err", &err.to_string())])
+                    );
                     return 1;
                 }
             }
 
             cfg.upsert_account_config(acc_cfg.clone());
             if let Err(err) = cfg.save_default() {
-                eprintln!("Config konnte nicht gespeichert werden: {err}");
+                eprintln!(
+                    "{}",
+                    tf(
+                        "mail.app.cli.config_save_failed",
+                        &[("err", &err.to_string())]
+                    )
+                );
                 return 1;
             }
             if let Ok(store) = MailStore::open(&cfg.resolved_db_path()) {
@@ -492,11 +571,13 @@ fn run_account_cli(action: AccountCommand) -> i32 {
                 let _ = store.upsert_account(&acc_cfg.to_account());
             }
 
+            let path = AppConfig::default_config_path().display().to_string();
             println!(
-                "Exchange 365 Konto '{}' ({}) gespeichert in {}.",
-                acc_id,
-                email,
-                AppConfig::default_config_path().display()
+                "{}",
+                tf(
+                    "mail.app.cli.m365_saved",
+                    &[("id", &acc_id), ("email", &email), ("path", &path)]
+                )
             );
             0
         }
@@ -540,16 +621,25 @@ fn run_account_cli(action: AccountCommand) -> i32 {
                 match secrets.resolve_password(&acc_id, password_cmd.as_deref()) {
                     Ok(pw) => pw,
                     Err(err) => {
-                        eprintln!("password_cmd fehlgeschlagen: {err}");
+                        eprintln!(
+                            "{}",
+                            tf(
+                                "mail.app.cli.password_cmd_failed",
+                                &[("err", &err.to_string())]
+                            )
+                        );
                         return 1;
                     }
                 }
             } else {
-                print!("Passwort / App-Passwort für {email}: ");
+                print!(
+                    "{}",
+                    tf("mail.app.cli.password_prompt", &[("email", &email)])
+                );
                 let _ = io::stdout().flush();
                 let mut line = String::new();
                 if io::stdin().read_line(&mut line).is_err() {
-                    eprintln!("Konnte Passwort nicht lesen.");
+                    eprintln!("{}", t("mail.app.cli.password_read_failed"));
                     return 1;
                 }
                 line.trim_end_matches(['\r', '\n']).to_string()
@@ -557,15 +647,26 @@ fn run_account_cli(action: AccountCommand) -> i32 {
 
             if !skip_test {
                 println!(
-                    "Teste IMAP-Verbindung zu {}:{} ...",
-                    acc_cfg.imap_host.as_deref().unwrap_or(""),
-                    acc_cfg.effective_imap_port()
+                    "{}",
+                    tf(
+                        "mail.app.cli.testing_imap",
+                        &[
+                            ("host", acc_cfg.imap_host.as_deref().unwrap_or("")),
+                            ("port", &acc_cfg.effective_imap_port().to_string())
+                        ]
+                    )
                 );
                 let backend = ImapBackend::with_password(acc_cfg.clone(), password.clone());
                 match backend.test_connection() {
                     Ok(msg) => println!("OK: {msg}"),
                     Err(err) => {
-                        eprintln!("Verbindung fehlgeschlagen: {err}");
+                        eprintln!(
+                            "{}",
+                            tf(
+                                "mail.app.cli.connection_failed",
+                                &[("err", &err.to_string())]
+                            )
+                        );
                         return 1;
                     }
                 }
@@ -574,15 +675,19 @@ fn run_account_cli(action: AccountCommand) -> i32 {
             if password_cmd.is_none() {
                 match secrets.store_password(&acc_id, &password) {
                     Ok(SecretStorageKind::SecretService) => {
-                        println!("Passwort im System-Keyring (Secret Service) gespeichert.");
+                        println!("{}", t("mail.app.cli.password_keyring"));
                     }
                     Ok(SecretStorageKind::LocalProtectedFile) => {
-                        println!(
-                            "Passwort in ~/.config/vexel-mail/secrets.toml (0600) gespeichert."
-                        );
+                        println!("{}", t("mail.app.cli.password_file"));
                     }
                     Err(err) => {
-                        eprintln!("Passwort konnte nicht gespeichert werden: {err}");
+                        eprintln!(
+                            "{}",
+                            tf(
+                                "mail.app.cli.password_save_failed",
+                                &[("err", &err.to_string())]
+                            )
+                        );
                         return 1;
                     }
                 }
@@ -590,7 +695,13 @@ fn run_account_cli(action: AccountCommand) -> i32 {
 
             cfg.upsert_account_config(acc_cfg.clone());
             if let Err(err) = cfg.save_default() {
-                eprintln!("Config konnte nicht gespeichert werden: {err}");
+                eprintln!(
+                    "{}",
+                    tf(
+                        "mail.app.cli.config_save_failed",
+                        &[("err", &err.to_string())]
+                    )
+                );
                 return 1;
             }
             if let Ok(store) = MailStore::open(&cfg.resolved_db_path()) {
@@ -598,11 +709,13 @@ fn run_account_cli(action: AccountCommand) -> i32 {
                 let _ = store.upsert_account(&acc_cfg.to_account());
             }
 
+            let path = AppConfig::default_config_path().display().to_string();
             println!(
-                "Konto '{}' ({}) gespeichert in {}.",
-                acc_id,
-                email,
-                AppConfig::default_config_path().display()
+                "{}",
+                tf(
+                    "mail.app.cli.account_saved",
+                    &[("id", &acc_id), ("email", &email), ("path", &path)]
+                )
             );
             0
         }
@@ -948,20 +1061,19 @@ impl MailApp {
                     end = Some(b);
                 }
                 (Some(_), Some(_)) => {
-                    ar.error_msg = Some("Das Ende muss nach dem Beginn liegen.".into());
+                    ar.error_msg = Some(t("mail.app.auto_reply.end_before_start"));
                     self.dirty = true;
                     return;
                 }
                 _ => {
-                    ar.error_msg =
-                        Some("Beginn und Ende bitte als TT.MM.JJJJ HH:MM angeben.".into());
+                    ar.error_msg = Some(t("mail.app.auto_reply.dates_format"));
                     self.dirty = true;
                     return;
                 }
             }
         }
         if ar.status != AutoReplyStatus::Disabled && internal.is_empty() {
-            ar.error_msg = Some("Bitte einen Antworttext eingeben.".into());
+            ar.error_msg = Some(t("mail.app.auto_reply.text_missing"));
             self.focus = FocusTarget::AutoReplyInternal;
             self.dirty = true;
             return;
@@ -985,7 +1097,7 @@ impl MailApp {
             account_id,
             settings,
         });
-        self.set_status("Abwesenheitsnotiz wird gespeichert…");
+        self.set_status(t("mail.app.auto_reply.saving"));
     }
 
     fn open_folder_modal(&mut self) {
@@ -1008,7 +1120,7 @@ impl MailApp {
                     .map(|a| a.id.clone())
             });
         let Some(account_id) = account_id else {
-            self.set_status("Kein IMAP- oder Microsoft-365-Konto eingerichtet");
+            self.set_status(t("mail.app.folder.no_remote_account"));
             return;
         };
         self.folder_modal.account_id = account_id;
@@ -1023,7 +1135,7 @@ impl MailApp {
     fn submit_folder_modal(&mut self) {
         let name = self.folder_modal.name.text().trim().to_string();
         if name.is_empty() {
-            self.folder_modal.error_msg = Some("Bitte einen Ordnernamen eingeben.".into());
+            self.folder_modal.error_msg = Some(t("mail.app.folder.name_missing"));
             self.focus = FocusTarget::FolderName;
             self.dirty = true;
             return;
@@ -1037,7 +1149,8 @@ impl MailApp {
                 && renaming.as_deref() != Some(f.id.as_str())
         });
         if taken {
-            self.folder_modal.error_msg = Some(format!("„{name}“ gibt es in diesem Konto schon."));
+            self.folder_modal.error_msg =
+                Some(tf("mail.app.folder.name_taken", &[("name", &name)]));
             self.dirty = true;
             return;
         }
@@ -1047,12 +1160,12 @@ impl MailApp {
                     folder_id,
                     new_name: name,
                 });
-                self.set_status("Ordner wird umbenannt…");
+                self.set_status(t("mail.app.folder.renaming"));
             }
             None => {
                 self.worker
                     .send(WorkerCmd::CreateFolder { account_id, name });
-                self.set_status("Ordner wird angelegt…");
+                self.set_status(t("mail.app.folder.creating"));
             }
         }
         self.folder_modal.renaming = None;
@@ -1068,7 +1181,7 @@ impl MailApp {
             true
         } else {
             self.armed_delete = Some(hit);
-            self.set_status("Zum Bestätigen erneut klicken");
+            self.set_status(t("mail.app.status.confirm_click_again"));
             false
         }
     }
@@ -1164,7 +1277,7 @@ impl MailApp {
         let draft = self.compose_to_draft();
         if draft.has_content() && !draft.account_id.is_empty() && !self.compose.is_unchanged() {
             self.worker.send(WorkerCmd::SaveDraft(draft));
-            self.set_status("Entwurf wird gespeichert…");
+            self.set_status(t("mail.app.compose.draft_saving"));
         }
         self.close_compose();
     }
@@ -1261,7 +1374,8 @@ impl MailApp {
             draft_id: Some(msg.id.clone()),
         };
         self.compose.restore_draft(&draft, account.as_ref());
-        if draft.subject == "(Kein Betreff)" {
+        // The placeholder the cache stores for a mail without subject (German or English).
+        if matches!(draft.subject.as_str(), "(Kein Betreff)" | "(No subject)") {
             self.compose.subject.clear();
         }
         self.focus = if draft.to.is_empty() {
@@ -1315,7 +1429,8 @@ impl MailApp {
                 }
                 WorkerEvent::SyncFinished { summary, fetched } => {
                     self.syncing = false;
-                    self.last_sync = Some(Local::now().format("%H:%M").to_string());
+                    let now = Local::now();
+                    self.last_sync = Some(format_time(now.hour(), now.minute()));
                     self.reload_from_store();
                     if !self.outbox.is_empty() {
                         // A sync got through, so the connection is back: don't wait for the
@@ -1328,12 +1443,12 @@ impl MailApp {
                     }
                     self.set_status(summary);
                     if fetched > 0 && self.notify_new_mail {
-                        let body = if fetched == 1 {
-                            "1 neue E-Mail eingegangen".to_string()
-                        } else {
-                            format!("{fetched} neue E-Mails eingegangen")
-                        };
-                        send_desktop_notification("VEXEL Mail", "Neue Nachrichten", &body);
+                        let body = tn("mail.app.notify.new_mail", fetched);
+                        send_desktop_notification(
+                            &t("mail.common.app_name"),
+                            &t("mail.app.notify.new_mail_title"),
+                            &body,
+                        );
                     }
                 }
                 WorkerEvent::MailSent(msg) => {
@@ -1346,7 +1461,10 @@ impl MailApp {
                     // Reopened by `restore_failed_draft` as soon as compose is free (the user
                     // may already be writing another mail, which must not be clobbered).
                     self.failed_drafts.push_back(draft);
-                    self.set_status(format!("{error} – Entwurf wird wieder geöffnet"));
+                    self.set_status(tf(
+                        "mail.app.compose.send_failed_reopen",
+                        &[("error", &error)],
+                    ));
                 }
                 WorkerEvent::Info(msg) => {
                     self.syncing = false;
@@ -1357,9 +1475,12 @@ impl MailApp {
                         let _ = write_clipboard_text(c);
                     }
                     let status = if let Some(ref c) = code {
-                        format!("Code {c} kopiert — {url} öffnen und bestätigen")
+                        tf(
+                            "mail.app.account.m365_code_copied",
+                            &[("code", c), ("url", &url)],
+                        )
                     } else {
-                        format!("Microsoft Anmeldung im Browser geöffnet ({url})")
+                        tf("mail.app.account.m365_browser_opened", &[("url", &url)])
                     };
                     self.account_modal.m365_prompt = Some(M365AuthUiPrompt { url, code });
                     self.account_modal.error_msg = None;
@@ -1405,7 +1526,7 @@ impl MailApp {
                     self.reset_selection();
                     self.reload_from_store();
                     self.ensure_settings_account();
-                    self.set_status(format!("Konto „{name}“ entfernt"));
+                    self.set_status(tf("mail.app.status.account_removed", &[("name", &name)]));
                 }
                 WorkerEvent::AutoReplyLoaded {
                     account_id,
@@ -1439,7 +1560,7 @@ impl MailApp {
                         self.account_modal.m365_prompt = None;
                         self.account_modal.busy = false;
                         let msg = explain_error(&err, &self.account_modal);
-                        if msg.contains("Serveradressen") {
+                        if points_at_server_addresses(&err) {
                             self.account_modal.advanced = true;
                         }
                         self.account_modal.error_msg = Some(msg);
@@ -1479,7 +1600,7 @@ impl MailApp {
 
     fn open_encrypted(&mut self) {
         if self.decrypt_job.is_some() {
-            self.set_status("Entschlüsselung läuft bereits…");
+            self.set_status(t("mail.app.decrypt.running"));
             return;
         }
         let Some(msg) = self.selected_message().cloned() else {
@@ -1497,7 +1618,7 @@ impl MailApp {
             }
         });
         self.decrypt_job = Some(rx);
-        self.set_status("Entschlüssele… (ggf. Passphrase im GnuPG-Dialog eingeben)");
+        self.set_status(t("mail.app.decrypt.started"));
     }
 
     fn poll_decrypt_job(&mut self) {
@@ -1507,9 +1628,7 @@ impl MailApp {
         let res = match rx.try_recv() {
             Ok(r) => r,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err("Entschlüsseln fehlgeschlagen".into())
-            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(t("mail.app.decrypt.failed")),
         };
         self.decrypt_job = None;
         match res {
@@ -1525,7 +1644,7 @@ impl MailApp {
                     self.selected_message = self.load_full(&id);
                     self.reader_scroll = 0.0;
                 }
-                self.set_status(format!("{summary} – Klartext nur im Arbeitsspeicher"));
+                self.set_status(tf("mail.app.decrypt.done", &[("summary", &summary)]));
             }
             Err(err) => self.set_status(err),
         }
@@ -1705,7 +1824,7 @@ impl MailApp {
         let folder_ids = self.server_folder_ids_for_selection();
         self.reload_from_store();
         if folder_ids.is_empty() {
-            self.set_status("Kein Server-Ordner für diese Ansicht");
+            self.set_status(t("mail.app.status.no_server_folder"));
             return;
         }
         self.syncing = true;
@@ -1715,7 +1834,7 @@ impl MailApp {
     fn search_on_server(&mut self) {
         let query = self.search_input.text().trim().to_string();
         if query.chars().count() < 2 {
-            self.set_status("Für die Serversuche mindestens 2 Zeichen eingeben");
+            self.set_status(t("mail.app.status.search_too_short"));
             return;
         }
         self.syncing = true;
@@ -1743,18 +1862,21 @@ impl MailApp {
         self.quick_reply_input.clear();
         self.focus = FocusTarget::None;
         self.syncing = true;
-        self.set_status(format!("Sende Antwort an {}...", msg.sender_name));
+        self.set_status(tf(
+            "mail.app.compose.sending_reply",
+            &[("name", &msg.sender_name)],
+        ));
         self.worker.send(WorkerCmd::SendDraft(draft));
     }
 
     fn send_compose(&mut self) {
         if self.compose.account_id.is_empty() {
-            self.set_status("Kein Absenderkonto – bitte zuerst unter „Konten“ eines hinzufügen");
+            self.set_status(t("mail.app.compose.no_sender_account"));
             return;
         }
         let draft = self.compose_to_draft();
         if draft.to.is_empty() {
-            self.set_status("Bitte mindestens einen Empfänger angeben");
+            self.set_status(t("mail.app.compose.no_recipient"));
             self.focus = FocusTarget::ComposeTo;
             return;
         }
@@ -1768,14 +1890,14 @@ impl MailApp {
                 .iter()
                 .find(|r| !vexel_mail_core::model::is_plausible_recipient(r))
             {
-                self.set_status(format!("„{bad}“ ist keine gültige E-Mail-Adresse"));
+                self.set_status(tf("mail.app.compose.invalid_address", &[("address", bad)]));
                 self.focus = field;
                 return;
             }
         }
         self.close_compose();
         self.syncing = true;
-        self.set_status("Sende Nachricht...");
+        self.set_status(t("mail.app.compose.sending"));
         self.worker.send(WorkerCmd::SendDraft(draft));
     }
 
@@ -1797,13 +1919,13 @@ impl MailApp {
             .is_some_and(|(local, d)| !local.is_empty() && d.contains('.'));
         if !domain_ok {
             return self.wizard_error(
-                "Das sieht nicht nach einer E-Mail-Adresse aus.",
+                &t("mail.app.account.not_an_address"),
                 FocusTarget::AccountEmail,
             );
         }
         if m.name.text().trim().is_empty() {
             return self.wizard_error(
-                "Gib deinen Namen ein: so sehen dich Empfänger.",
+                &t("mail.app.account.name_missing"),
                 FocusTarget::AccountName,
             );
         }
@@ -1891,7 +2013,7 @@ impl MailApp {
                 Some(slot) => self.account_colors.insert(out.id.clone(), slot),
                 None => self.account_colors.remove(&out.id),
             };
-            self.set_status(format!("„{}“ ist eingerichtet", out.name));
+            self.set_status(tf("mail.app.account.ready", &[("name", &out.name)]));
             self.worker.send(WorkerCmd::SaveAccountSettings {
                 account_id: out.id,
                 name: out.name,
@@ -1932,7 +2054,7 @@ impl MailApp {
         let password = self.account_modal.password.text().to_string();
         if password.is_empty() {
             return self.wizard_error(
-                "Gib dein Passwort oder App-Passwort ein.",
+                &t("mail.app.account.password_missing"),
                 FocusTarget::AccountPassword,
             );
         }
@@ -1963,7 +2085,7 @@ impl MailApp {
         acc_cfg.sender_name = (!me.is_empty()).then(|| me.to_string());
         self.account_modal.busy = true;
         self.syncing = true;
-        self.set_status("Teste IMAP-Verbindung...");
+        self.set_status(t("mail.app.account.testing_imap"));
         self.worker.send(WorkerCmd::AddImapAccount {
             cfg: acc_cfg,
             password,
@@ -1985,7 +2107,7 @@ impl MailApp {
         let Some(client_id) = client_id else {
             self.account_modal.advanced = true;
             return self.wizard_error(
-                "Trag die Client-ID der App-Registrierung deiner Organisation ein.",
+                &t("mail.app.account.client_id_missing"),
                 FocusTarget::AccountM365ClientId,
             );
         };
@@ -1999,13 +2121,13 @@ impl MailApp {
         self.account_modal.busy = true;
         self.syncing = true;
         if device_code {
-            self.set_status("Fordere Microsoft Device-Code an...");
+            self.set_status(t("mail.app.account.requesting_device_code"));
             self.worker.send(WorkerCmd::StartM365DeviceCodeLogin {
                 tenant_id,
                 client_id,
             });
         } else {
-            self.set_status("Starte Microsoft Browser-Login (PKCE)...");
+            self.set_status(t("mail.app.account.starting_pkce"));
             self.worker.send(WorkerCmd::StartM365PkceLogin {
                 tenant_id,
                 client_id,
@@ -2195,9 +2317,7 @@ impl MailApp {
         self.inherit_encryption(&msg);
         let missing = msg.attachments.len() - self.compose.attachments.len();
         if missing > 0 {
-            self.set_status(format!(
-                "{missing} Anhang/Anhänge nicht lokal verfügbar – werden nicht weitergeleitet"
-            ));
+            self.set_status(tn("mail.app.compose.forward_missing", missing));
         }
         self.focus = FocusTarget::ComposeTo;
         self.compose.mark_pristine();
@@ -2295,15 +2415,17 @@ impl MailApp {
             (!v.is_empty()).then_some(v)
         };
         let Some(name) = opt(&form.name) else {
-            return self
-                .account_form_error("Gib dem Konto einen Namen.", FocusTarget::AccountManageName);
+            return self.account_form_error(
+                t("mail.app.account.label_missing"),
+                FocusTarget::AccountManageName,
+            );
         };
         // Same as the account name: not stored, so it keeps following the name.
         let sender_name = opt(&form.sender).filter(|n| *n != name);
         let reply_to = opt(&form.reply_to);
         if reply_to.as_deref().is_some_and(|r| !r.contains('@')) {
             return self.account_form_error(
-                "„Antworten gehen an“ muss eine E-Mail-Adresse sein.",
+                t("mail.app.account.reply_to_invalid"),
                 FocusTarget::AccountManageReplyTo,
             );
         }
@@ -2324,7 +2446,7 @@ impl MailApp {
             (&carddav_url, FocusTarget::AccountManageCardDav),
         ] {
             if url.as_deref().is_some_and(|u| !u.starts_with("https://")) {
-                return self.account_form_error("DAV-Adressen müssen mit https:// beginnen.", ft);
+                return self.account_form_error(t("mail.app.account.dav_https"), ft);
             }
         }
         let color = form.color;
@@ -2379,7 +2501,8 @@ impl MailApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(run_native_file_picker("HTML-Signatur wählen", false));
+            let title = t("mail.app.picker.signature_title");
+            let _ = tx.send(run_native_file_picker(&title, false));
             if let Some(w) = waker {
                 w.wake();
             }
@@ -2411,8 +2534,7 @@ impl MailApp {
             }
             PickerResult::Cancelled => {}
             PickerResult::Unavailable => {
-                self.settings.form.error =
-                    Some("Keine Dateiauswahl gefunden (zenity oder kdialog)".into())
+                self.settings.form.error = Some(t("mail.app.picker.none_found"))
             }
         }
         self.dirty = true;
@@ -2439,7 +2561,7 @@ impl MailApp {
         }
         if form_page && ctrl && matches!(keysym, Keysym::s | Keysym::S) {
             if self.save_manage_account() {
-                self.set_status("Kontoeinstellungen gespeichert");
+                self.set_status(t("mail.app.status.account_settings_saved"));
             }
             return;
         }
@@ -2495,7 +2617,7 @@ impl MailApp {
                     Some(i) if i + 1 < order.len() => self.focus = order[i + 1],
                     _ => {
                         if self.save_manage_account() {
-                            self.set_status("Kontoeinstellungen gespeichert");
+                            self.set_status(t("mail.app.status.account_settings_saved"));
                         }
                     }
                 }
@@ -2517,7 +2639,7 @@ impl MailApp {
             return;
         }
         if self.attach_picker.is_some() {
-            self.set_status("Dateiauswahl ist bereits geöffnet");
+            self.set_status(t("mail.app.picker.already_open"));
             return;
         }
         // The native picker (zenity/kdialog) runs on its own thread: `.output()` on the UI thread
@@ -2525,19 +2647,20 @@ impl MailApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(run_native_file_picker("Anhang auswählen", true));
+            let title = t("mail.app.picker.attachment_title");
+            let _ = tx.send(run_native_file_picker(&title, true));
             if let Some(w) = waker {
                 w.wake();
             }
         });
         self.attach_picker = Some(rx);
-        self.set_status("Dateiauswahl geöffnet…");
+        self.set_status(t("mail.app.picker.opened"));
     }
 
     /// "Speichern unter" for one attachment of the open mail (`Some(index)`) or all of them.
     fn save_attachments(&mut self, which: Option<usize>) {
         if self.save_job.is_some() {
-            self.set_status("Ein Speichern-Dialog ist bereits geöffnet");
+            self.set_status(t("mail.app.save.dialog_open"));
             return;
         }
         let Some(msg) = self.selected_message() else {
@@ -2557,7 +2680,7 @@ impl MailApp {
             })
             .collect();
         if items.is_empty() {
-            self.set_status("Anhang ist (noch) nicht lokal verfügbar");
+            self.set_status(t("mail.app.save.not_local"));
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2569,7 +2692,7 @@ impl MailApp {
             }
         });
         self.save_job = Some(rx);
-        self.set_status("Speichern-Dialog geöffnet…");
+        self.set_status(t("mail.app.save.dialog_opened"));
     }
 
     /// Desktop notification when a calendar event's reminder is due. Each occurrence is
@@ -2631,7 +2754,7 @@ impl MailApp {
             }
             let _ = self.store.mark_reminder_fired(&ev.id, ev.start_at);
             let (summary, body) = reminder_text(&ev, utc_now);
-            send_desktop_notification("VEXEL Mail", &summary, &body);
+            send_desktop_notification(&t("mail.common.app_name"), &summary, &body);
             self.set_status(format!("🔔 {summary}"));
         }
     }
@@ -2639,7 +2762,7 @@ impl MailApp {
     /// "Drucken / PDF" for the open mail: print view → PDF in Downloads (or the browser).
     fn print_selected(&mut self) {
         if self.print_job.is_some() {
-            self.set_status("PDF wird bereits erstellt…");
+            self.set_status(t("mail.app.print.running"));
             return;
         }
         let Some(msg) = self.selected_message().cloned() else {
@@ -2654,10 +2777,10 @@ impl MailApp {
         let html = vexel_mail_core::rich_html::print_view_html(
             &msg.subject,
             &[
-                ("Von", msg.sender_display()),
-                ("An", msg.recipients.join(", ")),
-                ("Datum", msg.formatted_datetime()),
-                ("Anhänge", attachments),
+                (t("mail.app.print.from").as_str(), msg.sender_display()),
+                (t("mail.app.print.to").as_str(), msg.recipients.join(", ")),
+                (t("mail.app.print.date").as_str(), msg.formatted_datetime()),
+                (t("mail.app.print.attachments").as_str(), attachments),
             ],
             msg.body_html.as_deref(),
             &msg.body_text,
@@ -2665,7 +2788,10 @@ impl MailApp {
         let path = match write_private_preview(&html) {
             Ok(p) => p,
             Err(err) => {
-                self.set_status(format!("Druckansicht fehlgeschlagen: {err}"));
+                self.set_status(tf(
+                    "mail.app.print.view_failed",
+                    &[("err", &err.to_string())],
+                ));
                 return;
             }
         };
@@ -2679,7 +2805,7 @@ impl MailApp {
             }
         });
         self.print_job = Some(rx);
-        self.set_status("Erstelle PDF…");
+        self.set_status(t("mail.app.print.creating"));
     }
 
     fn tick_spell(&mut self) {
@@ -2715,7 +2841,7 @@ impl MailApp {
 
     fn spell_label(&self) -> String {
         match &self.spell {
-            _ if !self.spell_enabled => "ABC aus".into(),
+            _ if !self.spell_enabled => t("mail.app.spell.label_off"),
             Some(sp) if sp.failed.is_some() => "ABC –".into(),
             _ => format!("ABC {}", self.spell_lang.split('_').next().unwrap_or("")),
         }
@@ -2728,7 +2854,7 @@ impl MailApp {
         let msg = match rx.try_recv() {
             Ok(msg) => msg,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => "Drucken fehlgeschlagen".into(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => t("mail.app.print.failed"),
         };
         self.print_job = None;
         self.set_status(msg);
@@ -2741,9 +2867,7 @@ impl MailApp {
         let msg = match rx.try_recv() {
             Ok(msg) => msg,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                "Speichern fehlgeschlagen".to_string()
-            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => t("mail.app.save.failed"),
         };
         self.save_job = None;
         self.set_status(msg);
@@ -2782,7 +2906,8 @@ impl MailApp {
                         let name = p
                             .file_stem()
                             .and_then(|n| n.to_str())
-                            .unwrap_or("Bild")
+                            .map(String::from)
+                            .unwrap_or_else(|| t("mail.app.compose.image_alt"))
                             .replace([']', '['], "");
                         // Markdown can't hold `)` or line breaks in the target.
                         if path.contains(')') || path.contains('\n') {
@@ -2799,9 +2924,9 @@ impl MailApp {
                 }
                 self.focus = FocusTarget::ComposeBody;
                 self.set_status(if inserted > 0 {
-                    format!("{inserted} Bild(er) eingefügt – werden beim Senden eingebettet")
+                    tn("mail.app.compose.images_inserted", inserted)
                 } else {
-                    "Kein Bild ausgewählt – als Anhang hinzugefügt".to_string()
+                    t("mail.app.compose.no_image")
                 });
             }
             PickerResult::Picked(paths) => {
@@ -2813,17 +2938,17 @@ impl MailApp {
                     }
                 }
                 if added > 0 {
-                    self.set_status(format!("{added} Anhang/Anhänge hinzugefügt"));
+                    self.set_status(tn("mail.app.compose.attachments_added", added));
                 } else {
-                    self.set_status("Datei ist bereits angehängt");
+                    self.set_status(t("mail.app.compose.already_attached"));
                 }
             }
-            PickerResult::Cancelled => self.set_status("Keine Datei ausgewählt"),
+            PickerResult::Cancelled => self.set_status(t("mail.app.compose.no_file_selected")),
             PickerResult::Unavailable => {
                 // No native dialog installed: fall back to the inline path bar.
                 self.compose.attach_path_open = true;
                 self.focus = FocusTarget::ComposeAttachPath;
-                self.set_status("Pfad zur Datei eingeben (kein Dateidialog installiert)");
+                self.set_status(t("mail.app.compose.enter_path"));
             }
         }
         self.dirty = true;
@@ -2845,7 +2970,10 @@ impl MailApp {
             raw
         };
         if !std::path::Path::new(&expanded).is_file() {
-            self.set_status(format!("Datei nicht gefunden: {expanded}"));
+            self.set_status(tf(
+                "mail.app.compose.file_not_found",
+                &[("path", &expanded)],
+            ));
             return;
         }
         if !self.compose.attachments.contains(&expanded) {
@@ -2854,40 +2982,43 @@ impl MailApp {
         self.compose.attach_path_input.clear();
         self.compose.attach_path_open = false;
         self.focus = FocusTarget::ComposeBody;
-        self.set_status(format!("Anhang hinzugefügt: {expanded}"));
+        self.set_status(tf(
+            "mail.app.compose.attachment_added",
+            &[("path", &expanded)],
+        ));
     }
 
     fn submit_new_event(&mut self) {
         self.event_modal.error_msg = None;
         let title = self.event_modal.title.text().trim().to_string();
         if title.is_empty() {
-            self.event_modal.error_msg = Some("Bitte einen Titel eingeben.".into());
+            self.event_modal.error_msg = Some(t("mail.app.event.title_missing"));
             self.focus = FocusTarget::EventTitle;
             self.dirty = true;
             return;
         }
         let Some(date) = parse_local_date(self.event_modal.date.text()) else {
-            self.event_modal.error_msg = Some("Datum bitte als TT.MM.JJJJ angeben.".into());
+            self.event_modal.error_msg = Some(t("mail.app.event.date_format"));
             self.focus = FocusTarget::EventDate;
             self.dirty = true;
             return;
         };
         let Ok(st) = NaiveTime::parse_from_str(self.event_modal.start_time.text().trim(), "%H:%M")
         else {
-            self.event_modal.error_msg = Some("Startzeit bitte als HH:MM angeben.".into());
+            self.event_modal.error_msg = Some(t("mail.app.event.start_format"));
             self.focus = FocusTarget::EventStart;
             self.dirty = true;
             return;
         };
         let Ok(et) = NaiveTime::parse_from_str(self.event_modal.end_time.text().trim(), "%H:%M")
         else {
-            self.event_modal.error_msg = Some("Endzeit bitte als HH:MM angeben.".into());
+            self.event_modal.error_msg = Some(t("mail.app.event.end_format"));
             self.focus = FocusTarget::EventEnd;
             self.dirty = true;
             return;
         };
         if et <= st {
-            self.event_modal.error_msg = Some("Das Ende muss nach dem Beginn liegen.".into());
+            self.event_modal.error_msg = Some(t("mail.app.event.end_before_start"));
             self.focus = FocusTarget::EventEnd;
             self.dirty = true;
             return;
@@ -2917,7 +3048,7 @@ impl MailApp {
         self.event_modal.open = false;
         self.focus = FocusTarget::None;
         self.syncing = true;
-        self.set_status("Speichere Termin...");
+        self.set_status(t("mail.app.event.saving"));
         self.worker.send(WorkerCmd::CreateEvent(draft));
     }
 
@@ -2926,7 +3057,7 @@ impl MailApp {
         let name = self.contact_modal.display_name.text().trim().to_string();
         let email = self.contact_modal.email.text().trim().to_string();
         if name.is_empty() && email.is_empty() {
-            self.contact_modal.error_msg = Some("Bitte Name oder E-Mail eingeben.".into());
+            self.contact_modal.error_msg = Some(t("mail.app.event.contact_missing"));
             self.focus = FocusTarget::ContactName;
             self.dirty = true;
             return;
@@ -2984,11 +3115,14 @@ impl MailApp {
             .filter(|m| m.folder_id != dest.id && m.account_id == dest.account_id)
             .map(|m| (m.id, dest.id.clone()))
             .collect();
-        let label = match moves.len() {
-            0 => return,
-            1 => format!("Verschoben nach {}", dest.display_name()),
-            n => format!("{n} Nachrichten verschoben nach {}", dest.display_name()),
-        };
+        if moves.is_empty() {
+            return;
+        }
+        let label = tnf(
+            "mail.app.move.moved_to",
+            moves.len(),
+            &[("folder", &dest.display_name())],
+        );
         self.stage_moves(moves, label);
     }
 
@@ -2997,9 +3131,10 @@ impl MailApp {
         if targets.is_empty() {
             return;
         }
-        let what = target_role
-            .label()
-            .unwrap_or_else(|| "Zielordner".to_string());
+        let role_label = target_role.label();
+        let what = role_label
+            .clone()
+            .unwrap_or_else(|| t("mail.app.move.target_folder"));
         let mut dests: HashMap<String, Option<Folder>> = HashMap::new();
         let mut moves = Vec::new();
         let mut already = 0usize;
@@ -3022,26 +3157,24 @@ impl MailApp {
         }
         if moves.is_empty() {
             self.set_status(if no_dest > 0 {
-                format!("Kein {what}-Ordner für dieses Konto gefunden")
+                match &role_label {
+                    Some(folder) => tf("mail.app.move.no_folder", &[("folder", folder)]),
+                    None => t("mail.app.move.no_target_folder"),
+                }
             } else if already == 1 {
-                format!("Bereits im {what}")
+                tf("mail.app.move.already_in", &[("folder", &what)])
             } else {
-                format!("Bereits alle im {what}")
+                tf("mail.app.move.all_already_in", &[("folder", &what)])
             });
             return;
         }
         let n = moves.len();
-        let label = match (target_role, n) {
-            (FolderRole::Archive, 1) => "Nachricht archiviert".to_string(),
-            (FolderRole::Archive, n) => format!("{n} Nachrichten archiviert"),
-            (FolderRole::Trash, 1) => "In den Papierkorb verschoben".to_string(),
-            (FolderRole::Trash, n) => format!("{n} Nachrichten in den Papierkorb verschoben"),
-            (FolderRole::Spam, 1) => "Als Spam verschoben".to_string(),
-            (FolderRole::Spam, n) => format!("{n} Nachrichten als Spam verschoben"),
-            (FolderRole::Inbox, 1) => "Kein Spam – in den Posteingang verschoben".to_string(),
-            (FolderRole::Inbox, n) => format!("{n} Nachrichten als „Kein Spam“ verschoben"),
-            (_, 1) => format!("Verschoben ({what})"),
-            (_, n) => format!("{n} Nachrichten verschoben ({what})"),
+        let label = match target_role {
+            FolderRole::Archive => tn("mail.app.move.archived", n),
+            FolderRole::Trash => tn("mail.app.move.trashed", n),
+            FolderRole::Spam => tn("mail.app.move.spam", n),
+            FolderRole::Inbox => tn("mail.app.move.not_spam", n),
+            _ => tnf("mail.app.move.moved", n, &[("folder", &what)]),
         };
         self.stage_moves(moves, label);
     }
@@ -3105,7 +3238,7 @@ impl MailApp {
 
     fn undo_last(&mut self) {
         let Some(batch) = self.undo.take() else {
-            self.set_status("Nichts zum Rückgängigmachen");
+            self.set_status(t("mail.app.status.undo_nothing"));
             return;
         };
         self.reload_from_store();
@@ -3120,7 +3253,7 @@ impl MailApp {
                 self.ensure_list_index_visible(idx);
             }
         }
-        self.set_status("Rückgängig gemacht");
+        self.set_status(t("mail.app.status.undo_done"));
     }
 
     fn tick_undo(&mut self) {
@@ -3217,10 +3350,7 @@ impl MailApp {
         self.multi_selected = self.messages.iter().map(|(m, _)| m.id.clone()).collect();
         self.multi_anchor = Some(0);
         self.multi_cursor = Some(self.messages.len() - 1);
-        self.set_status(format!(
-            "{} Nachrichten ausgewählt",
-            self.multi_selected.len()
-        ));
+        self.set_status(tn("mail.app.status.selected", self.multi_selected.len()));
     }
 
     fn set_unread_for(&mut self, msg: &Message, unread: bool) {
@@ -3427,7 +3557,7 @@ impl MailApp {
                     report: true,
                 });
                 self.next_outbox_flush = Instant::now() + OUTBOX_RETRY_INTERVAL;
-                self.set_status("Postausgang wird gesendet…");
+                self.set_status(t("mail.app.status.outbox_sending"));
             }
             UiHit::OutboxEdit(id) => {
                 self.outbox_open = false;
@@ -3490,7 +3620,7 @@ impl MailApp {
                         self.folder_modal.name.clear();
                     }
                     self.worker.send(WorkerCmd::DeleteFolder { folder_id: id });
-                    self.set_status("Ordner wird gelöscht…");
+                    self.set_status(t("mail.app.folder.deleting"));
                 }
             }
             UiHit::FolderSubmit => self.submit_folder_modal(),
@@ -3538,7 +3668,7 @@ impl MailApp {
             }
             UiHit::SyncBtn => {
                 self.syncing = true;
-                self.set_status("Synchronisiere...");
+                self.set_status(t("mail.app.status.syncing"));
                 if matches!(self.mode, AppMode::Calendar | AppMode::Contacts) {
                     self.worker.send(WorkerCmd::SyncCalendarAndContacts);
                 } else {
@@ -3610,7 +3740,7 @@ impl MailApp {
                 if let Some(first) = targets.first() {
                     let account_id = first.account_id.clone();
                     if targets.iter().any(|m| m.account_id != account_id) {
-                        self.set_status("Verschieben geht nur innerhalb eines Kontos");
+                        self.set_status(t("mail.app.move.cross_account"));
                         return;
                     }
                     let from = first.folder_id.clone();
@@ -3639,11 +3769,10 @@ impl MailApp {
                         self.set_flagged_for(msg, flag);
                     }
                     let n = targets.len();
-                    self.set_status(match (flag, n) {
-                        (true, 1) => "Nachricht markiert".to_string(),
-                        (false, 1) => "Markierung entfernt".to_string(),
-                        (true, n) => format!("{n} Nachrichten markiert"),
-                        (false, n) => format!("Markierung bei {n} Nachrichten entfernt"),
+                    self.set_status(if flag {
+                        tn("mail.app.move.flagged", n)
+                    } else {
+                        tn("mail.app.move.unflagged", n)
                     });
                 }
             }
@@ -3656,11 +3785,10 @@ impl MailApp {
                         self.set_unread_for(msg, unread);
                     }
                     let n = targets.len();
-                    self.set_status(match (unread, n) {
-                        (true, 1) => "Als ungelesen markiert".to_string(),
-                        (false, 1) => "Als gelesen markiert".to_string(),
-                        (true, n) => format!("{n} Nachrichten als ungelesen markiert"),
-                        (false, n) => format!("{n} Nachrichten als gelesen markiert"),
+                    self.set_status(if unread {
+                        tn("mail.app.move.marked_unread", n)
+                    } else {
+                        tn("mail.app.move.marked_read", n)
                     });
                 }
             }
@@ -3686,9 +3814,7 @@ impl MailApp {
             UiHit::ComposeToggleEncrypt => {
                 self.compose.encrypt = !self.compose.encrypt;
                 if self.compose.encrypt && !self.compose.bcc.text().trim().is_empty() {
-                    self.set_status(
-                        "BCC-Empfänger werden verborgen verschlüsselt (hidden recipient)",
-                    );
+                    self.set_status(t("mail.app.status.bcc_hidden"));
                 }
                 self.dirty = true;
             }
@@ -3707,9 +3833,9 @@ impl MailApp {
                 } else {
                     self.spell_enabled = !self.spell_enabled;
                     self.set_status(if self.spell_enabled {
-                        format!("Rechtschreibprüfung an ({})", self.spell_lang)
+                        tf("mail.app.spell.on", &[("lang", &self.spell_lang)])
                     } else {
-                        "Rechtschreibprüfung aus".to_string()
+                        t("mail.app.spell.off")
                     });
                 }
                 self.focus = FocusTarget::ComposeBody;
@@ -3730,9 +3856,12 @@ impl MailApp {
                     if let Some(sp) = self.spell.as_mut() {
                         match sp.add_to_dictionary(&word) {
                             Ok(()) => {
-                                self.set_status(format!("„{word}“ ins Wörterbuch aufgenommen"))
+                                self.set_status(tf("mail.app.spell.word_added", &[("word", &word)]))
                             }
-                            Err(err) => self.set_status(format!("Wörterbuch: {err}")),
+                            Err(err) => self.set_status(tf(
+                                "mail.app.spell.dictionary_error",
+                                &[("err", &err.to_string())],
+                            )),
                         }
                     }
                 }
@@ -3749,11 +3878,12 @@ impl MailApp {
                         match write_private_preview(&safe) {
                             Ok(preview_path) => {
                                 spawn_detached(Command::new("xdg-open").arg(&preview_path));
-                                self.set_status("Öffne HTML-Ansicht im Browser...");
+                                self.set_status(t("mail.app.status.html_opening"));
                             }
-                            Err(err) => {
-                                self.set_status(format!("HTML-Ansicht fehlgeschlagen: {err}"))
-                            }
+                            Err(err) => self.set_status(tf(
+                                "mail.app.status.html_failed",
+                                &[("err", &err.to_string())],
+                            )),
                         }
                     }
                 }
@@ -3763,17 +3893,17 @@ impl MailApp {
                 // letting xdg-open start a second vexel-mail instance.
                 match parse_mailto_uri(&url) {
                     Some(intent) if !self.compose.open => self.open_mailto_intent(&intent),
-                    Some(_) => self.set_status("Bitte zuerst die offene Nachricht schließen"),
-                    None => self.set_status(format!("Ungültiger mailto-Link: {url}")),
+                    Some(_) => self.set_status(t("mail.app.status.mailto_close_first")),
+                    None => self.set_status(tf("mail.app.status.mailto_invalid", &[("url", &url)])),
                 }
             }
             UiHit::OpenUrl(url) => {
                 spawn_detached(Command::new("xdg-open").arg(&url));
-                self.set_status(format!("Öffne Link: {url}"));
+                self.set_status(tf("mail.app.status.opening_link", &[("url", &url)]));
             }
             UiHit::OpenAttachment(path) => {
                 spawn_detached(Command::new("xdg-open").arg(&path));
-                self.set_status(format!("Öffne Anhang: {path}"));
+                self.set_status(tf("mail.app.status.opening_attachment", &[("path", &path)]));
             }
             UiHit::SaveAttachment(idx) => self.save_attachments(Some(idx)),
             UiHit::SaveAllAttachments => self.save_attachments(None),
@@ -3789,7 +3919,7 @@ impl MailApp {
                     || self.confirm_destructive(UiHit::ComposeDiscard)
                 {
                     self.close_compose();
-                    self.set_status("Entwurf verworfen");
+                    self.set_status(t("mail.app.compose.draft_discarded"));
                 }
             }
             UiHit::ComposeSaveDraft => self.request_close_compose(),
@@ -3809,7 +3939,7 @@ impl MailApp {
                     let next = (cur + 1) % self.accounts.len();
                     let acc = self.accounts[next].clone();
                     self.compose.set_account(&acc);
-                    self.set_status(format!("Absender: {}", acc.email));
+                    self.set_status(tf("mail.app.compose.sender", &[("email", &acc.email)]));
                 }
             }
             UiHit::ComposeFieldCc => {
@@ -3990,7 +4120,7 @@ impl MailApp {
                     .and_then(|p| p.code.clone())
                 {
                     let _ = write_clipboard_text(code);
-                    self.set_status(format!("Device-Code {code} in Zwischenablage kopiert"));
+                    self.set_status(tf("mail.app.account.device_code_copied", &[("code", code)]));
                 }
             }
             UiHit::AccountM365OpenUrl => {
@@ -4001,7 +4131,7 @@ impl MailApp {
                     .map(|p| p.url.clone())
                 {
                     spawn_detached(Command::new("xdg-open").arg(&url));
-                    self.set_status(format!("Öffne {url} im Browser..."));
+                    self.set_status(tf("mail.app.account.opening_url", &[("url", &url)]));
                 }
             }
             UiHit::AccountSave => self.submit_account_modal(),
@@ -4035,7 +4165,7 @@ impl MailApp {
             }
             UiHit::AccountManageSave => {
                 if self.save_manage_account() {
-                    self.set_status("Kontoeinstellungen gespeichert");
+                    self.set_status(t("mail.app.status.account_settings_saved"));
                 }
             }
             UiHit::CalendarPrevMonth => {
@@ -4180,8 +4310,8 @@ impl MailApp {
                 "VEXEL Mail — {}",
                 self.selection.title(&self.accounts, &self.folders)
             ),
-            AppMode::Calendar => "VEXEL Mail — Kalender".into(),
-            AppMode::Contacts => "VEXEL Mail — Kontakte".into(),
+            AppMode::Calendar => t("mail.app.title_calendar"),
+            AppMode::Contacts => t("mail.app.title_contacts"),
         };
         if title != self.last_title {
             self.window.set_title(&title);
@@ -4204,7 +4334,7 @@ impl MailApp {
         match &change {
             SettingsChange::Theme(None) => {
                 let Some(t) = vexel_ui::query_wm_theme() else {
-                    self.set_status("VEXEL DE ist nicht erreichbar");
+                    self.set_status(t("mail.app.status.desktop_unreachable"));
                     return;
                 };
                 self.theme = t;
@@ -4250,7 +4380,10 @@ impl MailApp {
             cfg.save_default()
         });
         if let Err(err) = saved {
-            self.set_status(format!("Einstellung nicht gespeichert: {err}"));
+            self.set_status(tf(
+                "mail.app.status.setting_not_saved",
+                &[("err", &err.to_string())],
+            ));
         }
     }
 
@@ -5638,7 +5771,7 @@ fn main() {
             .cloned();
         app.compose.restore_draft(&draft, account.as_ref());
         app.focus = FocusTarget::ComposeBody;
-        app.set_status("Ungespeicherte Nachricht aus der letzten Sitzung wiederhergestellt");
+        app.set_status(t("mail.app.status.autosave_restored"));
     } else if let Some(intent) = mailto_intent {
         app.open_mailto_intent(&intent);
     }
@@ -5805,24 +5938,45 @@ fn run_native_file_picker(title: &str, multiple: bool) -> PickerResult {
     PickerResult::Unavailable
 }
 
+/// Whether a connection error is one the wizard explains with "check the server addresses"
+/// (`wizard::explain_error`): then the server fields are opened. Looks at the raw error, not at
+/// the translated explanation.
+fn points_at_server_addresses(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let auth_failed = lower.contains("authenticationfailed")
+        || lower.contains("invalid credentials")
+        || lower.contains("login failed")
+        || lower.contains("authentication failed");
+    !auth_failed
+        && (lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("lookup")
+            || lower.contains("resolve")
+            || lower.contains("name or service not known"))
+}
+
 /// Notification title and body of an event reminder.
 fn reminder_text(ev: &CalendarEvent, now: chrono::DateTime<Utc>) -> (String, String) {
     let mins = ((ev.start_at - now).num_seconds().max(0) + 59) / 60;
     let summary = if ev.start_at <= now {
-        format!("Jetzt: {}", ev.title)
-    } else if mins <= 1 {
-        format!("In 1 Minute: {}", ev.title)
+        tf("mail.app.notify.reminder_now", &[("title", &ev.title)])
     } else {
-        format!("In {mins} Minuten: {}", ev.title)
+        let mins = usize::try_from(mins.max(1)).unwrap_or(1);
+        tnf("mail.app.notify.reminder_in", mins, &[("title", &ev.title)])
     };
     let start = ev.start_at.with_timezone(&Local);
     let end = ev.end_at.with_timezone(&Local);
-    let mut body = format!("{}–{}", start.format("%H:%M"), end.format("%H:%M"));
+    let mut body = format!(
+        "{}–{}",
+        format_time(start.hour(), start.minute()),
+        format_time(end.hour(), end.minute())
+    );
     if !ev.location.trim().is_empty() {
         body.push_str(&format!(" · {}", ev.location.trim()));
     }
     if ev.meeting_url.is_some() {
-        body.push_str(" · Online-Besprechung");
+        body.push_str(" · ");
+        body.push_str(&t("mail.app.notify.online_meeting"));
     }
     (summary, body)
 }
@@ -5932,6 +6086,7 @@ mod tests {
             meeting_url: None,
             reminder_minutes: None,
         };
+        vexel_mail_core::i18n::set_locale("de");
         let (summary, body) = super::reminder_text(&ev, now);
         assert_eq!(summary, "In 15 Minuten: Review");
         assert!(body.ends_with(" · Raum B2"), "{body}");
@@ -5958,6 +6113,28 @@ mod tests {
         assert_eq!(parse_local_date("2026-12-24"), Some(d));
         assert_eq!(parse_local_date("24.12."), None);
         assert_eq!(parse_local_date("morgen"), None);
+    }
+
+    #[test]
+    fn desktop_entry_gets_the_exec_path() {
+        assert!(DESKTOP_ENTRY_TEMPLATE.contains(DESKTOP_ENTRY_EXEC));
+        let entry = desktop_entry("/opt/vm");
+        assert!(entry.contains("\nExec=/opt/vm %u\n"), "{entry}");
+        assert!(entry.contains("\nComment[de]="), "{entry}");
+    }
+
+    #[test]
+    fn server_address_errors_are_recognised() {
+        assert!(points_at_server_addresses(
+            "backend error: connection timed out"
+        ));
+        assert!(points_at_server_addresses(
+            "failed to lookup address information"
+        ));
+        assert!(!points_at_server_addresses(
+            "NO [AUTHENTICATIONFAILED] Invalid credentials"
+        ));
+        assert!(!points_at_server_addresses("connection refused"));
     }
 
     #[test]

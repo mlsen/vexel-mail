@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
+use vexel_mail_core::i18n::{t, tf};
+
 use crate::waker::Waker;
 
 /// `Some(suggestions)` = unknown word, `None` = fine.
@@ -72,7 +74,7 @@ impl SpellChecker {
             }
         }
         if !batch.is_empty() && self.tx.send(SpellCmd::Check(batch)).is_err() {
-            self.failed = Some("Rechtschreibprüfung beendet".into());
+            self.failed = Some(t("mail.app.spell.stopped"));
         }
     }
 
@@ -96,7 +98,7 @@ impl SpellChecker {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if self.failed.is_none() {
-                        self.failed = Some("Rechtschreibprüfung beendet".into());
+                        self.failed = Some(t("mail.app.spell.stopped"));
                         changed = true;
                     }
                     break;
@@ -211,12 +213,15 @@ impl Backend {
             let _ = b.child.wait();
         }
         Err(if any_installed {
-            format!(
-                "Rechtschreibprüfung: kein Wörterbuch für {lang} (z. B. Paket hunspell-{} installieren)",
-                lang.to_ascii_lowercase().replace('_', "-")
+            tf(
+                "mail.app.spell.no_dictionary",
+                &[
+                    ("lang", lang),
+                    ("package", &lang.to_ascii_lowercase().replace('_', "-")),
+                ],
             )
         } else {
-            "Rechtschreibprüfung: hunspell, enchant-2 oder aspell installieren".into()
+            t("mail.app.spell.not_installed")
         })
     }
 
@@ -228,7 +233,7 @@ impl Backend {
         loop {
             let mut line = String::new();
             match self.stdout.read_line(&mut line) {
-                Ok(0) => return Err("Rechtschreibprüfung beendet".into()),
+                Ok(0) => return Err(t("mail.app.spell.stopped")),
                 Ok(_) => {}
                 Err(e) => return Err(e.to_string()),
             }
@@ -318,7 +323,11 @@ pub fn checkable_lines(lines: &[String]) -> Vec<bool> {
     let mut out = Vec::with_capacity(lines.len());
     let mut done = false;
     for l in lines {
-        if l == "-- " || l.starts_with("-------- Weitergeleitete Nachricht") {
+        // The forward header of compose, in German or English.
+        if l == "-- "
+            || l.starts_with("-------- Weitergeleitete Nachricht")
+            || l.starts_with("-------- Forwarded")
+        {
             done = true;
         }
         out.push(!done && !l.trim_start().starts_with('>'));

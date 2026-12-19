@@ -1,1 +1,234 @@
 [mail.app]
+# Window titles of the calendar and contacts views.
+title_calendar = "VEXEL Mail — Kalender"
+title_contacts = "VEXEL Mail — Kontakte"
+
+# Status-bar messages of the main window.
+[mail.app.status]
+confirm_click_again = "Zum Bestätigen erneut klicken"
+syncing = "Synchronisiere..."
+no_server_folder = "Kein Server-Ordner für diese Ansicht"
+search_too_short = "Für die Serversuche mindestens 2 Zeichen eingeben"
+account_removed = "Konto „{name}“ entfernt"
+account_settings_saved = "Kontoeinstellungen gespeichert"
+setting_not_saved = "Einstellung nicht gespeichert: {err}"
+desktop_unreachable = "VEXEL DE ist nicht erreichbar"
+outbox_sending = "Postausgang wird gesendet…"
+bcc_hidden = "BCC-Empfänger werden verborgen verschlüsselt (hidden recipient)"
+html_opening = "Öffne HTML-Ansicht im Browser..."
+html_failed = "HTML-Ansicht fehlgeschlagen: {err}"
+mailto_close_first = "Bitte zuerst die offene Nachricht schließen"
+mailto_invalid = "Ungültiger mailto-Link: {url}"
+opening_link = "Öffne Link: {url}"
+opening_attachment = "Öffne Anhang: {path}"
+autosave_restored = "Ungespeicherte Nachricht aus der letzten Sitzung wiederhergestellt"
+undo_nothing = "Nichts zum Rückgängigmachen"
+undo_done = "Rückgängig gemacht"
+selected.one = "{count} Nachricht ausgewählt"
+selected.other = "{count} Nachrichten ausgewählt"
+
+# Decrypting an encrypted mail.
+[mail.app.decrypt]
+running = "Entschlüsselung läuft bereits…"
+started = "Entschlüssele… (ggf. Passphrase im GnuPG-Dialog eingeben)"
+failed = "Entschlüsseln fehlgeschlagen"
+done = "{summary} – Klartext nur im Arbeitsspeicher"
+
+# Writing, sending and saving mails.
+[mail.app.compose]
+draft_saving = "Entwurf wird gespeichert…"
+draft_discarded = "Entwurf verworfen"
+send_failed_reopen = "{error} – Entwurf wird wieder geöffnet"
+sending = "Sende Nachricht..."
+sending_reply = "Sende Antwort an {name}..."
+no_sender_account = "Kein Absenderkonto – bitte zuerst unter „Konten“ eines hinzufügen"
+no_recipient = "Bitte mindestens einen Empfänger angeben"
+invalid_address = "„{address}“ ist keine gültige E-Mail-Adresse"
+sender = "Absender: {email}"
+forward_missing.one = "{count} Anhang/Anhänge nicht lokal verfügbar – werden nicht weitergeleitet"
+forward_missing.other = "{count} Anhang/Anhänge nicht lokal verfügbar – werden nicht weitergeleitet"
+image_alt = "Bild"
+images_inserted.one = "{count} Bild(er) eingefügt – werden beim Senden eingebettet"
+images_inserted.other = "{count} Bild(er) eingefügt – werden beim Senden eingebettet"
+no_image = "Kein Bild ausgewählt – als Anhang hinzugefügt"
+attachments_added.one = "{count} Anhang/Anhänge hinzugefügt"
+attachments_added.other = "{count} Anhang/Anhänge hinzugefügt"
+already_attached = "Datei ist bereits angehängt"
+no_file_selected = "Keine Datei ausgewählt"
+enter_path = "Pfad zur Datei eingeben (kein Dateidialog installiert)"
+file_not_found = "Datei nicht gefunden: {path}"
+attachment_added = "Anhang hinzugefügt: {path}"
+
+# Native file choosers (zenity/kdialog).
+[mail.app.picker]
+attachment_title = "Anhang auswählen"
+signature_title = "HTML-Signatur wählen"
+already_open = "Dateiauswahl ist bereits geöffnet"
+opened = "Dateiauswahl geöffnet…"
+none_found = "Keine Dateiauswahl gefunden (zenity oder kdialog)"
+
+# Moving, flagging and marking mails.
+[mail.app.move]
+cross_account = "Verschieben geht nur innerhalb eines Kontos"
+target_folder = "Zielordner"
+no_folder = "Kein {folder}-Ordner für dieses Konto gefunden"
+no_target_folder = "Kein Zielordner-Ordner für dieses Konto gefunden"
+already_in = "Bereits im {folder}"
+all_already_in = "Bereits alle im {folder}"
+moved_to.one = "Verschoben nach {folder}"
+moved_to.other = "{count} Nachrichten verschoben nach {folder}"
+archived.one = "Nachricht archiviert"
+archived.other = "{count} Nachrichten archiviert"
+trashed.one = "In den Papierkorb verschoben"
+trashed.other = "{count} Nachrichten in den Papierkorb verschoben"
+spam.one = "Als Spam verschoben"
+spam.other = "{count} Nachrichten als Spam verschoben"
+not_spam.one = "Kein Spam – in den Posteingang verschoben"
+not_spam.other = "{count} Nachrichten als „Kein Spam“ verschoben"
+moved.one = "Verschoben ({folder})"
+moved.other = "{count} Nachrichten verschoben ({folder})"
+flagged.one = "Nachricht markiert"
+flagged.other = "{count} Nachrichten markiert"
+unflagged.one = "Markierung entfernt"
+unflagged.other = "Markierung bei {count} Nachrichten entfernt"
+marked_unread.one = "Als ungelesen markiert"
+marked_unread.other = "{count} Nachrichten als ungelesen markiert"
+marked_read.one = "Als gelesen markiert"
+marked_read.other = "{count} Nachrichten als gelesen markiert"
+
+# Creating, renaming and deleting folders.
+[mail.app.folder]
+no_remote_account = "Kein IMAP- oder Microsoft-365-Konto eingerichtet"
+name_missing = "Bitte einen Ordnernamen eingeben."
+name_taken = "„{name}“ gibt es in diesem Konto schon."
+renaming = "Ordner wird umbenannt…"
+creating = "Ordner wird angelegt…"
+deleting = "Ordner wird gelöscht…"
+
+# Automatic replies (dialog checks and status).
+[mail.app.auto_reply]
+end_before_start = "Das Ende muss nach dem Beginn liegen."
+dates_format = "Beginn und Ende bitte als TT.MM.JJJJ HH:MM angeben."
+text_missing = "Bitte einen Antworttext eingeben."
+saving = "Abwesenheitsnotiz wird gespeichert…"
+
+# New event and new contact dialogs.
+[mail.app.event]
+title_missing = "Bitte einen Titel eingeben."
+date_format = "Datum bitte als TT.MM.JJJJ angeben."
+start_format = "Startzeit bitte als HH:MM angeben."
+end_format = "Endzeit bitte als HH:MM angeben."
+end_before_start = "Das Ende muss nach dem Beginn liegen."
+saving = "Speichere Termin..."
+contact_missing = "Bitte Name oder E-Mail eingeben."
+
+# Account wizard and account settings form.
+[mail.app.account]
+not_an_address = "Das sieht nicht nach einer E-Mail-Adresse aus."
+name_missing = "Gib deinen Namen ein: so sehen dich Empfänger."
+password_missing = "Gib dein Passwort oder App-Passwort ein."
+client_id_missing = "Trag die Client-ID der App-Registrierung deiner Organisation ein."
+testing_imap = "Teste IMAP-Verbindung..."
+requesting_device_code = "Fordere Microsoft Device-Code an..."
+starting_pkce = "Starte Microsoft Browser-Login (PKCE)..."
+m365_code_copied = "Code {code} kopiert — {url} öffnen und bestätigen"
+m365_browser_opened = "Microsoft Anmeldung im Browser geöffnet ({url})"
+device_code_copied = "Device-Code {code} in Zwischenablage kopiert"
+opening_url = "Öffne {url} im Browser..."
+ready = "„{name}“ ist eingerichtet"
+label_missing = "Gib dem Konto einen Namen."
+reply_to_invalid = "„Antworten gehen an“ muss eine E-Mail-Adresse sein."
+dav_https = "DAV-Adressen müssen mit https:// beginnen."
+
+# Desktop notifications: new mail and event reminders.
+[mail.app.notify]
+new_mail_title = "Neue Nachrichten"
+new_mail.one = "{count} neue E-Mail eingegangen"
+new_mail.other = "{count} neue E-Mails eingegangen"
+reminder_now = "Jetzt: {title}"
+reminder_in.one = "In {count} Minute: {title}"
+reminder_in.other = "In {count} Minuten: {title}"
+online_meeting = "Online-Besprechung"
+
+# Saving attachments.
+[mail.app.save]
+dialog_open = "Ein Speichern-Dialog ist bereits geöffnet"
+dialog_opened = "Speichern-Dialog geöffnet…"
+not_local = "Anhang ist (noch) nicht lokal verfügbar"
+none_local = "Kein Anhang lokal verfügbar"
+title_one = "Anhang speichern unter"
+title_many = "Anhänge speichern in"
+saved = "Gespeichert: {path}"
+saved_in.one = "{count} Anhang gespeichert in {dir}"
+saved_in.other = "{count} Anhänge gespeichert in {dir}"
+cancelled = "Speichern abgebrochen"
+failed = "Speichern fehlgeschlagen"
+failed_err = "Speichern fehlgeschlagen: {err}"
+file_failed = "Speichern von {file} fehlgeschlagen: {err}"
+dir_failed = "Ordner {dir} nicht anlegbar: {err}"
+# File name for an attachment without a usable name.
+fallback_name = "anhang"
+
+# Printing a mail (print view headings and status).
+[mail.app.print]
+from = "Von"
+to = "An"
+date = "Datum"
+attachments = "Anhänge"
+running = "PDF wird bereits erstellt…"
+creating = "Erstelle PDF…"
+view_failed = "Druckansicht fehlgeschlagen: {err}"
+failed = "Drucken fehlgeschlagen"
+pdf_saved = "PDF gespeichert: {path} – zum Drucken im Viewer Strg+P"
+browser_opened = "Druckansicht im Browser geöffnet – Strg+P (auch „Als PDF speichern“)"
+# File name of the PDF of a mail without subject.
+fallback_name = "E-Mail"
+
+# Spell checking in the compose window.
+[mail.app.spell]
+label_off = "ABC aus"
+on = "Rechtschreibprüfung an ({lang})"
+off = "Rechtschreibprüfung aus"
+word_added = "„{word}“ ins Wörterbuch aufgenommen"
+dictionary_error = "Wörterbuch: {err}"
+stopped = "Rechtschreibprüfung beendet"
+no_dictionary = "Rechtschreibprüfung: kein Wörterbuch für {lang} (z. B. Paket hunspell-{package} installieren)"
+not_installed = "Rechtschreibprüfung: hunspell, enchant-2 oder aspell installieren"
+
+# Terminal output of `vexel-mail account …` and `vexel-mail desktop install`.
+[mail.app.cli]
+error = "Fehler: {err}"
+test_error = "FEHLER: {err}"
+no_accounts = "Keine Konten konfiguriert ({path})."
+tip_add = "Tipp: vexel-mail account add --email name@mailbox.org"
+account_not_found = "Konto '{id}' nicht gefunden."
+ews_not_implemented = "On-Premises Exchange (EWS) ist noch nicht implementiert."
+config_save_failed = "Config konnte nicht gespeichert werden: {err}"
+account_removed = "Konto '{id}' entfernt."
+device_code_starting = "Starte Microsoft Device-Code Login (Tenant: {tenant})..."
+device_code_start_failed = "Device-Code Start fehlgeschlagen: {err}"
+waiting_for_browser = "Warte auf Bestätigung im Browser..."
+device_code_failed = "Device-Code Anmeldung fehlgeschlagen: {err}"
+pkce_starting = "Starte Microsoft OAuth2 PKCE Login (Tenant: {tenant})..."
+open_in_browser = "Öffne im Browser:\n  {url}\n"
+pkce_failed = "PKCE Anmeldung fehlgeschlagen: {err}"
+profile_failed = "Microsoft Graph Profilabfrage fehlgeschlagen: {err}"
+tokens_keyring = "OAuth2-Tokens im System-Keyring (Secret Service) gespeichert."
+tokens_file = "OAuth2-Tokens in ~/.config/vexel-mail/secrets.toml (0600) gespeichert."
+tokens_failed = "OAuth2-Tokens konnten nicht gespeichert werden: {err}"
+m365_saved = "Exchange 365 Konto '{id}' ({email}) gespeichert in {path}."
+password_cmd_failed = "password_cmd fehlgeschlagen: {err}"
+password_prompt = "Passwort / App-Passwort für {email}: "
+password_read_failed = "Konnte Passwort nicht lesen."
+testing_imap = "Teste IMAP-Verbindung zu {host}:{port} ..."
+connection_failed = "Verbindung fehlgeschlagen: {err}"
+password_keyring = "Passwort im System-Keyring (Secret Service) gespeichert."
+password_file = "Passwort in ~/.config/vexel-mail/secrets.toml (0600) gespeichert."
+password_save_failed = "Passwort konnte nicht gespeichert werden: {err}"
+account_saved = "Konto '{id}' ({email}) gespeichert in {path}."
+home_unset = "HOME ist nicht gesetzt."
+create_dir_failed = "Konnte {path} nicht anlegen: {err}"
+icon_write_failed = "Icon konnte nicht geschrieben werden: {err}"
+desktop_write_failed = ".desktop Datei konnte nicht geschrieben werden: {err}"
+xdg_mime_hint = "Hinweis: xdg-mime fehlt oder schlug fehl – mailto:-Links öffnen evtl. nicht VEXEL Mail."
+desktop_installed = "Desktop-Integration installiert:"

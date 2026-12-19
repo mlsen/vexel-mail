@@ -1,1 +1,234 @@
 [mail.app]
+# Window titles of the calendar and contacts views.
+title_calendar = "VEXEL Mail — Calendar"
+title_contacts = "VEXEL Mail — Contacts"
+
+# Status-bar messages of the main window.
+[mail.app.status]
+confirm_click_again = "Click again to confirm"
+syncing = "Syncing..."
+no_server_folder = "No server folder for this view"
+search_too_short = "Enter at least 2 characters to search the server"
+account_removed = "Account “{name}” removed"
+account_settings_saved = "Account settings saved"
+setting_not_saved = "Setting not saved: {err}"
+desktop_unreachable = "VEXEL DE can't be reached"
+outbox_sending = "Sending outbox…"
+bcc_hidden = "Bcc recipients are encrypted as hidden recipients"
+html_opening = "Opening the HTML view in the browser..."
+html_failed = "HTML view failed: {err}"
+mailto_close_first = "Please close the open message first"
+mailto_invalid = "Invalid mailto link: {url}"
+opening_link = "Opening link: {url}"
+opening_attachment = "Opening attachment: {path}"
+autosave_restored = "Restored an unsaved message from the last session"
+undo_nothing = "Nothing to undo"
+undo_done = "Undone"
+selected.one = "{count} message selected"
+selected.other = "{count} messages selected"
+
+# Decrypting an encrypted mail.
+[mail.app.decrypt]
+running = "Decryption is already running…"
+started = "Decrypting… (enter the passphrase in the GnuPG dialog if asked)"
+failed = "Decryption failed"
+done = "{summary} – plain text kept in memory only"
+
+# Writing, sending and saving mails.
+[mail.app.compose]
+draft_saving = "Saving draft…"
+draft_discarded = "Draft discarded"
+send_failed_reopen = "{error} – reopening the draft"
+sending = "Sending message..."
+sending_reply = "Sending reply to {name}..."
+no_sender_account = "No sending account – please add one under “Accounts” first"
+no_recipient = "Please enter at least one recipient"
+invalid_address = "“{address}” is not a valid email address"
+sender = "Sender: {email}"
+forward_missing.one = "{count} attachment not available locally – it won't be forwarded"
+forward_missing.other = "{count} attachments not available locally – they won't be forwarded"
+image_alt = "image"
+images_inserted.one = "{count} image inserted – it will be embedded when sending"
+images_inserted.other = "{count} images inserted – they will be embedded when sending"
+no_image = "No image selected – added as attachment"
+attachments_added.one = "{count} attachment added"
+attachments_added.other = "{count} attachments added"
+already_attached = "The file is already attached"
+no_file_selected = "No file selected"
+enter_path = "Enter the file's path (no file chooser installed)"
+file_not_found = "File not found: {path}"
+attachment_added = "Attachment added: {path}"
+
+# Native file choosers (zenity/kdialog).
+[mail.app.picker]
+attachment_title = "Choose attachment"
+signature_title = "Choose HTML signature"
+already_open = "The file chooser is already open"
+opened = "File chooser opened…"
+none_found = "No file chooser found (zenity or kdialog)"
+
+# Moving, flagging and marking mails.
+[mail.app.move]
+cross_account = "Messages can only be moved within one account"
+target_folder = "target folder"
+no_folder = "No {folder} folder found for this account"
+no_target_folder = "No target folder found for this account"
+already_in = "Already in {folder}"
+all_already_in = "All already in {folder}"
+moved_to.one = "Moved to {folder}"
+moved_to.other = "{count} messages moved to {folder}"
+archived.one = "Message archived"
+archived.other = "{count} messages archived"
+trashed.one = "Moved to Trash"
+trashed.other = "{count} messages moved to Trash"
+spam.one = "Moved to Spam"
+spam.other = "{count} messages moved to Spam"
+not_spam.one = "Not spam – moved to Inbox"
+not_spam.other = "{count} messages marked as “Not spam”"
+moved.one = "Moved ({folder})"
+moved.other = "{count} messages moved ({folder})"
+flagged.one = "Message flagged"
+flagged.other = "{count} messages flagged"
+unflagged.one = "Flag removed"
+unflagged.other = "Flag removed from {count} messages"
+marked_unread.one = "Marked as unread"
+marked_unread.other = "{count} messages marked as unread"
+marked_read.one = "Marked as read"
+marked_read.other = "{count} messages marked as read"
+
+# Creating, renaming and deleting folders.
+[mail.app.folder]
+no_remote_account = "No IMAP or Microsoft 365 account set up"
+name_missing = "Please enter a folder name."
+name_taken = "“{name}” already exists in this account."
+renaming = "Renaming folder…"
+creating = "Creating folder…"
+deleting = "Deleting folder…"
+
+# Automatic replies (dialog checks and status).
+[mail.app.auto_reply]
+end_before_start = "The end must be after the start."
+dates_format = "Please enter start and end as DD.MM.YYYY HH:MM."
+text_missing = "Please enter a reply text."
+saving = "Saving automatic replies…"
+
+# New event and new contact dialogs.
+[mail.app.event]
+title_missing = "Please enter a title."
+date_format = "Please enter the date as DD.MM.YYYY."
+start_format = "Please enter the start time as HH:MM."
+end_format = "Please enter the end time as HH:MM."
+end_before_start = "The end must be after the start."
+saving = "Saving event..."
+contact_missing = "Please enter a name or email address."
+
+# Account wizard and account settings form.
+[mail.app.account]
+not_an_address = "That doesn't look like an email address."
+name_missing = "Enter your name: this is what recipients see."
+password_missing = "Enter your password or app password."
+client_id_missing = "Enter the client ID of your organization's app registration."
+testing_imap = "Testing IMAP connection..."
+requesting_device_code = "Requesting a Microsoft device code..."
+starting_pkce = "Starting Microsoft browser sign-in (PKCE)..."
+m365_code_copied = "Code {code} copied — open {url} and confirm"
+m365_browser_opened = "Microsoft sign-in opened in the browser ({url})"
+device_code_copied = "Device code {code} copied to the clipboard"
+opening_url = "Opening {url} in the browser..."
+ready = "“{name}” is set up"
+label_missing = "Give the account a name."
+reply_to_invalid = "“Replies go to” must be an email address."
+dav_https = "DAV addresses must start with https://."
+
+# Desktop notifications: new mail and event reminders.
+[mail.app.notify]
+new_mail_title = "New messages"
+new_mail.one = "{count} new email received"
+new_mail.other = "{count} new emails received"
+reminder_now = "Now: {title}"
+reminder_in.one = "In {count} minute: {title}"
+reminder_in.other = "In {count} minutes: {title}"
+online_meeting = "Online meeting"
+
+# Saving attachments.
+[mail.app.save]
+dialog_open = "A save dialog is already open"
+dialog_opened = "Save dialog opened…"
+not_local = "The attachment is not available locally (yet)"
+none_local = "No attachment available locally"
+title_one = "Save attachment as"
+title_many = "Save attachments to"
+saved = "Saved: {path}"
+saved_in.one = "{count} attachment saved to {dir}"
+saved_in.other = "{count} attachments saved to {dir}"
+cancelled = "Saving cancelled"
+failed = "Saving failed"
+failed_err = "Saving failed: {err}"
+file_failed = "Saving {file} failed: {err}"
+dir_failed = "Could not create folder {dir}: {err}"
+# File name for an attachment without a usable name.
+fallback_name = "attachment"
+
+# Printing a mail (print view headings and status).
+[mail.app.print]
+from = "From"
+to = "To"
+date = "Date"
+attachments = "Attachments"
+running = "The PDF is already being created…"
+creating = "Creating PDF…"
+view_failed = "Print view failed: {err}"
+failed = "Printing failed"
+pdf_saved = "PDF saved: {path} – press Ctrl+P in the viewer to print"
+browser_opened = "Print view opened in the browser – Ctrl+P (also “Save as PDF”)"
+# File name of the PDF of a mail without subject.
+fallback_name = "Email"
+
+# Spell checking in the compose window.
+[mail.app.spell]
+label_off = "ABC off"
+on = "Spell check on ({lang})"
+off = "Spell check off"
+word_added = "“{word}” added to the dictionary"
+dictionary_error = "Dictionary: {err}"
+stopped = "Spell check stopped"
+no_dictionary = "Spell check: no dictionary for {lang} (e.g. install the hunspell-{package} package)"
+not_installed = "Spell check: install hunspell, enchant-2 or aspell"
+
+# Terminal output of `vexel-mail account …` and `vexel-mail desktop install`.
+[mail.app.cli]
+error = "Error: {err}"
+test_error = "ERROR: {err}"
+no_accounts = "No accounts configured ({path})."
+tip_add = "Tip: vexel-mail account add --email name@mailbox.org"
+account_not_found = "Account '{id}' not found."
+ews_not_implemented = "On-premises Exchange (EWS) is not implemented yet."
+config_save_failed = "Could not save the config: {err}"
+account_removed = "Account '{id}' removed."
+device_code_starting = "Starting Microsoft device code sign-in (tenant: {tenant})..."
+device_code_start_failed = "Could not start the device code sign-in: {err}"
+waiting_for_browser = "Waiting for confirmation in the browser..."
+device_code_failed = "Device code sign-in failed: {err}"
+pkce_starting = "Starting Microsoft OAuth2 PKCE sign-in (tenant: {tenant})..."
+open_in_browser = "Open in your browser:\n  {url}\n"
+pkce_failed = "PKCE sign-in failed: {err}"
+profile_failed = "Could not fetch the Microsoft Graph profile: {err}"
+tokens_keyring = "OAuth2 tokens saved in the system keyring (Secret Service)."
+tokens_file = "OAuth2 tokens saved in ~/.config/vexel-mail/secrets.toml (0600)."
+tokens_failed = "Could not save the OAuth2 tokens: {err}"
+m365_saved = "Exchange 365 account '{id}' ({email}) saved in {path}."
+password_cmd_failed = "password_cmd failed: {err}"
+password_prompt = "Password / app password for {email}: "
+password_read_failed = "Could not read the password."
+testing_imap = "Testing IMAP connection to {host}:{port} ..."
+connection_failed = "Connection failed: {err}"
+password_keyring = "Password saved in the system keyring (Secret Service)."
+password_file = "Password saved in ~/.config/vexel-mail/secrets.toml (0600)."
+password_save_failed = "Could not save the password: {err}"
+account_saved = "Account '{id}' ({email}) saved in {path}."
+home_unset = "HOME is not set."
+create_dir_failed = "Could not create {path}: {err}"
+icon_write_failed = "Could not write the icon: {err}"
+desktop_write_failed = "Could not write the .desktop file: {err}"
+xdg_mime_hint = "Note: xdg-mime is missing or failed – mailto: links may not open VEXEL Mail."
+desktop_installed = "Desktop integration installed:"

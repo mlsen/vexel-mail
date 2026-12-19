@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use vexel_mail_core::i18n::{t, tf, tnf};
+
 /// One attachment to save: the cached file and the name it should get.
 #[derive(Debug, Clone)]
 pub struct SaveItem {
@@ -16,21 +18,24 @@ pub struct SaveItem {
 pub fn run_save_job(items: Vec<SaveItem>) -> String {
     let downloads = downloads_dir();
     match items.as_slice() {
-        [] => "Kein Anhang lokal verfügbar".into(),
+        [] => t("mail.app.save.none_local"),
         [one] => {
             let suggested = downloads.join(safe_name(&one.filename));
             match ask_save_path(&suggested) {
                 Dialog::Chosen(target) => match copy_to(&one.source, &target) {
-                    Ok(()) => format!("Gespeichert: {}", target.display()),
-                    Err(err) => format!("Speichern fehlgeschlagen: {err}"),
+                    Ok(()) => tf(
+                        "mail.app.save.saved",
+                        &[("path", &target.display().to_string())],
+                    ),
+                    Err(err) => tf("mail.app.save.failed_err", &[("err", &err.to_string())]),
                 },
-                Dialog::Cancelled => "Speichern abgebrochen".into(),
+                Dialog::Cancelled => t("mail.app.save.cancelled"),
                 Dialog::Unavailable => save_into_dir(&items, &downloads),
             }
         }
         _ => match ask_directory(&downloads) {
             Dialog::Chosen(dir) => save_into_dir(&items, &dir),
-            Dialog::Cancelled => "Speichern abgebrochen".into(),
+            Dialog::Cancelled => t("mail.app.save.cancelled"),
             Dialog::Unavailable => save_into_dir(&items, &downloads),
         },
     }
@@ -38,19 +43,37 @@ pub fn run_save_job(items: Vec<SaveItem>) -> String {
 
 fn save_into_dir(items: &[SaveItem], dir: &Path) -> String {
     if let Err(err) = std::fs::create_dir_all(dir) {
-        return format!("Ordner {} nicht anlegbar: {err}", dir.display());
+        return tf(
+            "mail.app.save.dir_failed",
+            &[
+                ("dir", &dir.display().to_string()),
+                ("err", &err.to_string()),
+            ],
+        );
     }
     let mut saved = Vec::new();
     for item in items {
         let target = unique_path(&dir.join(safe_name(&item.filename)));
         match copy_to(&item.source, &target) {
             Ok(()) => saved.push(target),
-            Err(err) => return format!("Speichern von {} fehlgeschlagen: {err}", item.filename),
+            Err(err) => {
+                return tf(
+                    "mail.app.save.file_failed",
+                    &[("file", &item.filename), ("err", &err.to_string())],
+                )
+            }
         }
     }
     match saved.as_slice() {
-        [one] => format!("Gespeichert: {}", one.display()),
-        _ => format!("{} Anhänge gespeichert in {}", saved.len(), dir.display()),
+        [one] => tf(
+            "mail.app.save.saved",
+            &[("path", &one.display().to_string())],
+        ),
+        _ => tnf(
+            "mail.app.save.saved_in",
+            saved.len(),
+            &[("dir", &dir.display().to_string())],
+        ),
     }
 }
 
@@ -73,7 +96,7 @@ pub fn safe_name(name: &str) -> String {
         .collect();
     let cleaned = cleaned.trim().trim_start_matches('.').to_string();
     if cleaned.is_empty() {
-        "anhang".into()
+        t("mail.app.save.fallback_name")
     } else {
         cleaned
     }
@@ -131,6 +154,7 @@ enum Dialog {
 
 fn ask_save_path(suggested: &Path) -> Dialog {
     let s = suggested.to_string_lossy().into_owned();
+    let title = t("mail.app.save.title_one");
     run_dialog(&[
         (
             "zenity",
@@ -139,7 +163,7 @@ fn ask_save_path(suggested: &Path) -> Dialog {
                 "--save".into(),
                 "--confirm-overwrite".into(),
                 format!("--filename={s}"),
-                "--title=Anhang speichern unter".into(),
+                format!("--title={title}"),
             ],
         ),
         (
@@ -148,7 +172,7 @@ fn ask_save_path(suggested: &Path) -> Dialog {
                 "--getsavefilename".into(),
                 s.clone(),
                 "--title".into(),
-                "Anhang speichern unter".into(),
+                title.clone(),
             ],
         ),
     ])
@@ -156,6 +180,7 @@ fn ask_save_path(suggested: &Path) -> Dialog {
 
 fn ask_directory(start: &Path) -> Dialog {
     let s = format!("{}/", start.to_string_lossy());
+    let title = t("mail.app.save.title_many");
     run_dialog(&[
         (
             "zenity",
@@ -163,7 +188,7 @@ fn ask_directory(start: &Path) -> Dialog {
                 "--file-selection".into(),
                 "--directory".into(),
                 format!("--filename={s}"),
-                "--title=Anhänge speichern in".into(),
+                format!("--title={title}"),
             ],
         ),
         (
@@ -172,7 +197,7 @@ fn ask_directory(start: &Path) -> Dialog {
                 "--getexistingdirectory".into(),
                 s.clone(),
                 "--title".into(),
-                "Anhänge speichern in".into(),
+                title.clone(),
             ],
         ),
     ])
@@ -207,6 +232,7 @@ mod tests {
 
     #[test]
     fn names_are_made_safe() {
+        vexel_mail_core::i18n::set_locale("de");
         assert_eq!(safe_name("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(safe_name(".bashrc"), "bashrc");
         assert_eq!(safe_name("  "), "anhang");
@@ -215,6 +241,7 @@ mod tests {
 
     #[test]
     fn existing_files_are_not_overwritten() {
+        vexel_mail_core::i18n::set_locale("de");
         let dir = std::env::temp_dir().join(format!("vexel-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("a.pdf");
