@@ -4126,8 +4126,31 @@ impl MailRenderer {
                         c_text_muted,
                     ));
                 }
+                // Priority when room is short: best suggestion, then "learn", then the rest;
+                // shown in reading order (suggestions first).
                 chips.push((format!("„{word}“ lernen"), UiHit::SpellAddWord, c_text_sec));
-                for (label, hit, fg) in chips {
+                let learn_idx = chips.len() - 1;
+                let mut priority: Vec<usize> = (0..chips.len()).collect();
+                if learn_idx > 1 {
+                    priority.retain(|&i| i != learn_idx);
+                    priority.insert(1, learn_idx);
+                }
+                let mut used = 0.0;
+                let mut keep = vec![false; chips.len()];
+                for i in priority {
+                    let w = text.measure_width(&chips[i].0, chip_style) + 18.0 * s;
+                    if cx + used + w > right {
+                        break;
+                    }
+                    used += w;
+                    keep[i] = true;
+                }
+                let fitted: Vec<_> = chips
+                    .into_iter()
+                    .zip(keep)
+                    .filter_map(|(chip, k)| k.then_some(chip))
+                    .collect();
+                for (label, hit, fg) in fitted {
                     let w = text.measure_width(&label, chip_style) + 14.0 * s;
                     if cx + w > right {
                         break;
@@ -4151,22 +4174,30 @@ impl MailRenderer {
                     cx += w + 4.0 * s;
                 }
             } else {
-                text.draw_text(
-                    canvas,
-                    "Ctrl+B/I/E · Markdown",
-                    fbx as i32,
-                    fy as i32,
-                    (mx0 + mw - 12.0 * s - fbx).max(30.0) as i32,
-                    fmt_h as i32,
-                    TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 9.6 * s,
-                        color: c_text_muted,
-                        align: TextAlign::Right,
-                        ..TextStyle::default()
-                    },
-                );
+                // Right-aligned hint, shortened (or left out) when the buttons leave too little room.
+                let hint_style = TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 9.6 * s,
+                    color: c_text_muted,
+                    align: TextAlign::Right,
+                    ..TextStyle::default()
+                };
+                let room = mx0 + mw - 12.0 * s - fbx;
+                let hint = ["Ctrl+B/I/E · Markdown", "Markdown"]
+                    .into_iter()
+                    .find(|h| text.measure_width(h, hint_style) <= room);
+                if let Some(hint) = hint {
+                    text.draw_text(
+                        canvas,
+                        hint,
+                        fbx as i32,
+                        fy as i32,
+                        room as i32,
+                        fmt_h as i32,
+                        hint_style,
+                    );
+                }
             }
             fy += fmt_h + 6.0 * s;
 
