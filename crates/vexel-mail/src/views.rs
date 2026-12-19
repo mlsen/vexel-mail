@@ -26,7 +26,8 @@ pub enum ContactFilter {
 
 pub struct MoveFolderModalState {
     pub open: bool,
-    pub message_id: String,
+    /// The mails the dialog was opened for (the open one or a multi-selection).
+    pub message_ids: Vec<String>,
     pub account_id: String,
 }
 
@@ -34,7 +35,7 @@ impl MoveFolderModalState {
     pub fn new() -> Self {
         Self {
             open: false,
-            message_id: String::new(),
+            message_ids: Vec::new(),
             account_id: String::new(),
         }
     }
@@ -1415,9 +1416,13 @@ pub fn render_move_folder_modal(
         0.0,
         pal.surface,
     );
+    let title = match modal.message_ids.len() {
+        0 | 1 => "In Ordner verschieben".to_string(),
+        n => format!("{n} Nachrichten verschieben"),
+    };
     text.draw_text(
         canvas,
-        "In Ordner verschieben",
+        &title,
         (mx0 + 12.0 * s) as i32,
         my0 as i32,
         (mw - 48.0 * s) as i32,

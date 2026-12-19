@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vexel_mail_core::{
     count_external_images, parse_message_blocks, Account, CalendarEvent, Contact,
@@ -94,6 +94,12 @@ pub enum UiHit {
     FlagBtn,
     ToggleUnreadBtn,
     ArchiveBtn,
+    /// Toast button: bring back the last deleted/archived/moved mails.
+    Undo,
+    /// Leave the multi-selection.
+    ClearSelection,
+    /// Click target that intentionally does nothing (e.g. the undo toast's body).
+    ToastBody,
     MoveBtn,
     MoveModalClose,
     MoveToFolder(String),
@@ -1015,6 +1021,10 @@ pub struct MailRenderInput<'a> {
     pub messages: &'a [(Message, usize)],
     pub selected_id: Option<&'a str>,
     pub selected_message: Option<&'a Message>,
+    /// Ctrl/Shift multi-selection; when it holds 2+ mails the reader shows bulk actions.
+    pub multi_selected: &'a HashSet<String>,
+    /// Text of the undo toast while a move can still be undone.
+    pub undo_label: Option<&'a str>,
     pub events: &'a [CalendarEvent],
     pub selected_event_id: Option<&'a str>,
     pub cal_year: i32,
@@ -1740,7 +1750,11 @@ impl MailRenderer {
                 for (msg, att_count) in input.messages {
                     if cy + card_h >= cards_y && cy <= cards_y + cards_h {
                         let card_rect = UiRect::new(cx, cy, cw, card_h);
-                        let selected = input.selected_id == Some(msg.id.as_str());
+                        let selected = if input.multi_selected.is_empty() {
+                            input.selected_id == Some(msg.id.as_str())
+                        } else {
+                            input.multi_selected.contains(&msg.id)
+                        };
                         let hovered =
                             card_rect.contains(mx, my) && self.list_viewport.contains(mx, my);
 
@@ -2053,7 +2067,106 @@ impl MailRenderer {
             let reader_top_h = (body_h - quick_h).max(1.0);
             self.reader_viewport = UiRect::new(reader_x, body_y, reader_w, reader_top_h);
 
-            if let Some(msg) = selected_msg {
+            if input.multi_selected.len() >= 2 {
+                self.reader_max_scroll = 0.0;
+                let n = input.multi_selected.len();
+                let unread_any = input
+                    .messages
+                    .iter()
+                    .any(|(m, _)| m.unread && input.multi_selected.contains(&m.id));
+                let flagged_all = input
+                    .messages
+                    .iter()
+                    .filter(|(m, _)| input.multi_selected.contains(&m.id))
+                    .all(|(m, _)| m.flagged);
+                let cy = body_y + (body_h * 0.32).max(40.0 * s);
+                text.draw_text(
+                    canvas,
+                    &format!("{n} Nachrichten ausgewählt"),
+                    reader_x as i32,
+                    cy as i32,
+                    reader_w as i32,
+                    (28.0 * s) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 16.0 * s,
+                        bold: true,
+                        color: c_text,
+                        align: TextAlign::Center,
+                        ..TextStyle::default()
+                    },
+                );
+                text.draw_text(
+                    canvas,
+                    "Strg-Klick: einzeln  ·  Umschalt-Klick / Umschalt+↑↓: Bereich  ·  Strg+A: alle  ·  Esc: aufheben",
+                    reader_x as i32,
+                    (cy + 28.0 * s) as i32,
+                    reader_w as i32,
+                    (20.0 * s) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 10.8 * s,
+                        color: c_text_muted,
+                        align: TextAlign::Center,
+                        ..TextStyle::default()
+                    },
+                );
+                let actions: [(&str, UiHit, Color); 6] = [
+                    ("Archivieren  e", UiHit::ArchiveBtn, c_text),
+                    ("Löschen  d", UiHit::DeleteBtn, c_err),
+                    ("Verschieben…  m", UiHit::MoveBtn, c_text),
+                    (
+                        if unread_any {
+                            "Als gelesen  u"
+                        } else {
+                            "Als ungelesen  u"
+                        },
+                        UiHit::ToggleUnreadBtn,
+                        c_text,
+                    ),
+                    (
+                        if flagged_all {
+                            "Stern entfernen  s"
+                        } else {
+                            "Stern setzen  s"
+                        },
+                        UiHit::FlagBtn,
+                        c_text,
+                    ),
+                    ("Auswahl aufheben", UiHit::ClearSelection, c_text_sec),
+                ];
+                let bw = 150.0 * s;
+                let bh = 28.0 * s;
+                let gap = 8.0 * s;
+                let cols =
+                    (((reader_w - 32.0 * s + gap) / (bw + gap)).floor() as usize).clamp(1, 3);
+                let grid_w = cols as f32 * bw + (cols as f32 - 1.0) * gap;
+                let gx = reader_x + (reader_w - grid_w) * 0.5;
+                let gy = cy + 62.0 * s;
+                for (i, (label, hit, fg)) in actions.into_iter().enumerate() {
+                    let r = UiRect::new(
+                        gx + (i % cols) as f32 * (bw + gap),
+                        gy + (i / cols) as f32 * (bh + gap),
+                        bw,
+                        bh,
+                    );
+                    draw_subtle_button(
+                        canvas,
+                        text,
+                        r,
+                        label,
+                        r.contains(mx, my),
+                        c_bg,
+                        c_hover,
+                        c_border_soft,
+                        fg,
+                        ui_font,
+                        11.6 * s,
+                        s,
+                    );
+                    self.hits.push((r, hit));
+                }
+            } else if let Some(msg) = selected_msg {
                 let pad = (18.0 * s).round();
                 let header_h = (114.0 * s).round();
 
@@ -3078,6 +3191,59 @@ impl MailRenderer {
                 status_h as i32,
                 hints_style,
             );
+        }
+
+        // Undo toast: floats above the status bar while a delete/archive/move is undoable.
+        if let Some(label) = input.undo_label.filter(|_| input.mode == AppMode::Mail) {
+            let label_style = TextStyle {
+                font_family: ui_font,
+                size: 12.0 * s,
+                color: c_text,
+                ..TextStyle::default()
+            };
+            let btn_lbl = "Rückgängig  Strg+Z";
+            let btn_style = TextStyle {
+                font_family: ui_font,
+                size: 12.0 * s,
+                bold: true,
+                color: c_accent,
+                align: TextAlign::Center,
+                ..TextStyle::default()
+            };
+            let lw = text.measure_width(label, label_style);
+            let bw = text.measure_width(btn_lbl, btn_style) + 20.0 * s;
+            let th = 36.0 * s;
+            let tw = (lw + bw + 44.0 * s).min(w - 24.0 * s);
+            let tx = ((w - tw) * 0.5).round();
+            let ty = st_y - th - 12.0 * s;
+            canvas.fill_rounded_rect(tx, ty, tw, th, 8.0 * s, c_titlebar);
+            canvas.stroke_rounded_rect(tx, ty, tw, th, 8.0 * s, 1.0, c_accent_border);
+            text.draw_text_ellipsized(
+                canvas,
+                label,
+                (tx + 16.0 * s) as i32,
+                ty as i32,
+                (tw - bw - 32.0 * s).max(20.0 * s) as i32,
+                th as i32,
+                label_style,
+            );
+            let br = UiRect::new(tx + tw - bw - 8.0 * s, ty + 5.0 * s, bw, th - 10.0 * s);
+            if br.contains(mx, my) {
+                canvas.fill_rounded_rect(br.x, br.y, br.w, br.h, 5.0 * s, c_accent_soft);
+            }
+            text.draw_text(
+                canvas,
+                btn_lbl,
+                br.x as i32,
+                br.y as i32,
+                br.w as i32,
+                br.h as i32,
+                btn_style,
+            );
+            // The whole toast swallows clicks, so a near miss doesn't select the mail below.
+            self.hits
+                .push((UiRect::new(tx, ty, tw, th), UiHit::ToastBody));
+            self.hits.push((br, UiHit::Undo));
         }
 
         // ===================================================================
@@ -5288,6 +5454,7 @@ mod tests {
         let mut event_modal = NewEventModalState::new();
         let mut contact_modal = NewContactModalState::new();
 
+        let multi = HashSet::new();
         let mut input = MailRenderInput {
             mode: AppMode::Mail,
             theme: &theme,
@@ -5300,6 +5467,8 @@ mod tests {
             messages: &messages,
             selected_id: Some(&messages[0].0.id),
             selected_message: selected_msg.as_ref(),
+            multi_selected: &multi,
+            undo_label: None,
             events: &events,
             selected_event_id: events.first().map(|e| e.id.as_str()),
             cal_year: 2026,
@@ -5345,6 +5514,35 @@ mod tests {
             .iter()
             .any(|(_, h)| matches!(h, UiHit::SelectMessage(_))));
         assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::MoveBtn));
+
+        // Multi-selection shows the bulk actions, a pending move the undo toast.
+        let multi2: HashSet<String> = messages.iter().take(2).map(|(m, _)| m.id.clone()).collect();
+        input.multi_selected = &multi2;
+        input.undo_label = Some("Nachricht archiviert");
+        renderer.render(
+            &mut canvas,
+            &mut text,
+            &input,
+            &mut search,
+            &mut quick_reply,
+            &mut compose,
+            &mut account_modal,
+            &move_modal,
+            &mut event_modal,
+            &mut contact_modal,
+            1.0,
+        );
+        assert!(renderer
+            .hits
+            .iter()
+            .any(|(_, h)| *h == UiHit::ClearSelection));
+        assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::Undo));
+        assert!(!renderer
+            .hits
+            .iter()
+            .any(|(_, h)| *h == UiHit::QuickReplySend));
+        input.multi_selected = &multi;
+        input.undo_label = None;
 
         // Verify Calendar mode renders cleanly
         input.mode = AppMode::Calendar;

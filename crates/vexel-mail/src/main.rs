@@ -4,7 +4,7 @@ mod views;
 mod waker;
 mod worker;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -67,9 +67,18 @@ use crate::views::{
     AppMode, ContactFilter, MoveFolderModalState, NewContactModalState, NewEventModalState,
 };
 use crate::waker::Waker;
-use crate::worker::{spawn_detached, SyncWorker, WorkerCmd, WorkerEvent};
+use crate::worker::{spawn_detached, PendingMove, SyncWorker, WorkerCmd, WorkerEvent};
 
 const BTN_LEFT: u32 = 0x110;
+/// How long a delete/archive/move can be undone before it is carried out on the server.
+const UNDO_WINDOW: Duration = Duration::from_secs(7);
+
+/// Moves staged for the undo window: `(message id, target folder id)`.
+struct UndoBatch {
+    moves: Vec<(String, String)>,
+    label: String,
+    deadline: Instant,
+}
 const COMPOSE_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Parser)]
@@ -635,6 +644,13 @@ struct MailApp {
     /// List index of the selection when it was last seen in `messages`; used to pick the
     /// neighbour after the selected mail left the list (deleted, archived, filtered out).
     selected_idx: usize,
+    /// Mails picked with Ctrl/Shift-click, Shift+↑/↓ or Ctrl+A; actions apply to all of them.
+    multi_selected: HashSet<String>,
+    /// Range start (list index) of a Shift selection, and its moving end.
+    multi_anchor: Option<usize>,
+    multi_cursor: Option<usize>,
+    /// Delete/archive/move that can still be undone: hidden from the list, not yet moved.
+    undo: Option<UndoBatch>,
     /// Drafts whose sending failed, waiting to be reopened in compose.
     failed_drafts: std::collections::VecDeque<Box<OutgoingDraft>>,
     /// Last crash-protection snapshot of the open compose window (time, content hash).
@@ -721,6 +737,16 @@ impl MailApp {
                 self.list_limit,
             )
             .unwrap_or_default();
+        if let Some(undo) = &self.undo {
+            let hidden: HashSet<&str> = undo.moves.iter().map(|(id, _)| id.as_str()).collect();
+            self.messages
+                .retain(|(m, _)| !hidden.contains(m.id.as_str()));
+        }
+        if !self.multi_selected.is_empty() {
+            let listed: HashSet<&str> = self.messages.iter().map(|(m, _)| m.id.as_str()).collect();
+            self.multi_selected
+                .retain(|id| listed.contains(id.as_str()));
+        }
 
         let had_selection = self.selected_id.is_some();
         let fresh = self
@@ -737,10 +763,16 @@ impl MailApp {
                 // merely filtered out (e.g. read under the "Ungelesen" filter by a background
                 // sync): keep showing it instead of silently switching the reader to another
                 // mail. Otherwise (deleted, archived, moved) select its neighbour, not the top.
-                let gone = match (&fresh, &self.selected_message) {
-                    (Some(new), Some(old)) => new.folder_id != old.folder_id,
-                    _ => true,
-                };
+                let staged = self.undo.as_ref().is_some_and(|u| {
+                    self.selected_id
+                        .as_deref()
+                        .is_some_and(|id| u.moves.iter().any(|(m, _)| m == id))
+                });
+                let gone = staged
+                    || match (&fresh, &self.selected_message) {
+                        (Some(new), Some(old)) => new.folder_id != old.folder_id,
+                        _ => true,
+                    };
                 if !gone && self.search_input.text().is_empty() {
                     self.selected_message = fresh;
                 } else {
@@ -1657,98 +1689,331 @@ impl MailApp {
         self.worker.send(WorkerCmd::SaveContact(ct));
     }
 
-    fn move_message_to_folder(&mut self, message_id: &str, target_folder_id: &str) {
-        // Move exactly the mail the dialog was opened for, even if a background sync changed
-        // the selection meanwhile.
-        let Some(msg) = self.store.get_message(message_id).ok().flatten() else {
-            return;
-        };
-        let from_remote = self.folder_remote_name(&msg.folder_id);
-        let target_folder = self
+    /// The mails an action applies to: the multi-selection (in list order), else the open one.
+    fn action_targets(&self) -> Vec<Message> {
+        if !self.multi_selected.is_empty() {
+            return self
+                .messages
+                .iter()
+                .filter(|(m, _)| self.multi_selected.contains(&m.id))
+                .map(|(m, _)| m.clone())
+                .collect();
+        }
+        self.selected_message().cloned().into_iter().collect()
+    }
+
+    fn move_messages_to_folder(&mut self, message_ids: &[String], target_folder_id: &str) {
+        let Some(tf) = self
             .folders
             .iter()
             .find(|f| f.id == target_folder_id)
-            .cloned();
-        let Some(tf) = target_folder else {
+            .cloned()
+        else {
             return;
         };
-        if self
-            .store
-            .move_message_to_folder(&msg.id, target_folder_id)
-            .is_ok()
-        {
-            let remote = matches!(
+        // Move exactly the mails the dialog was opened for, even if a background sync changed
+        // the selection meanwhile.
+        let moves: Vec<(String, String)> = message_ids
+            .iter()
+            .filter_map(|id| self.store.get_message(id).ok().flatten())
+            .filter(|m| m.folder_id != tf.id && m.account_id == tf.account_id)
+            .map(|m| (m.id, tf.id.clone()))
+            .collect();
+        let label = match moves.len() {
+            0 => return,
+            1 => format!("Verschoben nach {}", tf.name),
+            n => format!("{n} Nachrichten verschoben nach {}", tf.name),
+        };
+        self.stage_moves(moves, label);
+    }
+
+    fn move_selected_to_role(&mut self, target_role: FolderRole) {
+        let targets = self.action_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let what = match target_role {
+            FolderRole::Trash => "Papierkorb",
+            FolderRole::Archive => "Archiv",
+            FolderRole::Spam => "Spam",
+            _ => "Zielordner",
+        };
+        let mut dests: HashMap<String, Option<Folder>> = HashMap::new();
+        let mut moves = Vec::new();
+        let mut already = 0usize;
+        let mut no_dest = 0usize;
+        for msg in &targets {
+            let dest = dests
+                .entry(msg.account_id.clone())
+                .or_insert_with(|| {
+                    self.store
+                        .folder_by_role(&msg.account_id, target_role)
+                        .ok()
+                        .flatten()
+                })
+                .clone();
+            match dest {
+                Some(d) if d.id == msg.folder_id => already += 1,
+                Some(d) => moves.push((msg.id.clone(), d.id)),
+                None => no_dest += 1,
+            }
+        }
+        if moves.is_empty() {
+            self.set_status(if no_dest > 0 {
+                format!("Kein {what}-Ordner für dieses Konto gefunden")
+            } else if already == 1 {
+                format!("Bereits im {what}")
+            } else {
+                format!("Bereits alle im {what}")
+            });
+            return;
+        }
+        let n = moves.len();
+        let label = match (target_role, n) {
+            (FolderRole::Archive, 1) => "Nachricht archiviert".to_string(),
+            (FolderRole::Archive, n) => format!("{n} Nachrichten archiviert"),
+            (FolderRole::Trash, 1) => "In den Papierkorb verschoben".to_string(),
+            (FolderRole::Trash, n) => format!("{n} Nachrichten in den Papierkorb verschoben"),
+            (FolderRole::Spam, 1) => "Als Spam verschoben".to_string(),
+            (FolderRole::Spam, n) => format!("{n} Nachrichten als Spam verschoben"),
+            (_, 1) => format!("Verschoben ({what})"),
+            (_, n) => format!("{n} Nachrichten verschoben ({what})"),
+        };
+        self.stage_moves(moves, label);
+    }
+
+    /// Hides the mails right away but moves them only when the undo window has passed (or the
+    /// next move/exit commits it): until then, "Rückgängig" just shows them again.
+    fn stage_moves(&mut self, moves: Vec<(String, String)>, label: String) {
+        self.commit_undo();
+        self.multi_selected.clear();
+        self.multi_anchor = None;
+        self.multi_cursor = None;
+        self.undo = Some(UndoBatch {
+            moves,
+            label,
+            deadline: Instant::now() + UNDO_WINDOW,
+        });
+        self.reload_from_store();
+        self.dirty = true;
+    }
+
+    /// Carries out the staged moves: local cache now, server via the worker.
+    fn commit_undo(&mut self) -> bool {
+        let Some(batch) = self.undo.take() else {
+            return false;
+        };
+        let mut remote_moves = Vec::new();
+        for (id, to_folder_id) in batch.moves {
+            // Gone meanwhile (deleted by a sync) or moved elsewhere: nothing to do.
+            let Some(msg) = self.store.get_message(&id).ok().flatten() else {
+                continue;
+            };
+            let Some(tf) = self.store.folder_by_id(&to_folder_id).ok().flatten() else {
+                continue;
+            };
+            if msg.folder_id == tf.id || self.store.move_message_to_folder(&id, &tf.id).is_err() {
+                continue;
+            }
+            if matches!(
                 msg.account_protocol,
                 ProtocolKind::Imap | ProtocolKind::Exchange365
-            );
-            if remote {
-                let _ = self.store.mark_remote_pending(&msg.id);
-            }
-            self.reload_from_store();
-            self.set_status(format!("Verschoben nach {}", tf.name));
-            if remote {
-                self.worker.send(WorkerCmd::MoveMessage {
+            ) {
+                let _ = self.store.mark_remote_pending(&id);
+                remote_moves.push(PendingMove {
                     account_id: msg.account_id,
                     message_id: msg.id,
+                    from_remote: self.folder_remote_name(&msg.folder_id),
                     from_folder_id: msg.folder_id,
-                    from_remote,
                     to_folder_id: tf.id,
                     to_remote: tf.remote_name,
                     remote_uid: msg.remote_uid,
                 });
             }
         }
+        let any_remote = !remote_moves.is_empty();
+        if any_remote {
+            self.worker.send(WorkerCmd::MoveMessages(remote_moves));
+        }
+        self.reload_from_store();
+        any_remote
     }
 
-    fn move_selected_to_role(&mut self, target_role: FolderRole, label: &str) {
-        let Some(msg) = self.selected_message().cloned() else {
+    fn undo_last(&mut self) {
+        let Some(batch) = self.undo.take() else {
+            self.set_status("Nichts zum Rückgängigmachen");
             return;
         };
-        let from_remote = self.folder_remote_name(&msg.folder_id);
-        let dest = self
-            .store
-            .folder_by_role(&msg.account_id, target_role)
-            .ok()
-            .flatten();
-        let Some(dest_folder) = dest.as_ref() else {
-            let what = match target_role {
-                FolderRole::Trash => "Papierkorb",
-                FolderRole::Archive => "Archiv",
-                _ => "Zielordner",
-            };
-            self.set_status(format!("Kein {what}-Ordner für dieses Konto gefunden"));
-            return;
-        };
-        if dest_folder.id == msg.folder_id {
-            self.set_status(format!("Bereits in {}", dest_folder.name));
+        self.reload_from_store();
+        let ids: Vec<String> = batch.moves.into_iter().map(|(id, _)| id).collect();
+        if let Some(first) = ids.first().cloned() {
+            self.selected_id = None;
+            self.select_message_by_id(first);
+            if ids.len() > 1 {
+                self.multi_selected = ids.into_iter().collect();
+            }
+            if let Some(idx) = self.selected_list_position() {
+                self.ensure_list_index_visible(idx);
+            }
+        }
+        self.set_status("Rückgängig gemacht");
+    }
+
+    fn tick_undo(&mut self) {
+        if self
+            .undo
+            .as_ref()
+            .is_some_and(|u| Instant::now() >= u.deadline)
+        {
+            self.commit_undo();
+            self.dirty = true;
+        }
+    }
+
+    fn clear_multi_selection(&mut self) {
+        self.multi_selected.clear();
+        self.multi_anchor = None;
+        self.multi_cursor = None;
+        self.dirty = true;
+    }
+
+    fn list_index_of(&self, id: &str) -> Option<usize> {
+        self.messages.iter().position(|(m, _)| m.id == id)
+    }
+
+    /// Ctrl-click: add/remove one mail.
+    fn toggle_multi(&mut self, id: String) {
+        if self.multi_selected.is_empty() {
+            if let Some(cur) = self.selected_id.clone() {
+                if cur != id && self.list_index_of(&cur).is_some() {
+                    self.multi_selected.insert(cur);
+                }
+            }
+        }
+        if !self.multi_selected.remove(&id) {
+            self.multi_selected.insert(id.clone());
+        }
+        self.multi_anchor = self.list_index_of(&id);
+        self.multi_cursor = self.multi_anchor;
+        if self.multi_selected.len() == 1 {
+            // A single remaining mail is just the normal selection again.
+            let only = self.multi_selected.drain().next().unwrap_or(id);
+            self.clear_multi_selection();
+            self.select_message_by_id(only);
+        }
+        self.dirty = true;
+    }
+
+    /// Shift-click / Shift+↑↓: select the range from the anchor to `idx`.
+    fn select_range_to(&mut self, idx: usize) {
+        if self.messages.is_empty() {
             return;
         }
+        let idx = idx.min(self.messages.len() - 1);
+        let anchor = self
+            .multi_anchor
+            .or_else(|| self.selected_list_position())
+            .unwrap_or(idx);
+        self.multi_anchor = Some(anchor);
+        self.multi_cursor = Some(idx);
+        let (lo, hi) = if anchor <= idx {
+            (anchor, idx)
+        } else {
+            (idx, anchor)
+        };
+        self.multi_selected = self.messages[lo..=hi]
+            .iter()
+            .map(|(m, _)| m.id.clone())
+            .collect();
+        if self.multi_selected.len() == 1 {
+            let id = self.messages[idx].0.id.clone();
+            self.multi_selected.clear();
+            self.select_message_by_id(id);
+        }
+        self.ensure_list_index_visible(idx);
+        self.dirty = true;
+    }
 
-        if self
-            .store
-            .move_message_to_role(&msg.id, target_role)
-            .is_ok()
-        {
-            let remote = matches!(
-                msg.account_protocol,
-                ProtocolKind::Imap | ProtocolKind::Exchange365
-            ) && dest.is_some();
-            if remote {
-                let _ = self.store.mark_remote_pending(&msg.id);
+    fn extend_selection(&mut self, delta: isize) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let cur = self
+            .multi_cursor
+            .or_else(|| self.selected_list_position())
+            .unwrap_or(0);
+        let next = (cur as isize + delta).clamp(0, self.messages.len() as isize - 1) as usize;
+        self.select_range_to(next);
+    }
+
+    fn select_all_listed(&mut self) {
+        if self.messages.len() < 2 {
+            return;
+        }
+        self.multi_selected = self.messages.iter().map(|(m, _)| m.id.clone()).collect();
+        self.multi_anchor = Some(0);
+        self.multi_cursor = Some(self.messages.len() - 1);
+        self.set_status(format!(
+            "{} Nachrichten ausgewählt",
+            self.multi_selected.len()
+        ));
+    }
+
+    fn set_unread_for(&mut self, msg: &Message, unread: bool) {
+        if msg.unread == unread || self.store.set_unread(&msg.id, unread).is_err() {
+            return;
+        }
+        if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == msg.id) {
+            hdr.unread = unread;
+        }
+        if let Some(sel) = self.selected_message.as_mut().filter(|m| m.id == msg.id) {
+            sel.unread = unread;
+        }
+        if msg.folder_role == FolderRole::Inbox {
+            if unread {
+                self.counts.unread_inbox += 1;
+            } else {
+                self.counts.unread_inbox = self.counts.unread_inbox.saturating_sub(1);
             }
-            self.reload_from_store();
-            self.set_status(label);
-            if let (true, Some(dest)) = (remote, dest) {
-                self.worker.send(WorkerCmd::MoveMessage {
-                    account_id: msg.account_id,
-                    message_id: msg.id,
-                    from_folder_id: msg.folder_id,
-                    from_remote,
-                    to_folder_id: dest.id,
-                    to_remote: dest.remote_name,
-                    remote_uid: msg.remote_uid,
-                });
-            }
+        }
+        if matches!(
+            msg.account_protocol,
+            ProtocolKind::Imap | ProtocolKind::Exchange365
+        ) {
+            self.worker.send(WorkerCmd::SetRead {
+                account_id: msg.account_id.clone(),
+                folder_remote: self.folder_remote_name(&msg.folder_id),
+                remote_uid: msg.remote_uid.clone(),
+                read: !unread,
+            });
+        }
+    }
+
+    fn set_flagged_for(&mut self, msg: &Message, flagged: bool) {
+        if msg.flagged == flagged || self.store.set_flagged(&msg.id, flagged).is_err() {
+            return;
+        }
+        if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == msg.id) {
+            hdr.flagged = flagged;
+        }
+        if let Some(sel) = self.selected_message.as_mut().filter(|m| m.id == msg.id) {
+            sel.flagged = flagged;
+        }
+        if flagged {
+            self.counts.flagged_total += 1;
+        } else {
+            self.counts.flagged_total = self.counts.flagged_total.saturating_sub(1);
+        }
+        if matches!(
+            msg.account_protocol,
+            ProtocolKind::Imap | ProtocolKind::Exchange365
+        ) {
+            self.worker.send(WorkerCmd::SetFlagged {
+                account_id: msg.account_id.clone(),
+                folder_remote: self.folder_remote_name(&msg.folder_id),
+                remote_uid: msg.remote_uid.clone(),
+                flagged,
+            });
         }
     }
 
@@ -1871,7 +2136,18 @@ impl MailApp {
             }
             UiHit::SelectMessage(id) => {
                 self.focus = FocusTarget::None;
-                self.select_message_by_id(id);
+                if self.modifiers.ctrl {
+                    self.toggle_multi(id);
+                } else if self.modifiers.shift {
+                    if let Some(idx) = self.list_index_of(&id) {
+                        self.select_range_to(idx);
+                    }
+                } else {
+                    if !self.multi_selected.is_empty() {
+                        self.clear_multi_selection();
+                    }
+                    self.select_message_by_id(id);
+                }
             }
             UiHit::LoadOlder => self.load_older_mail(),
             UiHit::SearchServer => self.search_on_server(),
@@ -1879,9 +2155,15 @@ impl MailApp {
             UiHit::ReplyAllBtn => self.open_compose_reply_all(),
             UiHit::ForwardBtn => self.open_compose_forward(),
             UiHit::MoveBtn => {
-                if let Some(msg) = self.selected_message().cloned() {
-                    self.move_modal.message_id = msg.id;
-                    self.move_modal.account_id = msg.account_id;
+                let targets = self.action_targets();
+                if let Some(first) = targets.first() {
+                    let account_id = first.account_id.clone();
+                    if targets.iter().any(|m| m.account_id != account_id) {
+                        self.set_status("Verschieben geht nur innerhalb eines Kontos");
+                        return;
+                    }
+                    self.move_modal.message_ids = targets.into_iter().map(|m| m.id).collect();
+                    self.move_modal.account_id = account_id;
                     self.move_modal.open = true;
                     self.dirty = true;
                 }
@@ -1892,89 +2174,47 @@ impl MailApp {
             }
             UiHit::MoveToFolder(folder_id) => {
                 self.move_modal.open = false;
-                let message_id = self.move_modal.message_id.clone();
-                self.move_message_to_folder(&message_id, &folder_id);
+                let ids = std::mem::take(&mut self.move_modal.message_ids);
+                self.move_messages_to_folder(&ids, &folder_id);
             }
             UiHit::FlagBtn => {
-                if let Some(msg) = self.selected_message().cloned() {
-                    if let Ok(flagged) = self.store.toggle_flagged(&msg.id) {
-                        if let Some((hdr, _)) =
-                            self.messages.iter_mut().find(|(m, _)| m.id == msg.id)
-                        {
-                            hdr.flagged = flagged;
-                        }
-                        if let Some(ref mut sel) = self.selected_message {
-                            sel.flagged = flagged;
-                        }
-                        if flagged {
-                            self.counts.flagged_total += 1;
-                        } else {
-                            self.counts.flagged_total = self.counts.flagged_total.saturating_sub(1);
-                        }
-                        self.set_status(if flagged {
-                            "Nachricht markiert"
-                        } else {
-                            "Markierung entfernt"
-                        });
-                        if matches!(
-                            msg.account_protocol,
-                            ProtocolKind::Imap | ProtocolKind::Exchange365
-                        ) {
-                            self.worker.send(WorkerCmd::SetFlagged {
-                                account_id: msg.account_id,
-                                folder_remote: self.folder_remote_name(&msg.folder_id),
-                                remote_uid: msg.remote_uid,
-                                flagged,
-                            });
-                        }
+                let targets = self.action_targets();
+                if !targets.is_empty() {
+                    let flag = !targets.iter().all(|m| m.flagged);
+                    for msg in &targets {
+                        self.set_flagged_for(msg, flag);
                     }
+                    let n = targets.len();
+                    self.set_status(match (flag, n) {
+                        (true, 1) => "Nachricht markiert".to_string(),
+                        (false, 1) => "Markierung entfernt".to_string(),
+                        (true, n) => format!("{n} Nachrichten markiert"),
+                        (false, n) => format!("Markierung bei {n} Nachrichten entfernt"),
+                    });
                 }
             }
             UiHit::ToggleUnreadBtn => {
-                if let Some(msg) = self.selected_message().cloned() {
-                    let next_unread = !msg.unread;
-                    if self.store.set_unread(&msg.id, next_unread).is_ok() {
-                        if let Some((hdr, _)) =
-                            self.messages.iter_mut().find(|(m, _)| m.id == msg.id)
-                        {
-                            hdr.unread = next_unread;
-                        }
-                        if let Some(ref mut sel) = self.selected_message {
-                            sel.unread = next_unread;
-                        }
-                        if msg.folder_role == FolderRole::Inbox {
-                            if next_unread {
-                                self.counts.unread_inbox += 1;
-                            } else {
-                                self.counts.unread_inbox =
-                                    self.counts.unread_inbox.saturating_sub(1);
-                            }
-                        }
-                        self.set_status(if next_unread {
-                            "Als ungelesen markiert"
-                        } else {
-                            "Als gelesen markiert"
-                        });
-                        if matches!(
-                            msg.account_protocol,
-                            ProtocolKind::Imap | ProtocolKind::Exchange365
-                        ) {
-                            self.worker.send(WorkerCmd::SetRead {
-                                account_id: msg.account_id,
-                                folder_remote: self.folder_remote_name(&msg.folder_id),
-                                remote_uid: msg.remote_uid,
-                                read: !next_unread,
-                            });
-                        }
+                let targets = self.action_targets();
+                if !targets.is_empty() {
+                    // Any unread among them → all read; all read → all unread.
+                    let unread = !targets.iter().any(|m| m.unread);
+                    for msg in &targets {
+                        self.set_unread_for(msg, unread);
                     }
+                    let n = targets.len();
+                    self.set_status(match (unread, n) {
+                        (true, 1) => "Als ungelesen markiert".to_string(),
+                        (false, 1) => "Als gelesen markiert".to_string(),
+                        (true, n) => format!("{n} Nachrichten als ungelesen markiert"),
+                        (false, n) => format!("{n} Nachrichten als gelesen markiert"),
+                    });
                 }
             }
-            UiHit::ArchiveBtn => {
-                self.move_selected_to_role(FolderRole::Archive, "Nachricht archiviert")
-            }
-            UiHit::DeleteBtn => {
-                self.move_selected_to_role(FolderRole::Trash, "In den Papierkorb verschoben")
-            }
+            UiHit::ArchiveBtn => self.move_selected_to_role(FolderRole::Archive),
+            UiHit::DeleteBtn => self.move_selected_to_role(FolderRole::Trash),
+            UiHit::Undo => self.undo_last(),
+            UiHit::ClearSelection => self.clear_multi_selection(),
+            UiHit::ToastBody => {}
             UiHit::OpenHtmlInBrowser => {
                 if let Some(msg) = self.selected_message().cloned() {
                     if let Some(ref html) = msg.body_html {
@@ -2499,6 +2739,8 @@ impl MailApp {
                 messages: &self.messages,
                 selected_id: self.selected_id.as_deref(),
                 selected_message: self.selected_message.as_ref(),
+                multi_selected: &self.multi_selected,
+                undo_label: self.undo.as_ref().map(|u| u.label.as_str()),
                 events: &self.events,
                 selected_event_id: self.selected_event_id.as_deref(),
                 cal_year: self.cal_year,
@@ -2560,6 +2802,13 @@ impl MailApp {
         }
         if let Some(until) = self.status_until {
             let rem = until.saturating_duration_since(Instant::now()).as_millis() as i32;
+            timeout = timeout.min(rem.max(16));
+        }
+        if let Some(undo) = &self.undo {
+            let rem = undo
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32;
             timeout = timeout.min(rem.max(16));
         }
         let t1 = self.key_repeater.poll_timeout_ms(timeout);
@@ -2997,14 +3246,39 @@ impl MailApp {
                 self.focus = FocusTarget::Search;
                 self.dirty = true;
             }
+            if ctrl && self.mode == AppMode::Mail {
+                match keysym {
+                    Keysym::a | Keysym::A => self.select_all_listed(),
+                    Keysym::z | Keysym::Z => self.undo_last(),
+                    _ => {}
+                }
+            }
             return;
         }
         match keysym {
             Keysym::_1 if alt => self.handle_hit(UiHit::SetMode(AppMode::Mail)),
             Keysym::_2 if alt => self.handle_hit(UiHit::SetMode(AppMode::Calendar)),
             Keysym::_3 if alt => self.handle_hit(UiHit::SetMode(AppMode::Contacts)),
-            Keysym::j | Keysym::Down if self.mode == AppMode::Mail => self.step_selection(1),
-            Keysym::k | Keysym::Up if self.mode == AppMode::Mail => self.step_selection(-1),
+            Keysym::J | Keysym::Down if self.mode == AppMode::Mail && shift => {
+                self.extend_selection(1)
+            }
+            Keysym::K | Keysym::Up if self.mode == AppMode::Mail && shift => {
+                self.extend_selection(-1)
+            }
+            Keysym::j | Keysym::Down if self.mode == AppMode::Mail => {
+                if !self.multi_selected.is_empty() {
+                    self.clear_multi_selection();
+                }
+                self.step_selection(1)
+            }
+            Keysym::k | Keysym::Up if self.mode == AppMode::Mail => {
+                if !self.multi_selected.is_empty() {
+                    self.clear_multi_selection();
+                }
+                self.step_selection(-1)
+            }
+            Keysym::Escape if !self.multi_selected.is_empty() => self.clear_multi_selection(),
+            Keysym::Delete if self.mode == AppMode::Mail => self.handle_hit(UiHit::DeleteBtn),
             Keysym::slash => {
                 self.focus = FocusTarget::Search;
                 self.dirty = true;
@@ -3608,6 +3882,10 @@ fn main() {
         selected_id: None,
         selected_message: None,
         selected_idx: 0,
+        multi_selected: HashSet::new(),
+        multi_anchor: None,
+        multi_cursor: None,
+        undo: None,
         failed_drafts: Default::default(),
         compose_autosave: None,
         compose_goal_x: None,
@@ -3692,6 +3970,7 @@ fn main() {
         }
         app.drain_worker_events();
         app.restore_failed_draft();
+        app.tick_undo();
         app.autosave_compose();
         app.poll_attachment_picker();
         while let Some(rk) = app.key_repeater.poll() {
@@ -3762,7 +4041,13 @@ fn main() {
         }
     }
 
-    app.worker.shutdown();
+    // A delete/archive still inside its undo window is carried out now; give the worker a
+    // moment to reach the server.
+    if app.commit_undo() {
+        app.worker.shutdown_after_queued(Duration::from_secs(10));
+    } else {
+        app.worker.shutdown();
+    }
 }
 
 enum PickerResult {

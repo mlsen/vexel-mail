@@ -52,17 +52,8 @@ pub enum WorkerCmd {
         remote_uid: String,
         flagged: bool,
     },
-    MoveMessage {
-        account_id: String,
-        message_id: String,
-        from_folder_id: String,
-        from_remote: String,
-        to_folder_id: String,
-        to_remote: String,
-        /// The remote id as it was in the source folder (before the local move marked it
-        /// `PENDING-`).
-        remote_uid: String,
-    },
+    /// Server side of moves already applied to the local cache (delete, archive, move).
+    MoveMessages(Vec<PendingMove>),
     AddImapAccount {
         cfg: AccountConfig,
         password: String,
@@ -130,11 +121,27 @@ pub enum WorkerEvent {
     StoreChanged,
 }
 
+/// One mail to move on the server; the local cache already shows it in the target folder.
+#[derive(Debug, Clone)]
+pub struct PendingMove {
+    pub account_id: String,
+    pub message_id: String,
+    pub from_folder_id: String,
+    pub from_remote: String,
+    pub to_folder_id: String,
+    pub to_remote: String,
+    /// The remote id as it was in the source folder (before the local move marked it
+    /// `PENDING-`).
+    pub remote_uid: String,
+}
+
 pub struct SyncWorker {
     cmd_tx: Sender<WorkerCmd>,
     evt_rx: Receiver<WorkerEvent>,
     stop_all: Arc<AtomicBool>,
     oauth_cancel: Arc<AtomicBool>,
+    /// Signalled when the worker thread has finished.
+    done_rx: Receiver<()>,
 }
 
 impl SyncWorker {
@@ -147,6 +154,7 @@ impl SyncWorker {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
         let stop_all = Arc::new(AtomicBool::new(false));
         let oauth_cancel = Arc::new(AtomicBool::new(false));
 
@@ -194,6 +202,7 @@ impl SyncWorker {
                     thread::sleep(Duration::from_secs(1));
                 }
                 watchers.stop_all();
+                let _ = done_tx.send(());
             })
             .expect("failed to spawn sync worker thread");
 
@@ -202,6 +211,7 @@ impl SyncWorker {
             evt_rx,
             stop_all,
             oauth_cancel,
+            done_rx,
         }
     }
 
@@ -230,6 +240,15 @@ impl SyncWorker {
         self.stop_all.store(true, Ordering::Relaxed);
         self.oauth_cancel.store(true, Ordering::Relaxed);
         let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+    }
+
+    /// Like [`shutdown`](Self::shutdown), but lets the commands queued so far (e.g. moves
+    /// committed on exit) finish first, for at most `timeout`.
+    pub fn shutdown_after_queued(&self, timeout: Duration) {
+        self.oauth_cancel.store(true, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+        let _ = self.done_rx.recv_timeout(timeout);
+        self.stop_all.store(true, Ordering::Relaxed);
     }
 }
 
@@ -847,55 +866,100 @@ fn run_worker_loop(
                 }
             }
 
-            WorkerCmd::MoveMessage {
-                account_id,
-                message_id,
-                from_folder_id,
-                from_remote,
-                to_folder_id,
-                to_remote,
-                remote_uid,
-            } => {
-                if is_local_only_uid(&remote_uid) {
-                    continue;
+            WorkerCmd::MoveMessages(moves) => {
+                // IMAP: one connection and one UID MOVE per (account, source, target) instead
+                // of a login per mail, so moving 200 mails at once stays quick.
+                let mut imap_groups: Vec<((String, String, String), Vec<PendingMove>)> = Vec::new();
+                let mut failed: Vec<(PendingMove, String)> = Vec::new();
+                for mv in moves {
+                    if is_local_only_uid(&mv.remote_uid) {
+                        continue;
+                    }
+                    let Some(acc) = accounts.iter().find(|a| a.id == mv.account_id).cloned() else {
+                        continue;
+                    };
+                    match acc.protocol {
+                        ProtocolKind::Imap => {
+                            let key = (
+                                mv.account_id.clone(),
+                                mv.from_remote.clone(),
+                                mv.to_remote.clone(),
+                            );
+                            match imap_groups.iter_mut().find(|(k, _)| *k == key) {
+                                Some((_, list)) => list.push(mv),
+                                None => imap_groups.push((key, vec![mv])),
+                            }
+                        }
+                        ProtocolKind::Exchange365 => {
+                            let res = match store.folder_by_id(&mv.to_folder_id).ok().flatten() {
+                                Some(dest) => {
+                                    GraphBackend::from_config(&acc, &secrets).and_then(|b| {
+                                        b.move_message(
+                                            &store,
+                                            &attachments_dir,
+                                            &mv.message_id,
+                                            &mv.remote_uid,
+                                            &dest,
+                                        )
+                                    })
+                                }
+                                None => Err(vexel_mail_core::CoreError::NotFound(
+                                    mv.to_folder_id.clone(),
+                                )),
+                            };
+                            if let Err(err) = res {
+                                failed.push((mv, err.to_string()));
+                            }
+                        }
+                        ProtocolKind::ExchangeOnPrem => {}
+                    }
                 }
-                let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() else {
-                    continue;
-                };
-                let dest = store.folder_by_id(&to_folder_id).ok().flatten();
-                let res = match acc.protocol {
-                    ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
-                        .and_then(|b| b.move_remote(&from_remote, &to_remote, &remote_uid))
-                        .map(|()| {
-                            // The server assigned a new UID in the target folder: drop the
-                            // stale row and fetch the moved mail from there.
-                            let _ = store.delete_message(&message_id);
-                            let _ = self_cmd_tx.send(WorkerCmd::SyncFolder {
-                                account_id: acc.id.clone(),
-                                folder_id: to_folder_id.clone(),
-                            });
-                        }),
-                    ProtocolKind::Exchange365 => match dest {
-                        Some(dest) => GraphBackend::from_config(&acc, &secrets).and_then(|b| {
-                            b.move_message(
-                                &store,
-                                &attachments_dir,
-                                &message_id,
-                                &remote_uid,
-                                &dest,
-                            )
-                        }),
-                        None => Err(vexel_mail_core::CoreError::NotFound(to_folder_id.clone())),
-                    },
-                    ProtocolKind::ExchangeOnPrem => Ok(()),
-                };
-                if let Err(err) = res {
+                for ((account_id, from_remote, to_remote), list) in imap_groups {
+                    let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() else {
+                        continue;
+                    };
+                    let uid_set = list
+                        .iter()
+                        .map(|m| m.remote_uid.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let res = ImapBackend::from_config(&acc, &secrets)
+                        .and_then(|b| b.move_remote(&from_remote, &to_remote, &uid_set));
+                    match res {
+                        Ok(()) => {
+                            // The server assigned new UIDs in the target folder: drop the
+                            // stale rows and fetch the moved mails from there.
+                            for mv in &list {
+                                let _ = store.delete_message(&mv.message_id);
+                            }
+                            if let Some(first) = list.first() {
+                                let _ = self_cmd_tx.send(WorkerCmd::SyncFolder {
+                                    account_id: acc.id.clone(),
+                                    folder_id: first.to_folder_id.clone(),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            failed.extend(list.into_iter().map(|mv| (mv, msg.clone())));
+                        }
+                    }
+                }
+                if let Some((_, err)) = failed.first() {
+                    let n = failed.len();
+                    emit(WorkerEvent::Error(if n == 1 {
+                        format!("Verschieben fehlgeschlagen: {err}")
+                    } else {
+                        format!("{n} Nachrichten konnten nicht verschoben werden: {err}")
+                    }));
+                }
+                for (mv, _) in failed {
                     // Undo the optimistic local move so the UI matches the server again.
-                    let _ =
-                        store.restore_message_location(&message_id, &from_folder_id, &remote_uid);
-                    emit(WorkerEvent::Error(format!(
-                        "Verschieben fehlgeschlagen: {err}"
-                    )));
+                    let _ = store.restore_message_location(
+                        &mv.message_id,
+                        &mv.from_folder_id,
+                        &mv.remote_uid,
+                    );
                 }
                 emit(WorkerEvent::StoreChanged);
             }

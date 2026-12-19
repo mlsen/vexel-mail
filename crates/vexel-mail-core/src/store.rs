@@ -1169,6 +1169,17 @@ impl MailStore {
         Ok(())
     }
 
+    pub fn set_flagged(&self, message_id: &str, flagged: bool) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE messages SET flagged = ?1 WHERE id = ?2",
+            params![i32::from(flagged), message_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(message_id.into()));
+        }
+        Ok(())
+    }
+
     pub fn toggle_flagged(&self, message_id: &str) -> Result<bool> {
         let current: Option<i32> = self
             .conn
