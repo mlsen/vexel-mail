@@ -521,6 +521,15 @@ impl MultiLineBody {
         }
     }
 
+    /// Moves the caret to `(row, col)` (clamped to the text), extending the selection when
+    /// `select` is set.
+    pub fn move_to(&mut self, row: usize, col: usize, select: bool) {
+        self.update_anchor(select);
+        let (row, col) = self.clamp_pos((row, col));
+        self.row = row;
+        self.col = col;
+    }
+
     pub fn move_up(&mut self, select: bool) {
         self.update_anchor(select);
         if self.row > 0 {
@@ -1091,6 +1100,67 @@ impl MailRenderer {
             col = b - 1;
         }
         Some((row, col))
+    }
+
+    /// Caret target one *visual* (soft-wrapped) row above or below the caret, so Up/Down walk
+    /// through a wrapped paragraph instead of jumping over it. `goal_x` keeps the horizontal
+    /// position stable over repeated presses. Returns the new `(row, col)` and the x used;
+    /// `None` when the caret is already on the first/last visual row or the wrap layout is
+    /// stale (the caller then falls back to logical-line movement).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_vertical_target(
+        &self,
+        body: &MultiLineBody,
+        down: bool,
+        goal_x: Option<f32>,
+        text: &mut TextEngine,
+        theme: &Theme,
+        buf_scale: f32,
+    ) -> Option<((usize, usize), f32)> {
+        let key = self.compose_wrap_key?;
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            body.lines.hash(&mut h);
+            h.finish()
+        };
+        if key.0 != hash {
+            return None;
+        }
+        let s = ui_layout_scale(buf_scale);
+        let style = TextStyle {
+            font_family: Some(theme.typography.ui_font.as_str()),
+            size: 12.2 * s,
+            ..TextStyle::default()
+        };
+        let segment = |idx: usize| -> Option<(usize, usize, usize, &str)> {
+            let &(row, a, b) = self.compose_vrows.get(idx)?;
+            let line = body.lines.get(row)?;
+            (a <= b && b <= line.len() && line.is_char_boundary(a) && line.is_char_boundary(b))
+                .then_some((row, a, b, line.as_str()))
+        };
+        let (row, col) = (body.row, body.col);
+        let cur = self
+            .compose_vrows
+            .iter()
+            .rposition(|&(r, a, _)| r == row && a <= col)?;
+        let (_, ca, cb, cline) = segment(cur)?;
+        let x = match goal_x {
+            Some(x) => x,
+            None => text.measure_width(&cline[ca..col.clamp(ca, cb)], style),
+        };
+        let target = if down { cur + 1 } else { cur.checked_sub(1)? };
+        let (trow, ta, tb, tline) = segment(target)?;
+        let mut tcol = ta + text.byte_offset_for_x(&tline[ta..tb], x, style);
+        // The end of a wrapped (non-final) segment is drawn at the start of the next visual
+        // row; stay on the target row by stopping before its last character.
+        if tcol >= tb && tb < tline.len() {
+            tcol = tline[ta..tb]
+                .char_indices()
+                .last()
+                .map_or(ta, |(i, _)| ta + i);
+        }
+        Some(((trow, tcol.min(tb)), x))
     }
 
     pub fn hit_test(&self, px: f32, py: f32) -> Option<UiHit> {

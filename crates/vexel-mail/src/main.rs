@@ -635,6 +635,8 @@ struct MailApp {
     failed_drafts: std::collections::VecDeque<Box<OutgoingDraft>>,
     /// First Esc in a non-empty compose arms discarding, the second one discards.
     compose_discard_armed: bool,
+    /// Horizontal caret position kept across consecutive Up/Down presses in the compose body.
+    compose_goal_x: Option<f32>,
     /// Destructive button waiting for its confirming second click.
     armed_delete: Option<UiHit>,
     /// Result channel of a running native file picker.
@@ -1912,6 +1914,7 @@ impl MailApp {
             }
             UiHit::ComposeFieldBody => {
                 self.focus = FocusTarget::ComposeBody;
+                self.compose_goal_x = None;
                 let (px, py) = self.pointer_pos;
                 let bs = self.scale.factor() as f32;
                 if let Some((row, col)) = self.renderer.compose_click_to_caret(
@@ -2655,17 +2658,35 @@ impl MailApp {
             }
             if self.focus == FocusTarget::ComposeBody {
                 match keysym {
-                    Keysym::Up => {
-                        self.compose.body.move_up(shift);
-                        self.dirty = true;
-                        return;
-                    }
-                    Keysym::Down => {
-                        self.compose.body.move_down(shift);
+                    Keysym::Up | Keysym::Down => {
+                        let down = keysym == Keysym::Down;
+                        let bs = self.scale.factor() as f32;
+                        match self.renderer.compose_vertical_target(
+                            &self.compose.body,
+                            down,
+                            self.compose_goal_x,
+                            &mut self.text_engine,
+                            &self.theme,
+                            bs,
+                        ) {
+                            Some(((row, col), x)) => {
+                                self.compose.body.move_to(row, col, shift);
+                                self.compose_goal_x = Some(x);
+                            }
+                            None => {
+                                if down {
+                                    self.compose.body.move_down(shift);
+                                } else {
+                                    self.compose.body.move_up(shift);
+                                }
+                                self.compose_goal_x = None;
+                            }
+                        }
                         self.dirty = true;
                         return;
                     }
                     _ => {
+                        self.compose_goal_x = None;
                         let key = keysym_to_input_key(keysym, utf8);
                         if self.compose.body.handle_key(key, utf8, ctrl, shift, alt) {
                             self.dirty = true;
@@ -3362,6 +3383,7 @@ fn main() {
         selected_idx: 0,
         failed_drafts: Default::default(),
         compose_discard_armed: false,
+        compose_goal_x: None,
         armed_delete: None,
         attach_picker: None,
         events: Vec::new(),
