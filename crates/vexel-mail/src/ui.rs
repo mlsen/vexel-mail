@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
+use vexel_mail_core::discover::Discovery;
 use vexel_mail_core::{
-    count_external_images, parse_message_blocks, Account, AutoReplyStatus, CalendarEvent, Contact,
-    EventResponseStatus, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,
-    MailtoIntent, Message, OutboxItem, OutgoingDraft, ProtocolKind, RichBlock,
+    count_external_images, parse_message_blocks, Account, AccountConfig, AutoReplyStatus,
+    CalendarEvent, Contact, EventResponseStatus, Folder, FolderRole, FolderSelection, ListFilter,
+    MailboxCounts, MailtoIntent, Message, OutboxItem, OutgoingDraft, ProtocolKind, RichBlock,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
@@ -20,6 +21,7 @@ use crate::views::{
     render_outbox_modal, AppMode, AutoReplyModalState, ContactFilter, FolderModalState,
     MoveFolderModalState, NewContactModalState, NewEventModalState, ViewPalette,
 };
+use crate::wizard::{render_account_wizard, WizardStep};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusTarget {
@@ -44,6 +46,8 @@ pub enum FocusTarget {
     AccountPassword,
     AccountM365ClientId,
     AccountM365TenantId,
+    /// "Konto hinzufügen", last step: the account's name.
+    AccountLabel,
     AccountManageName,
     AccountManageSender,
     AccountManageSignature,
@@ -191,7 +195,15 @@ pub enum UiHit {
     /// "Bearbeiten" on a mail in a Drafts folder.
     EditDraft,
     AccountClose,
-    AccountTabSelect(AccountModalTab),
+    /// "Konto hinzufügen": next/previous step, show the servers or app registration, IMAP
+    /// instead of Microsoft 365 (and back), the name and colour at the end.
+    AccountWizardNext,
+    AccountWizardBack,
+    AccountToggleAdvanced,
+    AccountSwitchKind,
+    AccountFieldLabel,
+    AccountColor(usize),
+    AccountFinish,
     AccountFieldName,
     AccountFieldEmail,
     AccountFieldImap,
@@ -275,14 +287,29 @@ pub enum UiHit {
 
 #[derive(Debug, Clone)]
 pub struct M365AuthUiPrompt {
-    pub title: String,
     pub url: String,
     pub code: Option<String>,
 }
 
 pub struct AccountModalState {
     pub open: bool,
+    pub step: WizardStep,
+    /// Account type being added (from the address; can be switched).
     pub tab: AccountModalTab,
+    /// What the address told us (provider, servers).
+    pub discovery: Option<Discovery>,
+    /// Looking the address up.
+    pub detecting: bool,
+    /// Server fields (IMAP) or app registration (Microsoft 365) shown.
+    pub advanced: bool,
+    /// Connecting / waiting for the Microsoft login.
+    pub busy: bool,
+    /// VEXEL Mail has a Microsoft app registration of its own (config or build).
+    pub has_default_client_id: bool,
+    /// The account just added (last step).
+    pub added: Option<AccountConfig>,
+    pub label: TextInput,
+    pub color: Option<usize>,
     pub name: TextInput,
     pub email: TextInput,
     pub imap_host: TextInput,
@@ -314,7 +341,16 @@ impl AccountModalState {
         m365_tenant_id.focused = false;
         Self {
             open: false,
+            step: WizardStep::Address,
             tab: AccountModalTab::Imap,
+            discovery: None,
+            detecting: false,
+            advanced: false,
+            busy: false,
+            has_default_client_id: false,
+            added: None,
+            label: TextInput::new(),
+            color: None,
             name,
             email,
             imap_host,
@@ -334,6 +370,17 @@ impl AccountModalState {
         self.imap_host.clear();
         self.smtp_host.clear();
         self.password.clear();
+        self.m365_client_id.clear();
+        self.m365_tenant_id.clear();
+        self.label.clear();
+        self.color = None;
+        self.step = WizardStep::Address;
+        self.tab = AccountModalTab::Imap;
+        self.discovery = None;
+        self.detecting = false;
+        self.advanced = false;
+        self.busy = false;
+        self.added = None;
         self.m365_prompt = None;
         self.error_msg = None;
         self.open = true;
@@ -4872,638 +4919,22 @@ impl MailRenderer {
         }
 
         // ===================================================================
-        // 7. ADD ACCOUNT MODAL OVERLAY (IMAP / SMTP + EXCHANGE 365)
+        // 7. ADD ACCOUNT WIZARD
         // ===================================================================
         if account_modal.open {
-            self.hits
-                .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
-            let err_h = if let Some(ref err) = account_modal.error_msg {
-                let measured = text.measure_wrapped_height(
-                    err,
-                    (440.0 * s) as i32,
-                    1.35,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 11.2 * s,
-                        color: c_err,
-                        ..TextStyle::default()
-                    },
-                ) as f32;
-                (measured + 18.0 * s).clamp(34.0 * s, 96.0 * s)
-            } else {
-                0.0
-            };
-            let prompt_h = if account_modal.tab == AccountModalTab::Exchange365
-                && account_modal.m365_prompt.is_some()
-            {
-                94.0 * s
-            } else {
-                0.0
-            };
-            let base_h = match account_modal.tab {
-                AccountModalTab::Imap => 362.0 * s,
-                AccountModalTab::Exchange365 => 278.0 * s + prompt_h,
-            };
-            let mw = (510.0 * s).min(w - 32.0 * s);
-            let mh = (base_h + if err_h > 0.0 { err_h + 10.0 * s } else { 0.0 }).min(h - 32.0 * s);
-            let mx0 = ((w - mw) * 0.5).max(16.0 * s);
-            let my0 = ((h - mh) * 0.5).max(16.0 * s);
-
-            canvas.fill_rect(0.0, 0.0, w, h, Color::rgba(10, 12, 20, 130));
-            canvas.fill_rounded_rect(mx0, my0, mw, mh, 8.0 * s, c_titlebar);
-            canvas.stroke_rounded_rect(mx0, my0, mw, mh, 8.0 * s, 1.0, c_accent_border);
-
-            let head_h = 36.0 * s;
-            canvas.fill_rounded_rect_corners(
-                mx0 + 1.0,
-                my0 + 1.0,
-                mw - 2.0,
-                head_h,
-                7.0 * s,
-                7.0 * s,
-                0.0,
-                0.0,
-                c_surface,
-            );
-            canvas.fill_rect(mx0, my0 + head_h, mw, 1.0, c_border_soft);
-
-            text.draw_text(
+            render_account_wizard(
                 canvas,
-                "E-Mail-Konto hinzufügen",
-                (mx0 + 14.0 * s) as i32,
-                my0 as i32,
-                (mw - 54.0 * s) as i32,
-                head_h as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 12.5 * s,
-                    bold: true,
-                    color: c_text,
-                    ..TextStyle::default()
-                },
+                text,
+                &pal,
+                account_modal,
+                input.focus,
+                input.accounts,
+                (mx, my),
+                w,
+                h,
+                s,
+                &mut self.hits,
             );
-
-            let close_r = UiRect::new(mx0 + mw - 30.0 * s, my0 + 6.0 * s, 24.0 * s, 24.0 * s);
-            if close_r.contains(mx, my) {
-                canvas.fill_rounded_rect(
-                    close_r.x,
-                    close_r.y,
-                    close_r.w,
-                    close_r.h,
-                    4.0 * s,
-                    c_hover,
-                );
-            }
-            text.draw_text(
-                canvas,
-                "✕",
-                close_r.x as i32,
-                close_r.y as i32,
-                close_r.w as i32,
-                close_r.h as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 12.0 * s,
-                    color: c_text_sec,
-                    align: TextAlign::Center,
-                    ..TextStyle::default()
-                },
-            );
-            self.hits.push((close_r, UiHit::AccountClose));
-
-            // Protocol tab switcher (IMAP / SMTP · Exchange 365)
-            let mut fy = my0 + head_h + 12.0 * s;
-            let tab_h = 26.0 * s;
-            let tab_w = (mw - 34.0 * s) / 2.0;
-            for (idx, (lbl, tab)) in [
-                ("IMAP / SMTP", AccountModalTab::Imap),
-                ("Exchange 365", AccountModalTab::Exchange365),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let tr = UiRect::new(
-                    mx0 + 14.0 * s + (idx as f32) * (tab_w + 6.0 * s),
-                    fy,
-                    tab_w,
-                    tab_h,
-                );
-                let active = account_modal.tab == tab;
-                canvas.fill_rounded_rect(
-                    tr.x,
-                    tr.y,
-                    tr.w,
-                    tr.h,
-                    5.0 * s,
-                    if active {
-                        c_accent_soft
-                    } else if tr.contains(mx, my) {
-                        c_hover
-                    } else {
-                        c_bg
-                    },
-                );
-                canvas.stroke_rounded_rect(
-                    tr.x,
-                    tr.y,
-                    tr.w,
-                    tr.h,
-                    5.0 * s,
-                    1.0,
-                    if active {
-                        c_accent_border
-                    } else {
-                        c_border_soft
-                    },
-                );
-                text.draw_text(
-                    canvas,
-                    lbl,
-                    tr.x as i32,
-                    tr.y as i32,
-                    tr.w as i32,
-                    tr.h as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 11.6 * s,
-                        bold: active,
-                        color: if active { c_accent } else { c_text_sec },
-                        align: TextAlign::Center,
-                        ..TextStyle::default()
-                    },
-                );
-                self.hits.push((tr, UiHit::AccountTabSelect(tab)));
-            }
-            fy += tab_h + 12.0 * s;
-
-            let lbl_w = 88.0 * s;
-            let fx = mx0 + 14.0 * s + lbl_w;
-            let fw = mw - 28.0 * s - lbl_w;
-            let fh = 28.0 * s;
-            let gap = 10.0 * s;
-
-            let draw_field = |canvas: &mut Canvas,
-                              text: &mut TextEngine,
-                              label: &str,
-                              field: &mut TextInput,
-                              focused: bool,
-                              placeholder: &str,
-                              y: f32| {
-                text.draw_text(
-                    canvas,
-                    label,
-                    (mx0 + 14.0 * s) as i32,
-                    y as i32,
-                    lbl_w as i32,
-                    fh as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 11.8 * s,
-                        color: c_text_muted,
-                        ..TextStyle::default()
-                    },
-                );
-                field.focused = focused;
-                field.render(
-                    canvas,
-                    text,
-                    fx,
-                    y,
-                    fw,
-                    fh,
-                    s,
-                    theme,
-                    placeholder,
-                    12.0 * s,
-                    None,
-                )
-            };
-
-            match account_modal.tab {
-                AccountModalTab::Imap => {
-                    let r_email = draw_field(
-                        canvas,
-                        text,
-                        "E-Mail",
-                        &mut account_modal.email,
-                        input.focus == FocusTarget::AccountEmail,
-                        "name@mailbox.org",
-                        fy,
-                    );
-                    self.hits.push((r_email.box_rect, UiHit::AccountFieldEmail));
-                    if let Some(act) = r_email.action_rect {
-                        self.hits
-                            .push((act, UiHit::AccountClearField(FocusTarget::AccountEmail)));
-                    }
-                    fy += fh + gap;
-
-                    let r_name = draw_field(
-                        canvas,
-                        text,
-                        "Name",
-                        &mut account_modal.name,
-                        input.focus == FocusTarget::AccountName,
-                        "Anzeigename (optional)",
-                        fy,
-                    );
-                    self.hits.push((r_name.box_rect, UiHit::AccountFieldName));
-                    if let Some(act) = r_name.action_rect {
-                        self.hits
-                            .push((act, UiHit::AccountClearField(FocusTarget::AccountName)));
-                    }
-                    fy += fh + gap;
-
-                    let r_imap = draw_field(
-                        canvas,
-                        text,
-                        "IMAP-Host",
-                        &mut account_modal.imap_host,
-                        input.focus == FocusTarget::AccountImapHost,
-                        "Auto (z.B. imap.mailbox.org:993)",
-                        fy,
-                    );
-                    self.hits.push((r_imap.box_rect, UiHit::AccountFieldImap));
-                    if let Some(act) = r_imap.action_rect {
-                        self.hits
-                            .push((act, UiHit::AccountClearField(FocusTarget::AccountImapHost)));
-                    }
-                    fy += fh + gap;
-
-                    let r_smtp = draw_field(
-                        canvas,
-                        text,
-                        "SMTP-Host",
-                        &mut account_modal.smtp_host,
-                        input.focus == FocusTarget::AccountSmtpHost,
-                        "Auto (z.B. smtp.mailbox.org:587)",
-                        fy,
-                    );
-                    self.hits.push((r_smtp.box_rect, UiHit::AccountFieldSmtp));
-                    if let Some(act) = r_smtp.action_rect {
-                        self.hits
-                            .push((act, UiHit::AccountClearField(FocusTarget::AccountSmtpHost)));
-                    }
-                    fy += fh + gap;
-
-                    let pw_res = {
-                        text.draw_text(
-                            canvas,
-                            "Passwort",
-                            (mx0 + 14.0 * s) as i32,
-                            fy as i32,
-                            lbl_w as i32,
-                            fh as i32,
-                            TextStyle {
-                                font_family: ui_font,
-                                size: 11.8 * s,
-                                color: c_text_muted,
-                                ..TextStyle::default()
-                            },
-                        );
-                        account_modal.password.focused =
-                            input.focus == FocusTarget::AccountPassword;
-                        account_modal.password.render(
-                            canvas,
-                            text,
-                            fx,
-                            fy,
-                            fw,
-                            fh,
-                            s,
-                            theme,
-                            "App-Passwort / IMAP-Passwort",
-                            12.0 * s,
-                            None,
-                        )
-                    };
-                    self.hits
-                        .push((pw_res.box_rect, UiHit::AccountFieldPassword));
-                    if let Some(eye_r) = pw_res.action_rect {
-                        self.hits.push((eye_r, UiHit::AccountTogglePasswordReveal));
-                    }
-                    fy += fh + gap;
-                }
-                AccountModalTab::Exchange365 => {
-                    let r_client = draw_field(
-                        canvas,
-                        text,
-                        "Client-ID",
-                        &mut account_modal.m365_client_id,
-                        input.focus == FocusTarget::AccountM365ClientId,
-                        "Entra ID Application (Client) ID",
-                        fy,
-                    );
-                    self.hits
-                        .push((r_client.box_rect, UiHit::AccountFieldM365ClientId));
-                    if let Some(act) = r_client.action_rect {
-                        self.hits.push((
-                            act,
-                            UiHit::AccountClearField(FocusTarget::AccountM365ClientId),
-                        ));
-                    }
-                    fy += fh + gap;
-
-                    let r_tenant = draw_field(
-                        canvas,
-                        text,
-                        "Tenant-ID",
-                        &mut account_modal.m365_tenant_id,
-                        input.focus == FocusTarget::AccountM365TenantId,
-                        "common (oder deine Entra Tenant-ID)",
-                        fy,
-                    );
-                    self.hits
-                        .push((r_tenant.box_rect, UiHit::AccountFieldM365TenantId));
-                    if let Some(act) = r_tenant.action_rect {
-                        self.hits.push((
-                            act,
-                            UiHit::AccountClearField(FocusTarget::AccountM365TenantId),
-                        ));
-                    }
-                    fy += fh + 8.0 * s;
-
-                    text.draw_text_wrapped(
-                        canvas,
-                        "Entra ID App: Mobile/Desktop (Redirect http://localhost) + Scopes Mail.ReadWrite, Mail.Send, User.Read, offline_access. Tipp für VM: „Device-Code“ erlaubt Login im Host-Browser!",
-                        (mx0 + 14.0 * s) as i32,
-                        fy as i32,
-                        (mw - 28.0 * s) as i32,
-                        (44.0 * s) as i32,
-                        1.35,
-                        TextStyle {
-                            font_family: ui_font,
-                            size: 10.8 * s,
-                            color: c_text_muted,
-                            ..TextStyle::default()
-                        },
-                    );
-                    fy += 46.0 * s;
-
-                    if let Some(ref prompt) = account_modal.m365_prompt {
-                        let px0 = mx0 + 14.0 * s;
-                        let pw = mw - 28.0 * s;
-                        let ph = 86.0 * s;
-                        canvas.fill_rounded_rect(px0, fy, pw, ph, 6.0 * s, c_surface);
-                        canvas.stroke_rounded_rect(px0, fy, pw, ph, 6.0 * s, 1.0, c_accent_border);
-
-                        text.draw_text_ellipsized(
-                            canvas,
-                            &prompt.title,
-                            (px0 + 10.0 * s) as i32,
-                            (fy + 7.0 * s) as i32,
-                            (pw - 20.0 * s) as i32,
-                            (16.0 * s) as i32,
-                            TextStyle {
-                                font_family: ui_font,
-                                size: 11.2 * s,
-                                bold: true,
-                                color: c_text,
-                                ..TextStyle::default()
-                            },
-                        );
-
-                        if let Some(ref code) = prompt.code {
-                            text.draw_text(
-                                canvas,
-                                code,
-                                (px0 + 10.0 * s) as i32,
-                                (fy + 27.0 * s) as i32,
-                                (165.0 * s) as i32,
-                                (24.0 * s) as i32,
-                                TextStyle {
-                                    font_family: mono_font,
-                                    monospace: true,
-                                    size: 16.0 * s,
-                                    bold: true,
-                                    color: c_accent,
-                                    ..TextStyle::default()
-                                },
-                            );
-                            let copy_r =
-                                UiRect::new(px0 + pw - 96.0 * s, fy + 26.0 * s, 86.0 * s, 24.0 * s);
-                            draw_subtle_button(
-                                canvas,
-                                text,
-                                copy_r,
-                                "Kopieren",
-                                copy_r.contains(mx, my),
-                                c_bg,
-                                c_accent_soft,
-                                c_border_soft,
-                                c_accent,
-                                ui_font,
-                                11.0 * s,
-                                s,
-                            );
-                            self.hits.push((copy_r, UiHit::AccountM365CopyCode));
-                        }
-
-                        let open_r =
-                            UiRect::new(px0 + pw - 102.0 * s, fy + 56.0 * s, 92.0 * s, 22.0 * s);
-                        text.draw_text_ellipsized(
-                            canvas,
-                            &prompt.url,
-                            (px0 + 10.0 * s) as i32,
-                            (fy + 56.0 * s) as i32,
-                            (pw - 120.0 * s) as i32,
-                            (22.0 * s) as i32,
-                            TextStyle {
-                                font_family: mono_font,
-                                monospace: true,
-                                size: 10.4 * s,
-                                color: c_info,
-                                ..TextStyle::default()
-                            },
-                        );
-                        draw_subtle_button(
-                            canvas,
-                            text,
-                            open_r,
-                            "Öffnen ↗",
-                            open_r.contains(mx, my),
-                            c_bg,
-                            c_info.with_alpha(36),
-                            c_border_soft,
-                            c_info,
-                            ui_font,
-                            10.6 * s,
-                            s,
-                        );
-                        self.hits.push((open_r, UiHit::AccountM365OpenUrl));
-                        fy += ph + 8.0 * s;
-                    }
-                }
-            }
-
-            if let Some(ref err) = account_modal.error_msg {
-                if err_h > 0.0 {
-                    let ex = mx0 + 14.0 * s;
-                    let ew = mw - 28.0 * s;
-                    canvas.fill_rounded_rect(ex, fy, ew, err_h, 6.0 * s, c_err.with_alpha(32));
-                    canvas.stroke_rounded_rect(
-                        ex,
-                        fy,
-                        ew,
-                        err_h,
-                        6.0 * s,
-                        1.0,
-                        c_err.with_alpha(120),
-                    );
-                    text.draw_text_wrapped(
-                        canvas,
-                        err,
-                        (ex + 10.0 * s) as i32,
-                        (fy + 8.0 * s) as i32,
-                        (ew - 20.0 * s) as i32,
-                        (err_h - 14.0 * s) as i32,
-                        1.35,
-                        TextStyle {
-                            font_family: ui_font,
-                            size: 11.2 * s,
-                            color: c_err,
-                            ..TextStyle::default()
-                        },
-                    );
-                }
-            }
-
-            let foot_h = 44.0 * s;
-            let foot_y = my0 + mh - foot_h;
-            canvas.fill_rounded_rect_corners(
-                mx0 + 1.0,
-                foot_y,
-                mw - 2.0,
-                foot_h - 1.0,
-                0.0,
-                0.0,
-                7.0 * s,
-                7.0 * s,
-                c_surface,
-            );
-            canvas.fill_rect(mx0, foot_y, mw, 1.0, c_border_soft);
-
-            let by = foot_y + (foot_h - 26.0 * s) * 0.5;
-            match account_modal.tab {
-                AccountModalTab::Imap => {
-                    text.draw_text(
-                        canvas,
-                        "Tab wechselt Felder · Verbindung wird getestet",
-                        (mx0 + 14.0 * s) as i32,
-                        foot_y as i32,
-                        (mw - 210.0 * s) as i32,
-                        foot_h as i32,
-                        TextStyle {
-                            font_family: ui_font,
-                            size: 10.5 * s,
-                            color: c_text_muted,
-                            ..TextStyle::default()
-                        },
-                    );
-                    let save_w = 104.0 * s;
-                    let cancel_w = 82.0 * s;
-                    let save_r = UiRect::new(mx0 + mw - 14.0 * s - save_w, by, save_w, 26.0 * s);
-                    let cancel_r =
-                        UiRect::new(save_r.x - 8.0 * s - cancel_w, by, cancel_w, 26.0 * s);
-
-                    draw_subtle_button(
-                        canvas,
-                        text,
-                        cancel_r,
-                        "Abbrechen",
-                        cancel_r.contains(mx, my),
-                        c_bg,
-                        c_hover,
-                        c_border_soft,
-                        c_text_sec,
-                        ui_font,
-                        11.8 * s,
-                        s,
-                    );
-                    canvas.fill_rounded_rect(
-                        save_r.x,
-                        save_r.y,
-                        save_r.w,
-                        save_r.h,
-                        5.0 * s,
-                        c_accent,
-                    );
-                    text.draw_text(
-                        canvas,
-                        "Verbinden",
-                        save_r.x as i32,
-                        save_r.y as i32,
-                        save_r.w as i32,
-                        save_r.h as i32,
-                        TextStyle {
-                            font_family: ui_font,
-                            size: 12.0 * s,
-                            bold: true,
-                            color: c_accent_text,
-                            align: TextAlign::Center,
-                            ..TextStyle::default()
-                        },
-                    );
-                    self.hits.push((cancel_r, UiHit::AccountCancel));
-                    self.hits.push((save_r, UiHit::AccountSave));
-                }
-                AccountModalTab::Exchange365 => {
-                    let dev_w = 108.0 * s;
-                    let pkce_w = 116.0 * s;
-                    let cancel_w = 82.0 * s;
-                    let dev_r = UiRect::new(mx0 + mw - 14.0 * s - dev_w, by, dev_w, 26.0 * s);
-                    let pkce_r = UiRect::new(dev_r.x - 8.0 * s - pkce_w, by, pkce_w, 26.0 * s);
-                    let cancel_r = UiRect::new(mx0 + 14.0 * s, by, cancel_w, 26.0 * s);
-
-                    draw_subtle_button(
-                        canvas,
-                        text,
-                        cancel_r,
-                        "Abbrechen",
-                        cancel_r.contains(mx, my),
-                        c_bg,
-                        c_hover,
-                        c_border_soft,
-                        c_text_sec,
-                        ui_font,
-                        11.8 * s,
-                        s,
-                    );
-                    draw_subtle_button(
-                        canvas,
-                        text,
-                        pkce_r,
-                        "Browser (PKCE)",
-                        pkce_r.contains(mx, my),
-                        c_bg,
-                        c_hover,
-                        c_border_soft,
-                        c_text,
-                        ui_font,
-                        11.5 * s,
-                        s,
-                    );
-                    canvas.fill_rounded_rect(dev_r.x, dev_r.y, dev_r.w, dev_r.h, 5.0 * s, c_accent);
-                    text.draw_text(
-                        canvas,
-                        "Device-Code",
-                        dev_r.x as i32,
-                        dev_r.y as i32,
-                        dev_r.w as i32,
-                        dev_r.h as i32,
-                        TextStyle {
-                            font_family: ui_font,
-                            size: 11.8 * s,
-                            bold: true,
-                            color: c_accent_text,
-                            align: TextAlign::Center,
-                            ..TextStyle::default()
-                        },
-                    );
-                    self.hits.push((cancel_r, UiHit::AccountCancel));
-                    self.hits.push((pkce_r, UiHit::AccountM365PkceLogin));
-                    self.hits.push((dev_r, UiHit::AccountM365DeviceCodeLogin));
-                }
-            }
         }
 
         // ===================================================================
@@ -6676,6 +6107,60 @@ mod tests {
             .hits
             .iter()
             .any(|(_, h)| *h == UiHit::SettingsRemoveConfirm));
+
+        // "Konto hinzufügen": every step offers its way on.
+        settings.open = false;
+        account_modal.open_fresh();
+        let mut wizard_hits = |modal: &mut AccountModalState| {
+            renderer.render(
+                &mut canvas,
+                &mut text,
+                &input,
+                &mut search,
+                &mut quick_reply,
+                &mut compose,
+                modal,
+                &move_modal,
+                &mut folder_modal,
+                &mut event_modal,
+                &mut contact_modal,
+                &mut settings,
+                &settings_view,
+                1.0,
+            );
+            renderer
+                .hits
+                .iter()
+                .map(|(_, h)| h.clone())
+                .collect::<Vec<_>>()
+        };
+        let hits = wizard_hits(&mut account_modal);
+        assert!(hits.contains(&UiHit::AccountWizardNext));
+        assert!(hits.contains(&UiHit::AccountFieldEmail));
+        account_modal.step = WizardStep::SignIn;
+        account_modal.tab = AccountModalTab::Exchange365;
+        account_modal.advanced = true;
+        account_modal.m365_prompt = Some(M365AuthUiPrompt {
+            url: "https://microsoft.com/devicelogin".into(),
+            code: Some("ABCD-1234".into()),
+        });
+        let hits = wizard_hits(&mut account_modal);
+        for hit in [
+            UiHit::AccountM365CopyCode,
+            UiHit::AccountFieldM365ClientId,
+            UiHit::AccountSwitchKind,
+            UiHit::AccountWizardBack,
+        ] {
+            assert!(hits.contains(&hit), "{hit:?} not offered");
+        }
+        account_modal.tab = AccountModalTab::Imap;
+        let hits = wizard_hits(&mut account_modal);
+        assert!(hits.contains(&UiHit::AccountSave));
+        assert!(hits.contains(&UiHit::AccountFieldSmtp));
+        account_modal.step = WizardStep::Name;
+        let hits = wizard_hits(&mut account_modal);
+        assert!(hits.contains(&UiHit::AccountFinish));
+        assert!(hits.contains(&UiHit::AccountColor(4)));
     }
 
     #[test]

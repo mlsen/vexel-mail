@@ -7,6 +7,7 @@ mod theme;
 mod ui;
 mod views;
 mod waker;
+mod wizard;
 mod worker;
 
 use std::collections::{HashMap, HashSet};
@@ -79,6 +80,7 @@ use crate::views::{
     NewEventModalState,
 };
 use crate::waker::Waker;
+use crate::wizard::{default_label, explain_error, finished_config, host_port, WizardStep};
 use crate::worker::{spawn_detached, PendingMove, SyncWorker, WorkerCmd, WorkerEvent};
 
 const BTN_LEFT: u32 = 0x110;
@@ -650,6 +652,8 @@ struct MailApp {
     account_colors: HashMap<String, usize>,
     /// File picker for the HTML signature (Einstellungen › Konten), runs on its own thread.
     sig_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
+    /// "Konto hinzufügen": provider lookup of the address, runs on its own thread.
+    discover_rx: Option<std::sync::mpsc::Receiver<vexel_mail_core::discover::Discovery>>,
     account_unread: HashMap<String, usize>,
     folders: Vec<Folder>,
     counts: MailboxCounts,
@@ -1347,7 +1351,7 @@ impl MailApp {
                     self.syncing = false;
                     self.set_status(msg);
                 }
-                WorkerEvent::M365AuthPrompt { title, url, code } => {
+                WorkerEvent::M365AuthPrompt { url, code } => {
                     if let Some(ref c) = code {
                         let _ = write_clipboard_text(c);
                     }
@@ -1356,16 +1360,27 @@ impl MailApp {
                     } else {
                         format!("Microsoft Anmeldung im Browser geöffnet ({url})")
                     };
-                    self.account_modal.m365_prompt = Some(M365AuthUiPrompt { title, url, code });
+                    self.account_modal.m365_prompt = Some(M365AuthUiPrompt { url, code });
                     self.account_modal.error_msg = None;
                     self.set_status(status);
                 }
                 WorkerEvent::AccountAdded { cfg, summary } => {
                     self.syncing = false;
-                    self.account_modal.open = false;
-                    self.account_modal.m365_prompt = None;
-                    self.account_modal.error_msg = None;
-                    self.focus = FocusTarget::None;
+                    let m = &mut self.account_modal;
+                    m.m365_prompt = None;
+                    m.error_msg = None;
+                    m.busy = false;
+                    if m.open {
+                        // Last step: name and colour.
+                        m.step = WizardStep::Name;
+                        m.label
+                            .set_text(default_label(&cfg.email, m.discovery.as_ref()));
+                        m.color = None;
+                        m.added = Some((*cfg).clone());
+                        self.focus = FocusTarget::AccountLabel;
+                    } else {
+                        self.focus = FocusTarget::None;
+                    }
                     self.selection = FolderSelection::AccountInbox(cfg.id);
                     self.reset_selection();
                     self.reload_from_store();
@@ -1421,7 +1436,12 @@ impl MailApp {
                     }
                     if self.account_modal.open {
                         self.account_modal.m365_prompt = None;
-                        self.account_modal.error_msg = Some(err.clone());
+                        self.account_modal.busy = false;
+                        let msg = explain_error(&err, &self.account_modal);
+                        if msg.contains("Serveradressen") {
+                            self.account_modal.advanced = true;
+                        }
+                        self.account_modal.error_msg = Some(msg);
                     }
                     self.set_status(err);
                 }
@@ -1758,54 +1778,189 @@ impl MailApp {
         self.worker.send(WorkerCmd::SendDraft(draft));
     }
 
+    fn wizard_error(&mut self, msg: &str, focus: FocusTarget) {
+        self.account_modal.error_msg = Some(msg.to_string());
+        self.focus = focus;
+        self.dirty = true;
+    }
+
+    /// "Weiter" on the address step: look the address up.
+    fn wizard_next(&mut self) {
+        let m = &mut self.account_modal;
+        if m.detecting {
+            return;
+        }
+        let email = m.email.text().trim().to_string();
+        let domain_ok = email
+            .rsplit_once('@')
+            .is_some_and(|(local, d)| !local.is_empty() && d.contains('.'));
+        if !domain_ok {
+            return self.wizard_error(
+                "Das sieht nicht nach einer E-Mail-Adresse aus.",
+                FocusTarget::AccountEmail,
+            );
+        }
+        if m.name.text().trim().is_empty() {
+            return self.wizard_error(
+                "Gib deinen Namen ein: so sehen dich Empfänger.",
+                FocusTarget::AccountName,
+            );
+        }
+        m.error_msg = None;
+        m.detecting = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(vexel_mail_core::discover::discover(&email));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.discover_rx = Some(rx);
+        self.dirty = true;
+    }
+
+    fn poll_discovery(&mut self) {
+        let Some(rx) = self.discover_rx.as_ref() else {
+            return;
+        };
+        let d = match rx.try_recv() {
+            Ok(d) => d,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.discover_rx = None;
+                self.account_modal.detecting = false;
+                self.dirty = true;
+                return;
+            }
+        };
+        self.discover_rx = None;
+        let m = &mut self.account_modal;
+        m.detecting = false;
+        if !m.open || m.step != WizardStep::Address {
+            return;
+        }
+        m.tab = match d.kind {
+            vexel_mail_core::discover::DiscoveredKind::Microsoft365 => AccountModalTab::Exchange365,
+            vexel_mail_core::discover::DiscoveredKind::Imap => AccountModalTab::Imap,
+        };
+        m.imap_host.set_text(host_port(&d.imap_host, d.imap_port));
+        m.smtp_host.set_text(host_port(&d.smtp_host, d.smtp_port));
+        m.discovery = Some(d);
+        m.step = WizardStep::SignIn;
+        self.wizard_reset_advanced();
+        self.dirty = true;
+    }
+
+    /// Opens the server fields when the servers are only guessed, the app registration when
+    /// there is no default; focuses what comes next.
+    fn wizard_reset_advanced(&mut self) {
+        let m = &mut self.account_modal;
+        m.advanced = match m.tab {
+            AccountModalTab::Imap => !m.discovery.as_ref().is_some_and(|d| d.confident),
+            AccountModalTab::Exchange365 => !m.has_default_client_id,
+        };
+        self.focus = match m.tab {
+            AccountModalTab::Imap => FocusTarget::AccountPassword,
+            AccountModalTab::Exchange365 if m.advanced => FocusTarget::AccountM365ClientId,
+            AccountModalTab::Exchange365 => FocusTarget::None,
+        };
+    }
+
+    /// Stops a running Microsoft login or connection test of the wizard.
+    fn wizard_abort(&mut self) {
+        if self.account_modal.busy || self.account_modal.m365_prompt.is_some() {
+            self.worker.send(WorkerCmd::CancelOAuthLogin);
+            self.syncing = false;
+        }
+        self.account_modal.busy = false;
+        self.account_modal.m365_prompt = None;
+    }
+
+    /// Applies name, sender and colour of the last step and closes the wizard.
+    fn finish_wizard(&mut self) {
+        let m = &self.account_modal;
+        if let Some(cfg) = m.added.as_ref() {
+            let out = finished_config(m, cfg);
+            match out
+                .color
+                .as_deref()
+                .and_then(|c| account_color_slot(Some(c)))
+            {
+                Some(slot) => self.account_colors.insert(out.id.clone(), slot),
+                None => self.account_colors.remove(&out.id),
+            };
+            self.set_status(format!("„{}“ ist eingerichtet", out.name));
+            self.worker.send(WorkerCmd::SaveAccountSettings {
+                account_id: out.id,
+                name: out.name,
+                sender_name: out.sender_name,
+                color: out.color,
+                signature: out.signature,
+                reply_to: out.reply_to,
+                signature_html_file: out.signature_html_file,
+                crypto: out.crypto,
+                caldav_url: out.caldav_url,
+                carddav_url: out.carddav_url,
+            });
+        }
+        self.account_modal.open = false;
+        self.account_modal.added = None;
+        self.focus = FocusTarget::None;
+        self.dirty = true;
+    }
+
+    fn close_wizard(&mut self) {
+        if self.account_modal.step == WizardStep::Name {
+            return self.finish_wizard();
+        }
+        self.wizard_abort();
+        self.discover_rx = None;
+        self.account_modal.detecting = false;
+        self.account_modal.open = false;
+        self.focus = FocusTarget::None;
+        self.dirty = true;
+    }
+
     fn submit_account_modal(&mut self) {
+        if self.account_modal.busy {
+            return;
+        }
         self.account_modal.error_msg = None;
         let email = self.account_modal.email.text().trim().to_string();
         let password = self.account_modal.password.text().to_string();
-        if email.is_empty() || !email.contains('@') {
-            self.account_modal.error_msg =
-                Some("Bitte eine gültige E-Mail-Adresse eingeben.".into());
-            self.set_status("Bitte eine gültige E-Mail-Adresse eingeben");
-            self.focus = FocusTarget::AccountEmail;
-            return;
-        }
         if password.is_empty() {
-            self.account_modal.error_msg =
-                Some("Bitte Passwort oder App-Passwort eingeben.".into());
-            self.set_status("Bitte Passwort oder App-Passwort eingeben");
-            self.focus = FocusTarget::AccountPassword;
-            return;
+            return self.wizard_error(
+                "Gib dein Passwort oder App-Passwort ein.",
+                FocusTarget::AccountPassword,
+            );
         }
-
         let (g_imap_h, g_imap_p, g_smtp_h, g_smtp_p) = guess_imap_smtp_hosts(&email);
         let imap_raw = self.account_modal.imap_host.text().trim();
         let (imap_host, imap_port) = if imap_raw.is_empty() {
             (g_imap_h, g_imap_p)
         } else {
-            parse_host_port(imap_raw, g_imap_p)
+            parse_host_port(imap_raw, 993)
         };
         let smtp_raw = self.account_modal.smtp_host.text().trim();
         let (smtp_host, smtp_port) = if smtp_raw.is_empty() {
             (g_smtp_h, g_smtp_p)
         } else {
-            parse_host_port(smtp_raw, g_smtp_p)
+            parse_host_port(smtp_raw, 587)
         };
-        let name_raw = self.account_modal.name.text().trim();
-        let name = if name_raw.is_empty() {
-            email.split('@').next().unwrap_or(&email).to_string()
-        } else {
-            name_raw.to_string()
-        };
-
-        let acc_cfg = AccountConfig::new_imap(
+        let label = default_label(&email, self.account_modal.discovery.as_ref());
+        let mut acc_cfg = AccountConfig::new_imap(
             slugify_account_id(&email),
-            name,
+            label,
             email,
             imap_host,
             imap_port,
             smtp_host,
             smtp_port,
         );
+        let me = self.account_modal.name.text().trim();
+        acc_cfg.sender_name = (!me.is_empty()).then(|| me.to_string());
+        self.account_modal.busy = true;
         self.syncing = true;
         self.set_status("Teste IMAP-Verbindung...");
         self.worker.send(WorkerCmd::AddImapAccount {
@@ -1815,16 +1970,24 @@ impl MailApp {
     }
 
     fn start_m365_login(&mut self, device_code: bool) {
-        self.account_modal.error_msg = None;
-        self.account_modal.m365_prompt = None;
-        let client_id = self.account_modal.m365_client_id.text().trim().to_string();
-        if client_id.is_empty() {
-            self.account_modal.error_msg =
-                Some("Bitte deine Entra ID Application (Client) ID eingeben.".into());
-            self.set_status("Bitte Entra ID Client-ID eingeben");
-            self.focus = FocusTarget::AccountM365ClientId;
+        if self.account_modal.busy {
             return;
         }
+        self.account_modal.error_msg = None;
+        self.account_modal.m365_prompt = None;
+        let typed = self.account_modal.m365_client_id.text().trim().to_string();
+        let client_id = if typed.is_empty() {
+            AppConfig::load_or_default().default_m365_client_id()
+        } else {
+            Some(typed)
+        };
+        let Some(client_id) = client_id else {
+            self.account_modal.advanced = true;
+            return self.wizard_error(
+                "Trag die Client-ID der App-Registrierung deiner Organisation ein.",
+                FocusTarget::AccountM365ClientId,
+            );
+        };
         let tenant_raw = self.account_modal.m365_tenant_id.text().trim();
         let tenant_id = if tenant_raw.is_empty() {
             "common".to_string()
@@ -1832,6 +1995,7 @@ impl MailApp {
             tenant_raw.to_string()
         };
 
+        self.account_modal.busy = true;
         self.syncing = true;
         if device_code {
             self.set_status("Fordere Microsoft Device-Code an...");
@@ -1845,6 +2009,101 @@ impl MailApp {
                 tenant_id,
                 client_id,
             });
+        }
+    }
+
+    /// Fields of the current wizard step in Tab order.
+    fn wizard_fields(&self) -> Vec<FocusTarget> {
+        let m = &self.account_modal;
+        match (m.step, m.tab) {
+            (WizardStep::Address, _) => vec![FocusTarget::AccountName, FocusTarget::AccountEmail],
+            (WizardStep::SignIn, AccountModalTab::Imap) if m.advanced => vec![
+                FocusTarget::AccountPassword,
+                FocusTarget::AccountImapHost,
+                FocusTarget::AccountSmtpHost,
+            ],
+            (WizardStep::SignIn, AccountModalTab::Imap) => vec![FocusTarget::AccountPassword],
+            (WizardStep::SignIn, AccountModalTab::Exchange365) if m.advanced => vec![
+                FocusTarget::AccountM365ClientId,
+                FocusTarget::AccountM365TenantId,
+            ],
+            (WizardStep::SignIn, AccountModalTab::Exchange365) => Vec::new(),
+            (WizardStep::Name, _) => vec![FocusTarget::AccountLabel],
+        }
+    }
+
+    fn wizard_input(&mut self, focus: FocusTarget) -> Option<&mut TextInput> {
+        let m = &mut self.account_modal;
+        Some(match focus {
+            FocusTarget::AccountName => &mut m.name,
+            FocusTarget::AccountEmail => &mut m.email,
+            FocusTarget::AccountPassword => &mut m.password,
+            FocusTarget::AccountImapHost => &mut m.imap_host,
+            FocusTarget::AccountSmtpHost => &mut m.smtp_host,
+            FocusTarget::AccountM365ClientId => &mut m.m365_client_id,
+            FocusTarget::AccountM365TenantId => &mut m.m365_tenant_id,
+            FocusTarget::AccountLabel => &mut m.label,
+            _ => return None,
+        })
+    }
+
+    /// Enter: the step's main action.
+    fn wizard_primary(&mut self) {
+        match (self.account_modal.step, self.account_modal.tab) {
+            (WizardStep::Address, _) => self.wizard_next(),
+            (WizardStep::SignIn, AccountModalTab::Imap) => self.submit_account_modal(),
+            (WizardStep::SignIn, AccountModalTab::Exchange365) => self.start_m365_login(false),
+            (WizardStep::Name, _) => self.finish_wizard(),
+        }
+    }
+
+    fn handle_wizard_key(&mut self, keysym: Keysym, utf8: Option<&str>) {
+        let (ctrl, shift, alt) = (
+            self.modifiers.ctrl,
+            self.modifiers.shift,
+            self.modifiers.alt,
+        );
+        if keysym == Keysym::Escape {
+            return self.close_wizard();
+        }
+        let order = self.wizard_fields();
+        if matches!(keysym, Keysym::Tab | Keysym::ISO_Left_Tab) {
+            if order.is_empty() {
+                return;
+            }
+            let back = shift || keysym == Keysym::ISO_Left_Tab;
+            self.focus = match order.iter().position(|f| *f == self.focus) {
+                Some(i) if back => order[(i + order.len() - 1) % order.len()],
+                Some(i) => order[(i + 1) % order.len()],
+                None => order[0],
+            };
+            return;
+        }
+        let focus = self.focus;
+        if !order.contains(&focus) {
+            if matches!(keysym, Keysym::Return | Keysym::KP_Enter) {
+                self.wizard_primary();
+            }
+            return;
+        }
+        let key = keysym_to_input_key(keysym, utf8);
+        let Some(input) = self.wizard_input(focus) else {
+            return;
+        };
+        match input.handle_key(key, utf8, ctrl, shift, alt) {
+            TextInputEvent::Submitted
+                if self.account_modal.step == WizardStep::Address
+                    && focus == FocusTarget::AccountName =>
+            {
+                self.focus = FocusTarget::AccountEmail;
+            }
+            TextInputEvent::Submitted => self.wizard_primary(),
+            TextInputEvent::Cancelled => self.close_wizard(),
+            _ => {
+                if self.account_modal.step == WizardStep::Address {
+                    self.account_modal.error_msg = None;
+                }
+            }
         }
     }
 
@@ -3293,10 +3552,10 @@ impl MailApp {
                 self.compose.open = false;
                 self.move_modal.open = false;
                 self.account_modal.open_fresh();
-                self.focus = match self.account_modal.tab {
-                    AccountModalTab::Imap => FocusTarget::AccountEmail,
-                    AccountModalTab::Exchange365 => FocusTarget::AccountM365ClientId,
-                };
+                self.account_modal.has_default_client_id = AppConfig::load_or_default()
+                    .default_m365_client_id()
+                    .is_some();
+                self.focus = FocusTarget::AccountName;
                 self.dirty = true;
             }
             UiHit::SearchBox => {
@@ -3636,23 +3895,48 @@ impl MailApp {
                 self.dirty = true;
             }
             UiHit::ComposeSend => self.send_compose(),
-            UiHit::AccountClose | UiHit::AccountCancel => {
-                self.worker.send(WorkerCmd::CancelOAuthLogin);
-                self.account_modal.open = false;
-                self.account_modal.m365_prompt = None;
-                self.syncing = false;
-                self.focus = FocusTarget::None;
-                self.dirty = true;
-            }
-            UiHit::AccountTabSelect(tab) => {
-                self.account_modal.tab = tab;
+            UiHit::AccountClose | UiHit::AccountCancel => self.close_wizard(),
+            UiHit::AccountWizardNext => self.wizard_next(),
+            UiHit::AccountWizardBack => {
+                self.wizard_abort();
+                self.account_modal.password.clear();
+                self.account_modal.step = WizardStep::Address;
                 self.account_modal.error_msg = None;
-                self.focus = match tab {
-                    AccountModalTab::Imap => FocusTarget::AccountEmail,
-                    AccountModalTab::Exchange365 => FocusTarget::AccountM365ClientId,
-                };
+                self.focus = FocusTarget::AccountEmail;
                 self.dirty = true;
             }
+            UiHit::AccountSwitchKind => {
+                self.wizard_abort();
+                let m = &mut self.account_modal;
+                m.tab = match m.tab {
+                    AccountModalTab::Imap => AccountModalTab::Exchange365,
+                    AccountModalTab::Exchange365 => AccountModalTab::Imap,
+                };
+                m.error_msg = None;
+                self.wizard_reset_advanced();
+                // Microsoft's servers don't take a password: show IMAP's fields.
+                if self.account_modal.tab == AccountModalTab::Imap
+                    && self.account_modal.discovery.as_ref().is_some_and(|d| {
+                        d.kind == vexel_mail_core::discover::DiscoveredKind::Microsoft365
+                    })
+                {
+                    self.account_modal.advanced = true;
+                }
+                self.dirty = true;
+            }
+            UiHit::AccountToggleAdvanced => {
+                self.account_modal.advanced = !self.account_modal.advanced;
+                self.dirty = true;
+            }
+            UiHit::AccountFieldLabel => {
+                self.focus = FocusTarget::AccountLabel;
+                self.dirty = true;
+            }
+            UiHit::AccountColor(slot) => {
+                self.account_modal.color = Some(slot);
+                self.dirty = true;
+            }
+            UiHit::AccountFinish => self.finish_wizard(),
             UiHit::AccountFieldEmail => {
                 self.focus = FocusTarget::AccountEmail;
                 self.dirty = true;
@@ -4408,90 +4692,7 @@ impl MailApp {
 
         // Account modal keyboard handling
         if self.account_modal.open {
-            if keysym == Keysym::Escape {
-                self.worker.send(WorkerCmd::CancelOAuthLogin);
-                self.account_modal.open = false;
-                self.account_modal.m365_prompt = None;
-                self.syncing = false;
-                self.focus = FocusTarget::None;
-                self.dirty = true;
-                return;
-            }
-            if keysym == Keysym::Tab || keysym == Keysym::ISO_Left_Tab {
-                let backwards = shift || keysym == Keysym::ISO_Left_Tab;
-                self.focus = match self.account_modal.tab {
-                    AccountModalTab::Imap => {
-                        if backwards {
-                            match self.focus {
-                                FocusTarget::AccountEmail => FocusTarget::AccountPassword,
-                                FocusTarget::AccountName => FocusTarget::AccountEmail,
-                                FocusTarget::AccountImapHost => FocusTarget::AccountName,
-                                FocusTarget::AccountSmtpHost => FocusTarget::AccountImapHost,
-                                _ => FocusTarget::AccountSmtpHost,
-                            }
-                        } else {
-                            match self.focus {
-                                FocusTarget::AccountEmail => FocusTarget::AccountName,
-                                FocusTarget::AccountName => FocusTarget::AccountImapHost,
-                                FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
-                                FocusTarget::AccountSmtpHost => FocusTarget::AccountPassword,
-                                _ => FocusTarget::AccountEmail,
-                            }
-                        }
-                    }
-                    AccountModalTab::Exchange365 => match self.focus {
-                        FocusTarget::AccountM365ClientId => FocusTarget::AccountM365TenantId,
-                        _ => FocusTarget::AccountM365ClientId,
-                    },
-                };
-                self.dirty = true;
-                return;
-            }
-            let key = keysym_to_input_key(keysym, utf8);
-            let target = match self.account_modal.tab {
-                AccountModalTab::Imap => match self.focus {
-                    FocusTarget::AccountName => &mut self.account_modal.name,
-                    FocusTarget::AccountImapHost => &mut self.account_modal.imap_host,
-                    FocusTarget::AccountSmtpHost => &mut self.account_modal.smtp_host,
-                    FocusTarget::AccountPassword => &mut self.account_modal.password,
-                    _ => &mut self.account_modal.email,
-                },
-                AccountModalTab::Exchange365 => match self.focus {
-                    FocusTarget::AccountM365TenantId => &mut self.account_modal.m365_tenant_id,
-                    _ => &mut self.account_modal.m365_client_id,
-                },
-            };
-            match target.handle_key(key, utf8, ctrl, shift, alt) {
-                TextInputEvent::Submitted => match self.account_modal.tab {
-                    AccountModalTab::Imap => {
-                        if self.focus == FocusTarget::AccountPassword {
-                            self.submit_account_modal();
-                        } else {
-                            self.focus = match self.focus {
-                                FocusTarget::AccountEmail => FocusTarget::AccountName,
-                                FocusTarget::AccountName => FocusTarget::AccountImapHost,
-                                FocusTarget::AccountImapHost => FocusTarget::AccountSmtpHost,
-                                _ => FocusTarget::AccountPassword,
-                            };
-                        }
-                    }
-                    AccountModalTab::Exchange365 => {
-                        if self.focus == FocusTarget::AccountM365ClientId {
-                            self.focus = FocusTarget::AccountM365TenantId;
-                        } else {
-                            self.start_m365_login(true);
-                        }
-                    }
-                },
-                TextInputEvent::Cancelled => {
-                    self.worker.send(WorkerCmd::CancelOAuthLogin);
-                    self.account_modal.open = false;
-                    self.account_modal.m365_prompt = None;
-                    self.syncing = false;
-                    self.focus = FocusTarget::None;
-                }
-                TextInputEvent::Changed | TextInputEvent::Moved | TextInputEvent::Ignored => {}
-            }
+            self.handle_wizard_key(keysym, utf8);
             self.dirty = true;
             return;
         }
@@ -5348,6 +5549,7 @@ fn main() {
         account_configs: Vec::new(),
         account_colors: HashMap::new(),
         sig_picker: None,
+        discover_rx: None,
         account_unread: HashMap::new(),
         folders: Vec::new(),
         counts: MailboxCounts::default(),
@@ -5475,6 +5677,7 @@ fn main() {
         app.autosave_compose();
         app.poll_attachment_picker();
         app.poll_sig_picker();
+        app.poll_discovery();
         app.poll_save_job();
         app.poll_print_job();
         app.tick_spell();

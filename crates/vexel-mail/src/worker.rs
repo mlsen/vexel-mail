@@ -151,7 +151,6 @@ pub enum WorkerEvent {
     },
     Info(String),
     M365AuthPrompt {
-        title: String,
         url: String,
         code: Option<String>,
     },
@@ -1243,7 +1242,6 @@ fn run_worker_loop(
                         let result = login_pkce_loopback(&tenant_id, &client_id, &cancel, |url| {
                             spawn_detached(Command::new("xdg-open").arg(url));
                             let _ = evt_tx.send(WorkerEvent::M365AuthPrompt {
-                                title: "Im Browser anmelden (OAuth2 PKCE aktiv)...".into(),
                                 url: url.to_string(),
                                 code: None,
                             });
@@ -1281,7 +1279,6 @@ fn run_worker_loop(
                     "M365 device code issued"
                 );
                 emit(WorkerEvent::M365AuthPrompt {
-                    title: "Code im Browser eingeben (Host oder VM):".into(),
                     url: prompt.verification_uri.clone(),
                     code: Some(prompt.user_code.clone()),
                 });

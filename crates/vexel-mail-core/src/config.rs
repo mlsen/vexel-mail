@@ -298,8 +298,24 @@ pub struct AppConfig {
     /// Desktop notification when a sync brings new mail.
     #[serde(default = "default_true")]
     pub notify_new_mail: bool,
+    /// Entra ID app (client) ID for "Mit Microsoft anmelden" (e.g. set by the organisation);
+    /// unset: the one VEXEL Mail was built with (`VEXEL_MAIL_M365_CLIENT_ID`), if any.
+    #[serde(default)]
+    pub m365_client_id: Option<String>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+impl AppConfig {
+    /// Client ID used when the account dialog leaves it empty.
+    pub fn default_m365_client_id(&self) -> Option<String> {
+        self.m365_client_id
+            .as_deref()
+            .or(option_env!("VEXEL_MAIL_M365_CLIENT_ID"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
 }
 
 fn default_true() -> bool {
@@ -328,6 +344,7 @@ impl Default for AppConfig {
             reminder_minutes: default_reminder_minutes(),
             spell_lang: None,
             notify_new_mail: true,
+            m365_client_id: None,
             accounts: Vec::new(),
         }
     }
