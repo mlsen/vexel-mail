@@ -2075,14 +2075,45 @@ impl MailRenderer {
                             },
                         );
 
-                        // Line 2: subject
+                        // Line 2: subject. Compact mode has no chip row: star and paperclip
+                        // sit at the end of the subject instead of disappearing.
                         let line2_y = line1_y + line_h + 1.0 * s;
+                        let mark_w = 16.0 * s;
+                        let marks: Vec<(&str, Color)> = if input.compact {
+                            [
+                                (*att_count > 0).then_some(("📎", c_text_muted)),
+                                msg.flagged.then_some(("★", c_warn)),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let marks_w = marks.len() as f32 * mark_w;
+                        for (i, (mark, color)) in marks.iter().enumerate() {
+                            text.draw_text(
+                                canvas,
+                                mark,
+                                (cx + cw - pad - marks_w + i as f32 * mark_w) as i32,
+                                line2_y as i32,
+                                mark_w as i32,
+                                line_h as i32,
+                                TextStyle {
+                                    font_family: ui_font,
+                                    size: 11.0 * s,
+                                    color: *color,
+                                    align: TextAlign::Right,
+                                    ..TextStyle::default()
+                                },
+                            );
+                        }
                         text.draw_text_ellipsized(
                             canvas,
                             &msg.subject,
                             (cx + pad) as i32,
                             line2_y as i32,
-                            (cw - pad * 2.0) as i32,
+                            (cw - pad * 2.0 - marks_w) as i32,
                             line_h as i32,
                             TextStyle {
                                 font_family: ui_font,
