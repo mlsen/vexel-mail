@@ -2140,6 +2140,7 @@ impl MailApp {
             FolderRole::Trash => "Papierkorb",
             FolderRole::Archive => "Archiv",
             FolderRole::Spam => "Spam",
+            FolderRole::Inbox => "Posteingang",
             _ => "Zielordner",
         };
         let mut dests: HashMap<String, Option<Folder>> = HashMap::new();
@@ -2180,6 +2181,8 @@ impl MailApp {
             (FolderRole::Trash, n) => format!("{n} Nachrichten in den Papierkorb verschoben"),
             (FolderRole::Spam, 1) => "Als Spam verschoben".to_string(),
             (FolderRole::Spam, n) => format!("{n} Nachrichten als Spam verschoben"),
+            (FolderRole::Inbox, 1) => "Kein Spam – in den Posteingang verschoben".to_string(),
+            (FolderRole::Inbox, n) => format!("{n} Nachrichten als „Kein Spam“ verschoben"),
             (_, 1) => format!("Verschoben ({what})"),
             (_, n) => format!("{n} Nachrichten verschoben ({what})"),
         };
@@ -2760,6 +2763,17 @@ impl MailApp {
             }
             UiHit::ArchiveBtn => self.move_selected_to_role(FolderRole::Archive),
             UiHit::DeleteBtn => self.move_selected_to_role(FolderRole::Trash),
+            UiHit::SpamBtn => {
+                // Moving to/out of the junk folder is what the servers learn from (Exchange,
+                // rspamd/Dovecot "learn on move", Gmail, mailbox.org, …).
+                let targets = self.action_targets();
+                if !targets.is_empty() && targets.iter().all(|m| m.folder_role == FolderRole::Spam)
+                {
+                    self.move_selected_to_role(FolderRole::Inbox);
+                } else {
+                    self.move_selected_to_role(FolderRole::Spam);
+                }
+            }
             UiHit::Undo => self.undo_last(),
             UiHit::ClearSelection => self.clear_multi_selection(),
             UiHit::ToastBody => {}
@@ -3994,6 +4008,7 @@ impl MailApp {
             Keysym::s if self.mode == AppMode::Mail => self.handle_hit(UiHit::FlagBtn),
             Keysym::u if self.mode == AppMode::Mail => self.handle_hit(UiHit::ToggleUnreadBtn),
             Keysym::e if self.mode == AppMode::Mail => self.handle_hit(UiHit::ArchiveBtn),
+            Keysym::exclam if self.mode == AppMode::Mail => self.handle_hit(UiHit::SpamBtn),
             Keysym::t if alt => self.handle_hit(UiHit::CycleTheme),
             Keysym::F5 => self.handle_hit(UiHit::SyncBtn),
             _ => {}

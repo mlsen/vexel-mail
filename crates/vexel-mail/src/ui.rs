@@ -80,6 +80,8 @@ pub enum ComposeFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiHit {
+    /// Report the selected mail(s) as spam, or – in the spam folder – as not spam.
+    SpamBtn,
     SetMode(AppMode),
     ComposeBtn,
     NewEventBtn,
@@ -2213,6 +2215,11 @@ impl MailRenderer {
                     .iter()
                     .filter(|(m, _)| input.multi_selected.contains(&m.id))
                     .all(|(m, _)| m.flagged);
+                let spam_all = input
+                    .messages
+                    .iter()
+                    .filter(|(m, _)| input.multi_selected.contains(&m.id))
+                    .all(|(m, _)| m.folder_role == FolderRole::Spam);
                 let cy = body_y + (body_h * 0.32).max(40.0 * s);
                 text.draw_text(
                     canvas,
@@ -2245,7 +2252,7 @@ impl MailRenderer {
                         ..TextStyle::default()
                     },
                 );
-                let actions: [(&str, UiHit, Color); 6] = [
+                let actions: [(&str, UiHit, Color); 7] = [
                     ("Archivieren  e", UiHit::ArchiveBtn, c_text),
                     ("Löschen  d", UiHit::DeleteBtn, c_err),
                     ("Verschieben…  m", UiHit::MoveBtn, c_text),
@@ -2265,6 +2272,11 @@ impl MailRenderer {
                             "Stern setzen  s"
                         },
                         UiHit::FlagBtn,
+                        c_text,
+                    ),
+                    (
+                        if spam_all { "Kein Spam  !" } else { "Spam  !" },
+                        UiHit::SpamBtn,
                         c_text,
                     ),
                     ("Auswahl aufheben", UiHit::ClearSelection, c_text_sec),
@@ -2933,7 +2945,7 @@ impl MailRenderer {
                 let act_y = body_y + 40.0 * s;
                 let gap = 4.0 * s;
                 // (label, width, priority: lower = kept longer, hit, label color, font size)
-                let actions: [(&str, f32, u8, UiHit, Color, f32); 8] = [
+                let actions: [(&str, f32, u8, UiHit, Color, f32); 9] = [
                     if msg.folder_role == FolderRole::Drafts {
                         ("Bearbeiten", 72.0, 0, UiHit::EditDraft, c_accent, 10.8)
                     } else {
@@ -2960,11 +2972,16 @@ impl MailRenderer {
                     ("Archiv", 46.0, 1, UiHit::ArchiveBtn, c_text_sec, 10.5),
                     ("Ordner ▾", 60.0, 7, UiHit::MoveBtn, c_text_sec, 10.5),
                     ("Löschen", 52.0, 2, UiHit::DeleteBtn, c_text_sec, 10.5),
+                    if msg.folder_role == FolderRole::Spam {
+                        ("Kein Spam", 66.0, 3, UiHit::SpamBtn, c_text_sec, 10.5)
+                    } else {
+                        ("Spam", 44.0, 8, UiHit::SpamBtn, c_text_sec, 10.5)
+                    },
                 ];
                 let avail_w = reader_w - pad * 2.0;
                 let mut by_priority: Vec<usize> = (0..actions.len()).collect();
                 by_priority.sort_by_key(|&i| actions[i].2);
-                let mut shown = [false; 8];
+                let mut shown = [false; 9];
                 let mut used_w = 0.0;
                 for i in by_priority {
                     let w = (actions[i].1 * s).round() + gap;
