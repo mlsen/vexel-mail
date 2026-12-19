@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, Timelike};
 use vexel_mail_core::{
     Account, AutoReplyStatus, CalendarEvent, Contact, ContactSource, EventResponseStatus,
     ExternalAudience, Folder, FolderRole, OutboxItem, ProtocolKind,
@@ -146,13 +146,19 @@ impl NewEventModalState {
         }
     }
 
-    pub fn open_fresh(&mut self, account_id: String) {
-        let today = Local::now().date_naive();
+    /// Opens the dialog for `day`: today starts at the next full hour, other days at 10:00.
+    pub fn open_fresh(&mut self, account_id: String, day: NaiveDate) {
+        let now = Local::now();
+        let start_hour = if day == now.date_naive() {
+            (now.hour() + 1).clamp(8, 22)
+        } else {
+            10
+        };
         self.account_id = account_id;
         self.title.clear();
-        self.date.set_text(today.format("%Y-%m-%d").to_string());
-        self.start_time.set_text("10:00");
-        self.end_time.set_text("11:00");
+        self.date.set_text(day.format("%d.%m.%Y").to_string());
+        self.start_time.set_text(format!("{start_hour:02}:00"));
+        self.end_time.set_text(format!("{:02}:00", start_hour + 1));
         self.location.clear();
         self.attendees.clear();
         self.notes.clear();

@@ -697,6 +697,8 @@ struct MailApp {
     /// Day the agenda should scroll to on the next frame (view switch, month navigation, a
     /// click in the mini month). Kept until events are loaded so a first sync still lands there.
     cal_scroll_target: Option<NaiveDate>,
+    /// Day last clicked in the mini month: "+ Termin" proposes it.
+    cal_picked_day: Option<NaiveDate>,
     contacts: Vec<Contact>,
     contact_filter: ContactFilter,
     selected_contact_id: Option<String>,
@@ -2339,9 +2341,8 @@ impl MailApp {
             self.dirty = true;
             return;
         }
-        let Ok(date) = NaiveDate::parse_from_str(self.event_modal.date.text().trim(), "%Y-%m-%d")
-        else {
-            self.event_modal.error_msg = Some("Datum bitte im Format JJJJ-MM-TT angeben.".into());
+        let Some(date) = parse_local_date(self.event_modal.date.text()) else {
+            self.event_modal.error_msg = Some("Datum bitte als TT.MM.JJJJ angeben.".into());
             self.focus = FocusTarget::EventDate;
             self.dirty = true;
             return;
@@ -2927,6 +2928,7 @@ impl MailApp {
                     self.cal_year = today.year();
                     self.cal_month = today.month();
                     self.cal_scroll_target = Some(today);
+                    self.cal_picked_day = None;
                 }
                 self.mode = m;
                 self.focus = FocusTarget::None;
@@ -2950,7 +2952,10 @@ impl MailApp {
                     .or_else(|| self.accounts.first())
                     .map(|a| a.id.clone())
                     .unwrap_or_default();
-                self.event_modal.open_fresh(default_acc);
+                let day = self
+                    .cal_picked_day
+                    .unwrap_or_else(|| Local::now().date_naive());
+                self.event_modal.open_fresh(default_acc, day);
                 self.focus = FocusTarget::EventTitle;
                 self.dirty = true;
             }
@@ -3581,6 +3586,7 @@ impl MailApp {
             }
             UiHit::CalendarDay(day) => {
                 self.cal_scroll_target = Some(day);
+                self.cal_picked_day = Some(day);
                 if let Some(ev) = self.events.iter().find(|e| e.covers_day(day)) {
                     self.selected_event_id = Some(ev.id.clone());
                 }
@@ -4499,6 +4505,21 @@ fn desktop_exec_quote(path: &str) -> String {
     out.replace('\\', "\\\\")
 }
 
+/// "24.12.2026", "24.12.26" or "2026-12-24".
+fn parse_local_date(raw: &str) -> Option<NaiveDate> {
+    let raw = raw.trim();
+    // `%Y` would read the "26" of "24.12.26" as the year 26.
+    let short_year = raw.rsplit('.').next().is_some_and(|y| y.len() == 2) && raw.contains('.');
+    let fmt = if short_year {
+        "%d.%m.%y"
+    } else if raw.contains('-') {
+        "%Y-%m-%d"
+    } else {
+        "%d.%m.%Y"
+    };
+    NaiveDate::parse_from_str(raw, fmt).ok()
+}
+
 /// "24.12.2026 08:00", "2026-12-24 08:00" or a bare date (midnight).
 fn parse_local_datetime(raw: &str) -> Option<NaiveDateTime> {
     let raw = raw.trim();
@@ -5086,6 +5107,7 @@ fn main() {
         cal_month: today_now.month(),
         cal_scroll: 0.0,
         cal_scroll_target: Some(today_now),
+        cal_picked_day: None,
         contacts: Vec::new(),
         contact_filter: ContactFilter::All,
         selected_contact_id: None,
@@ -5457,6 +5479,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn event_dates_in_german_or_iso_form() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        assert_eq!(parse_local_date("24.12.2026"), Some(d));
+        assert_eq!(parse_local_date(" 24.12.26 "), Some(d));
+        assert_eq!(parse_local_date("2026-12-24"), Some(d));
+        assert_eq!(parse_local_date("24.12."), None);
+        assert_eq!(parse_local_date("morgen"), None);
+    }
 
     #[test]
     fn desktop_exec_paths_are_quoted() {
