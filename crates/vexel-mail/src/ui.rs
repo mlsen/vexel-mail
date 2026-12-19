@@ -44,6 +44,8 @@ pub enum FocusTarget {
     AccountManageName,
     AccountManageSignature,
     AccountManageReplyTo,
+    AccountManageCalDav,
+    AccountManageCardDav,
     EventTitle,
     EventDate,
     EventStart,
@@ -158,6 +160,8 @@ pub enum UiHit {
     AccountManageFieldName,
     AccountManageFieldSignature,
     AccountManageFieldReplyTo,
+    AccountManageFieldCalDav,
+    AccountManageFieldCardDav,
     AccountManageSave,
     AccountRemove(String),
     AccountSave,
@@ -238,6 +242,8 @@ pub struct AccountModalState {
     pub manage_name: TextInput,
     pub manage_signature: TextInput,
     pub manage_reply_to: TextInput,
+    pub manage_caldav: TextInput,
+    pub manage_carddav: TextInput,
     /// Out-of-office sub-dialog of the selected Microsoft 365 account.
     pub auto_reply: AutoReplyModalState,
     pub error_msg: Option<String>,
@@ -265,6 +271,10 @@ impl AccountModalState {
         manage_signature.focused = false;
         let mut manage_reply_to = TextInput::new();
         manage_reply_to.focused = false;
+        let mut manage_caldav = TextInput::new();
+        manage_caldav.focused = false;
+        let mut manage_carddav = TextInput::new();
+        manage_carddav.focused = false;
         Self {
             open: false,
             tab: AccountModalTab::Imap,
@@ -280,6 +290,8 @@ impl AccountModalState {
             manage_name,
             manage_signature,
             manage_reply_to,
+            manage_caldav,
+            manage_carddav,
             auto_reply: AutoReplyModalState::new(),
             error_msg: None,
         }
@@ -4334,7 +4346,7 @@ impl MailRenderer {
                 AccountModalTab::Exchange365 => 278.0 * s + prompt_h,
                 // Grows with the account list (it used to show only the first four accounts).
                 AccountModalTab::Manage => {
-                    414.0 * s
+                    451.0 * s
                         + (input.accounts.len().clamp(4, MAX_MANAGED_ACCOUNTS_SHOWN) - 4) as f32
                             * 34.0
                             * s
@@ -4785,6 +4797,8 @@ impl MailRenderer {
                         &mut account_modal.manage_name,
                         &mut account_modal.manage_signature,
                         &mut account_modal.manage_reply_to,
+                        &mut account_modal.manage_caldav,
+                        &mut account_modal.manage_carddav,
                         input.focus,
                         input.pointer_pos,
                         mx0,

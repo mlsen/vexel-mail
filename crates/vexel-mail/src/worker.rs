@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use vexel_mail_core::{
     delete_token_bundle, fetch_profile, is_transient_send_error, login_pkce_loopback,
     poll_device_code, save_token_bundle, start_device_code, AccountConfig, AppConfig,
-    AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, CredentialStore,
+    AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, CredentialStore, DavClient,
     EventResponseStatus, Folder, FolderRole, GraphBackend, ImapBackend, MailStore, NewEventDraft,
     OAuthTokenBundle, OutgoingDraft, ProtocolKind, SecretStorageKind,
 };
@@ -115,6 +115,8 @@ pub enum WorkerCmd {
         name: String,
         signature: Option<String>,
         reply_to: Option<String>,
+        caldav_url: Option<String>,
+        carddav_url: Option<String>,
     },
     CancelOAuthLogin,
     /// Posted by the OAuth helper thread when a browser/device-code login ended.
@@ -517,6 +519,8 @@ fn run_worker_loop(
                             let _ = gb.sync_calendar(&store);
                             let _ = gb.sync_contacts(&store);
                         }
+                    } else {
+                        let _ = sync_dav(&store, &secrets, acc);
                     }
                 }
                 if !had_err || total_fetched > 0 || total_updated > 0 {
@@ -1329,6 +1333,14 @@ fn run_worker_loop(
                         }
                     }
                 }
+                for acc in accounts.iter().filter(|a| a.protocol == ProtocolKind::Imap) {
+                    let (events, contacts, errors) = sync_dav(&store, &secrets, acc);
+                    total_events += events;
+                    total_contacts += contacts;
+                    if let Some(err) = errors.first() {
+                        emit(WorkerEvent::Error(format!("{}: {err}", acc.email)));
+                    }
+                }
                 let summary = if scope_hint {
                     format!(
                         "Termine: {total_events} · Kontakte: {total_contacts} (Tipp: Für M365 Kalender/Kontakte Entra-Scopes Calendars.ReadWrite & Contacts.Read vergeben + neu verbinden)"
@@ -1363,6 +1375,27 @@ fn run_worker_loop(
                                 warn!(account = %acc.id, error = %err, "Graph create_event failed, falling back to local");
                                 emit(WorkerEvent::Error(format!(
                                     "M365-Terminfehler (lokal gespeichert): {err}"
+                                )));
+                            }
+                        }
+                    }
+                    if let Some(url) = acc.caldav_url.as_deref().filter(|u| !u.trim().is_empty()) {
+                        emit(WorkerEvent::SyncStarted("Erstelle CalDAV-Termin...".into()));
+                        match DavClient::from_config(&acc, &secrets).and_then(|dav| {
+                            dav.create_event(url.trim(), &draft, (&acc.name, &acc.email))
+                        }) {
+                            Ok(ev) => {
+                                let _ = store.upsert_event(&ev);
+                                emit(WorkerEvent::StoreChanged);
+                                emit(WorkerEvent::Info(format!(
+                                    "Termin '{}' im Kalender erstellt",
+                                    ev.title
+                                )));
+                                continue;
+                            }
+                            Err(err) => {
+                                emit(WorkerEvent::Error(format!(
+                                    "CalDAV-Terminfehler (lokal gespeichert): {err}"
                                 )));
                             }
                         }
@@ -1474,6 +1507,8 @@ fn run_worker_loop(
                 name,
                 signature,
                 reply_to,
+                caldav_url,
+                carddav_url,
             } => {
                 let mut app_cfg = match AppConfig::load_for_update() {
                     Ok(c) => c,
@@ -1488,6 +1523,10 @@ fn run_worker_loop(
                     }
                     acc.signature = signature.filter(|s| !s.trim().is_empty());
                     acc.reply_to = reply_to.filter(|s| !s.trim().is_empty());
+                    if acc.protocol == ProtocolKind::Imap {
+                        acc.caldav_url = caldav_url.filter(|s| !s.trim().is_empty());
+                        acc.carddav_url = carddav_url.filter(|s| !s.trim().is_empty());
+                    }
                     let updated = acc.clone();
                     if let Err(err) = app_cfg.save_default() {
                         emit(WorkerEvent::Error(format!("Config-Fehler: {err}")));
@@ -1503,6 +1542,54 @@ fn run_worker_loop(
             }
         }
     }
+}
+
+/// CalDAV/CardDAV sync of an IMAP account with DAV addresses configured:
+/// `(events, contacts, errors)`.
+fn sync_dav(
+    store: &MailStore,
+    secrets: &CredentialStore,
+    acc: &AccountConfig,
+) -> (usize, usize, Vec<String>) {
+    let cal = acc
+        .caldav_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let card = acc
+        .carddav_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    if cal.is_none() && card.is_none() {
+        return (0, 0, Vec::new());
+    }
+    let dav = match DavClient::from_config(acc, secrets) {
+        Ok(d) => d,
+        Err(err) => return (0, 0, vec![err.to_string()]),
+    };
+    let mut errors = Vec::new();
+    let mut events = 0;
+    let mut contacts = 0;
+    if let Some(url) = cal {
+        match dav.sync_calendar(store, url) {
+            Ok(n) => events = n,
+            Err(err) => {
+                warn!(account = %acc.id, error = %err, "CalDAV sync failed");
+                errors.push(format!("Kalender: {err}"));
+            }
+        }
+    }
+    if let Some(url) = card {
+        match dav.sync_contacts(store, url) {
+            Ok(n) => contacts = n,
+            Err(err) => {
+                warn!(account = %acc.id, error = %err, "CardDAV sync failed");
+                errors.push(format!("Kontakte: {err}"));
+            }
+        }
+    }
+    (events, contacts, errors)
 }
 
 #[allow(clippy::too_many_arguments)]

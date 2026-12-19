@@ -1487,11 +1487,23 @@ impl MailStore {
 
     /// Removes Graph-synced contacts of an account whose id is not in `keep`.
     pub fn prune_graph_contacts(&self, account_id: &str, keep: &HashSet<String>) -> Result<usize> {
+        self.prune_contacts(account_id, ContactSource::Graph, keep)
+    }
+
+    /// Removes synced contacts of one source whose id is not in `keep` (deleted on the server).
+    pub fn prune_contacts(
+        &self,
+        account_id: &str,
+        source: ContactSource,
+        keep: &HashSet<String>,
+    ) -> Result<usize> {
         let ids: Vec<String> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT id FROM contacts WHERE account_id = ?1 AND source = 'graph'")?;
-            let rows = stmt.query_map(params![account_id], |r| r.get::<_, String>(0))?;
+                .prepare("SELECT id FROM contacts WHERE account_id = ?1 AND source = ?2")?;
+            let rows = stmt.query_map(params![account_id, source.as_db_str()], |r| {
+                r.get::<_, String>(0)
+            })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
         let mut removed = 0;
@@ -1634,7 +1646,7 @@ impl MailStore {
         )?;
         // Recent + upcoming events; the old `LIMIT 300` returned the 300 *oldest* ones, so
         // upcoming events disappeared once enough history had piled up.
-        let since = (Utc::now() - chrono::Duration::days(31)).to_rfc3339();
+        let since = (Utc::now() - chrono::Duration::days(62)).to_rfc3339();
         let rows = stmt.query_map(params![since], |row| {
             let start_s: String = row.get(4)?;
             let end_s: String = row.get(5)?;

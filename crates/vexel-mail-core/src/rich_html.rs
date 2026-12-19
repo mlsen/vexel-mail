@@ -2493,3 +2493,247 @@ mod tests {
         assert!(html.contains("<li>Punkt 1</li>"));
     }
 }
+
+/// One VEVENT (or one expanded occurrence) of a calendar object, times in UTC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcsEvent {
+    pub uid: String,
+    /// RECURRENCE-ID of an occurrence (expanded series), as written.
+    pub recurrence_id: Option<String>,
+    pub summary: String,
+    pub location: String,
+    pub description: String,
+    pub organizer_name: String,
+    pub organizer_email: String,
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    /// All-day: `start`/`end` are midnights of the (UTC-labelled) dates, end exclusive.
+    pub all_day: bool,
+    pub cancelled: bool,
+    pub url: Option<String>,
+}
+
+/// Parses every VEVENT of an iCalendar text (CalDAV objects, .ics files). Times with a TZID
+/// use the object's VTIMEZONE, `…Z` is UTC, floating times are taken as local time.
+pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
+    use chrono::{Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+
+    let unfolded = ics
+        .replace("\r\n ", "")
+        .replace("\r\n\t", "")
+        .replace("\n ", "")
+        .replace("\n\t", "");
+    let zones = parse_vtimezones(&unfolded);
+    let unescape = |v: &str| {
+        v.replace("\\n", "\n")
+            .replace("\\N", "\n")
+            .replace("\\,", ",")
+            .replace("\\;", ";")
+            .replace("\\\\", "\\")
+    };
+    // (value, TZID, VALUE=DATE) → (utc, all_day)
+    let to_utc =
+        |raw: &str, tzid: Option<&str>, is_date: bool| -> Option<(chrono::DateTime<Utc>, bool)> {
+            let raw = raw.trim();
+            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            let num = |a: usize, b: usize| digits.get(a..b)?.parse::<u32>().ok();
+            let date = NaiveDate::from_ymd_opt(num(0, 4)? as i32, num(4, 6)?, num(6, 8)?)?;
+            if is_date || digits.len() < 12 {
+                return Some((date.and_hms_opt(0, 0, 0)?.and_utc(), true));
+            }
+            let time =
+                NaiveTime::from_hms_opt(num(8, 10)?, num(10, 12)?, num(12, 14).unwrap_or(0))?;
+            let wall = date.and_time(time);
+            if raw.ends_with('Z') || raw.ends_with('z') {
+                return Some((wall.and_utc(), false));
+            }
+            let zone = tzid.and_then(|id| zones.iter().find(|z| z.tzid == id));
+            if let Some(off) = zone.and_then(|z| z.offset_at(wall)) {
+                return Some(((wall - Duration::seconds(i64::from(off))).and_utc(), false));
+            }
+            Local
+                .from_local_datetime(&wall)
+                .earliest()
+                .map(|d| (d.with_timezone(&Utc), false))
+        };
+    // "PT1H30M", "P1D", "P1W"
+    let parse_duration = |v: &str| -> Option<Duration> {
+        let v = v.trim().trim_start_matches(['+', 'P']);
+        let mut total = Duration::zero();
+        let mut num = String::new();
+        for c in v.chars() {
+            match c {
+                '0'..='9' => num.push(c),
+                'T' => {}
+                'W' | 'D' | 'H' | 'M' | 'S' => {
+                    let n: i64 = num.parse().ok()?;
+                    num.clear();
+                    total += match c {
+                        'W' => Duration::weeks(n),
+                        'D' => Duration::days(n),
+                        'H' => Duration::hours(n),
+                        'M' => Duration::minutes(n),
+                        _ => Duration::seconds(n),
+                    };
+                }
+                _ => return None,
+            }
+        }
+        Some(total)
+    };
+
+    let mut out = Vec::new();
+    let mut depth_other = 0usize;
+    let mut cur: Option<Vec<(String, String, String)>> = None;
+    for raw_line in unfolded.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let upper = line.to_ascii_uppercase();
+        if upper == "BEGIN:VEVENT" {
+            cur = Some(Vec::new());
+            depth_other = 0;
+            continue;
+        }
+        let Some(props) = cur.as_mut() else {
+            continue;
+        };
+        if upper.starts_with("BEGIN:") {
+            depth_other += 1;
+            continue;
+        }
+        if upper.starts_with("END:") && depth_other > 0 {
+            depth_other -= 1;
+            continue;
+        }
+        if upper == "END:VEVENT" {
+            let props = cur.take().unwrap_or_default();
+            let get = |name: &str| props.iter().find(|(n, _, _)| n == name);
+            let tz_of = |params: &str| {
+                params.split(';').find_map(|p| {
+                    p.strip_prefix("TZID=")
+                        .map(|v| v.trim_matches('"').to_string())
+                })
+            };
+            let is_date = |params: &str| params.to_ascii_uppercase().contains("VALUE=DATE");
+            let Some((start, all_day)) = get("DTSTART").and_then(|(_, params, v)| {
+                to_utc(
+                    v,
+                    tz_of(params).as_deref(),
+                    is_date(params) && !is_date_time(params),
+                )
+            }) else {
+                continue;
+            };
+            let end = get("DTEND")
+                .and_then(|(_, params, v)| {
+                    to_utc(
+                        v,
+                        tz_of(params).as_deref(),
+                        is_date(params) && !is_date_time(params),
+                    )
+                })
+                .map(|(e, _)| e)
+                .or_else(|| {
+                    get("DURATION")
+                        .and_then(|(_, _, v)| parse_duration(v))
+                        .map(|d| start + d)
+                })
+                .unwrap_or(if all_day {
+                    start + Duration::days(1)
+                } else {
+                    start + Duration::hours(1)
+                });
+            let (organizer_name, organizer_email) = get("ORGANIZER")
+                .map(|(_, params, v)| {
+                    let cn = params
+                        .split(';')
+                        .find_map(|p| {
+                            p.strip_prefix("CN=")
+                                .map(|c| c.trim_matches('"').to_string())
+                        })
+                        .unwrap_or_default();
+                    let mail = v
+                        .trim()
+                        .strip_prefix("mailto:")
+                        .or_else(|| v.trim().strip_prefix("MAILTO:"))
+                        .unwrap_or(v.trim())
+                        .to_string();
+                    (if cn.is_empty() { mail.clone() } else { cn }, mail)
+                })
+                .unwrap_or_default();
+            let text = |name: &str| get(name).map(|(_, _, v)| unescape(v)).unwrap_or_default();
+            let description = text("DESCRIPTION");
+            let url = get("URL")
+                .map(|(_, _, v)| v.trim().to_string())
+                .or_else(|| find_meeting_url(&description))
+                .filter(|u| !u.is_empty());
+            out.push(IcsEvent {
+                uid: text("UID"),
+                recurrence_id: get("RECURRENCE-ID").map(|(_, _, v)| v.trim().to_string()),
+                summary: text("SUMMARY"),
+                location: text("LOCATION"),
+                description,
+                organizer_name,
+                organizer_email,
+                start,
+                end: end.max(start),
+                all_day,
+                cancelled: text("STATUS").eq_ignore_ascii_case("CANCELLED"),
+                url,
+            });
+            continue;
+        }
+        if depth_other > 0 {
+            continue;
+        }
+        let Some((head, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (name, params) = head.split_once(';').unwrap_or((head, ""));
+        props.push((
+            name.to_ascii_uppercase(),
+            params.to_string(),
+            value.to_string(),
+        ));
+    }
+    out
+}
+
+fn is_date_time(params: &str) -> bool {
+    params.to_ascii_uppercase().contains("VALUE=DATE-TIME")
+}
+
+/// First http(s) link in a text that looks like an online meeting.
+fn find_meeting_url(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '"' | ',')))
+        .find(|w| {
+            (w.starts_with("https://") || w.starts_with("http://")) && looks_like_meeting_url(w)
+        })
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod ics_event_tests {
+    use super::*;
+
+    #[test]
+    fn parses_events_with_timezones_all_day_and_alarms() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:a1\r\nSUMMARY:Review\\, Q1\r\nDTSTART;TZID=Europe/Berlin:20261215T100000\r\nDTEND;TZID=Europe/Berlin:20261215T110000\r\nLOCATION:Raum B2\r\nORGANIZER;CN=\"Anna W\":mailto:anna@x.de\r\nBEGIN:VALARM\r\nDESCRIPTION:Alarm\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:a2\r\nSUMMARY:Urlaub\r\nDTSTART;VALUE=DATE:20261224\r\nDTEND;VALUE=DATE:20261227\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:a3\r\nSUMMARY:Call\r\nDTSTART:20261216T090000Z\r\nDURATION:PT30M\r\nRECURRENCE-ID:20261216T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let evs = parse_ics_events(ics);
+        assert_eq!(evs.len(), 3);
+        assert_eq!(evs[0].summary, "Review, Q1");
+        assert_eq!(
+            evs[0].description, "",
+            "VALARM text must not leak into the event"
+        );
+        assert_eq!(evs[0].start.to_rfc3339(), "2026-12-15T09:00:00+00:00");
+        assert_eq!(evs[0].end.to_rfc3339(), "2026-12-15T10:00:00+00:00");
+        assert_eq!(evs[0].organizer_name, "Anna W");
+        assert_eq!(evs[0].organizer_email, "anna@x.de");
+        assert!(evs[1].all_day);
+        assert_eq!(evs[1].start.to_rfc3339(), "2026-12-24T00:00:00+00:00");
+        assert_eq!(evs[1].end.to_rfc3339(), "2026-12-27T00:00:00+00:00");
+        assert_eq!(evs[2].end.to_rfc3339(), "2026-12-16T09:30:00+00:00");
+        assert_eq!(evs[2].recurrence_id.as_deref(), Some("20261216T090000Z"));
+    }
+}

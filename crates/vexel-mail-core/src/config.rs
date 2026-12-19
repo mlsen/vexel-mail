@@ -46,6 +46,13 @@ pub struct AccountConfig {
     /// account address itself.
     #[serde(default)]
     pub reply_to: Option<String>,
+    /// CalDAV calendar (or DAV root) of an IMAP account, e.g.
+    /// `https://cloud.example.de/remote.php/dav/`; same login as IMAP.
+    #[serde(default)]
+    pub caldav_url: Option<String>,
+    /// CardDAV address book (or DAV root) of an IMAP account.
+    #[serde(default)]
+    pub carddav_url: Option<String>,
 }
 
 impl AccountConfig {
@@ -86,6 +93,8 @@ impl AccountConfig {
             client_id: None,
             signature: None,
             reply_to: None,
+            caldav_url: None,
+            carddav_url: None,
         }
     }
 
@@ -119,6 +128,8 @@ impl AccountConfig {
             client_id: Some(client_id.into()),
             signature: None,
             reply_to: None,
+            caldav_url: None,
+            carddav_url: None,
         }
     }
 

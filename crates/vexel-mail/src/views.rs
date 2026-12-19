@@ -988,7 +988,7 @@ pub fn render_contacts_view(
 
     let c_graph = all_contacts
         .iter()
-        .filter(|c| c.source == ContactSource::Graph)
+        .filter(|c| matches!(c.source, ContactSource::Graph | ContactSource::CardDav))
         .count();
     let c_local = all_contacts
         .iter()
@@ -1001,7 +1001,7 @@ pub fn render_contacts_view(
 
     for (lbl, flt, cnt) in [
         ("Alle Kontakte", ContactFilter::All, all_contacts.len()),
-        ("Exchange 365", ContactFilter::Graph, c_graph),
+        ("Server", ContactFilter::Graph, c_graph),
         ("Lokal gespeichert", ContactFilter::Local, c_local),
         ("Aus E-Mails erkannt", ContactFilter::Harvested, c_harv),
     ] {
@@ -1052,7 +1052,9 @@ pub fn render_contacts_view(
         .iter()
         .filter(|c| match filter {
             ContactFilter::All => true,
-            ContactFilter::Graph => c.source == ContactSource::Graph,
+            ContactFilter::Graph => {
+                matches!(c.source, ContactSource::Graph | ContactSource::CardDav)
+            }
             ContactFilter::Local => c.source == ContactSource::Local,
             ContactFilter::Harvested => c.source == ContactSource::Harvested,
         })
@@ -1108,7 +1110,7 @@ pub fn render_contacts_view(
 
         let av_sz = 32.0 * s;
         let av_col = match ct.source {
-            ContactSource::Graph => pal.accent,
+            ContactSource::Graph | ContactSource::CardDav => pal.accent,
             ContactSource::Local => pal.ok,
             ContactSource::Harvested => pal.info,
         };
@@ -2135,6 +2137,8 @@ pub fn render_account_manage_tab(
     name_input: &mut TextInput,
     sig_input: &mut TextInput,
     reply_to_input: &mut TextInput,
+    caldav_input: &mut TextInput,
+    carddav_input: &mut TextInput,
     focus: FocusTarget,
     pointer: (f32, f32),
     mx0: f32,
@@ -2324,6 +2328,47 @@ pub fn render_account_manage_tab(
         s,
         hits,
     );
+    if accounts
+        .iter()
+        .any(|a| Some(a.id.as_str()) == selected_id && a.protocol == ProtocolKind::Imap)
+    {
+        for (label, input, ft, hit, placeholder) in [
+            (
+                "CalDAV",
+                caldav_input,
+                FocusTarget::AccountManageCalDav,
+                UiHit::AccountManageFieldCalDav,
+                "optional: https://cloud…/remote.php/dav/",
+            ),
+            (
+                "CardDAV",
+                carddav_input,
+                FocusTarget::AccountManageCardDav,
+                UiHit::AccountManageFieldCardDav,
+                "optional: Adressbuch oder DAV-Adresse",
+            ),
+        ] {
+            draw_modal_row_input(
+                canvas,
+                text,
+                pal,
+                label,
+                input,
+                ft,
+                focus,
+                placeholder,
+                hit,
+                mx0 + 14.0 * s,
+                lbl_w,
+                fx,
+                fw,
+                fh,
+                &mut fy,
+                s,
+                hits,
+            );
+        }
+    }
     if accounts
         .iter()
         .any(|a| Some(a.id.as_str()) == selected_id && a.protocol == ProtocolKind::Exchange365)

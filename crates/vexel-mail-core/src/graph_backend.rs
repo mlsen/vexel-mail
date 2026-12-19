@@ -931,14 +931,14 @@ impl GraphBackend {
     // Microsoft Graph Calendar & Contacts
     // -----------------------------------------------------------------------
 
-    /// Synchronizes calendar events for the window `[now - 14d, now + 60d]` into SQLite.
+    /// Synchronizes calendar events for the window `[now - 60d, now + 365d]` into SQLite.
     pub fn sync_calendar(&self, store: &MailStore) -> Result<usize> {
-        let window_start = (Utc::now() - Duration::days(14))
+        let window_start = (Utc::now() - Duration::days(60))
             .date_naive()
             .and_hms_opt(0, 0, 0)
             .unwrap_or_default()
             .and_utc();
-        let window_end = (Utc::now() + Duration::days(61))
+        let window_end = (Utc::now() + Duration::days(366))
             .date_naive()
             .and_hms_opt(0, 0, 0)
             .unwrap_or_default()
@@ -946,10 +946,10 @@ impl GraphBackend {
         let start = window_start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let end = window_end.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let url = format!(
-            "{GRAPH_BASE}/me/calendarView?startDateTime={start}&endDateTime={end}&$top=120&$orderby=start/dateTime&$select=id,subject,start,end,location,organizer,isAllDay,responseStatus,bodyPreview,onlineMeeting,onlineMeetingUrl,isReminderOn,reminderMinutesBeforeStart"
+            "{GRAPH_BASE}/me/calendarView?startDateTime={start}&endDateTime={end}&$top=250&$orderby=start/dateTime&$select=id,subject,start,end,location,organizer,isAllDay,responseStatus,bodyPreview,onlineMeeting,onlineMeetingUrl,isReminderOn,reminderMinutesBeforeStart"
         );
         let (items, complete): (Vec<GraphEventItem>, _) =
-            graph_get_all(&url, &self.access_token, true, 10)?;
+            graph_get_all(&url, &self.access_token, true, 20)?;
         let mut count = 0usize;
         let mut seen = std::collections::HashSet::new();
         for ge in items {

@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod config;
+pub mod dav;
 pub mod error;
 pub mod graph_auth;
 pub mod graph_backend;
@@ -14,6 +15,7 @@ pub use backend::{
     seed_demo_data_if_empty, CalendarBackend, ContactsBackend, MailBackend, SyncSummary,
 };
 pub use config::{guess_imap_smtp_hosts, AccountConfig, AppConfig, TlsMode};
+pub use dav::DavClient;
 pub use error::{CoreError, Result};
 pub use graph_auth::{
     delete_token_bundle, ensure_valid_access_token, load_token_bundle, login_pkce_loopback,

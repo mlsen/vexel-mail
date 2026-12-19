@@ -8,6 +8,7 @@ Strikt getrennt in zwei Crates, damit die UI-Schicht jederzeit austauschbar blei
 
 - **`crates/vexel-mail-core` (UI-frei):**
   - **IMAP + SMTP** inkl. `IMAP IDLE` Push, `IMAP APPEND` in Gesendet, CC & Dateianhänge, `.ics`-Termineinladungen
+  - **CalDAV/CardDAV für IMAP-Konten** (Nextcloud, mailbox.org, Posteo, Fastmail, …): in *Konten → Verwalten* Kalender- bzw. Adressbuch-Adresse (oder DAV-Wurzel, z. B. `https://cloud…/remote.php/dav/`) eintragen; Login wie IMAP. Kalenderfenster: 60 Tage zurück bis 1 Jahr voraus
   - **Microsoft 365 / Exchange 365 (Graph API)** inkl. OAuth2 (Browser-PKCE & Device Code), automatischer Token-Rotation, `@odata.deltaLink`-Sync, **Kalender** (`/me/calendarView`, RSVP, Termin erstellen) & **Kontakte** (`/me/contacts`)
   - **Lokaler SQLite-Cache (WAL)** inkl. FTS5-Volltextsuche, Rich-HTML-Parser (inkl. Outlook/Gmail/Plain-Text-Quotes & Tracking-Bild-Blocker), Attachment-Cache & automatischer Kontakterkennung aus E-Mails
   - Sichere Credential-Ablage (System Secret Service / `0600` `~/.config/vexel-mail/secrets.toml` / `password_cmd`)

@@ -620,6 +620,8 @@ pub enum ContactSource {
     #[default]
     Local,
     Harvested,
+    /// Address book of an IMAP account's CardDAV server.
+    CardDav,
 }
 
 impl ContactSource {
@@ -628,6 +630,7 @@ impl ContactSource {
             Self::Graph => "graph",
             Self::Local => "local",
             Self::Harvested => "harvested",
+            Self::CardDav => "carddav",
         }
     }
 
@@ -635,6 +638,7 @@ impl ContactSource {
         match s {
             "graph" => Self::Graph,
             "harvested" => Self::Harvested,
+            "carddav" => Self::CardDav,
             _ => Self::Local,
         }
     }
@@ -644,6 +648,7 @@ impl ContactSource {
             Self::Graph => "M365",
             Self::Local => "Lokal",
             Self::Harvested => "Mail",
+            Self::CardDav => "CardDAV",
         }
     }
 }

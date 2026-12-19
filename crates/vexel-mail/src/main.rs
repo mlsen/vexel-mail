@@ -1684,11 +1684,42 @@ impl MailApp {
             self.account_modal
                 .manage_reply_to
                 .set_text(cfg.reply_to.as_deref().unwrap_or(""));
+            self.account_modal
+                .manage_caldav
+                .set_text(cfg.caldav_url.as_deref().unwrap_or(""));
+            self.account_modal
+                .manage_carddav
+                .set_text(cfg.carddav_url.as_deref().unwrap_or(""));
         } else if let Some(acc) = self.accounts.iter().find(|a| a.id == acc_id) {
             self.account_modal.manage_name.set_text(&acc.name);
             self.account_modal.manage_signature.clear();
             self.account_modal.manage_reply_to.clear();
+            self.account_modal.manage_caldav.clear();
+            self.account_modal.manage_carddav.clear();
         }
+    }
+
+    /// Fields of the Konten → Verwalten tab in Tab order (DAV addresses only for IMAP).
+    fn manage_field_order(&self) -> Vec<FocusTarget> {
+        let mut order = vec![
+            FocusTarget::AccountManageName,
+            FocusTarget::AccountManageSignature,
+            FocusTarget::AccountManageReplyTo,
+        ];
+        let imap = self
+            .account_modal
+            .manage_selected_id
+            .as_deref()
+            .is_some_and(|id| {
+                self.accounts
+                    .iter()
+                    .any(|a| a.id == id && a.protocol == ProtocolKind::Imap)
+            });
+        if imap {
+            order.push(FocusTarget::AccountManageCalDav);
+            order.push(FocusTarget::AccountManageCardDav);
+        }
+        order
     }
 
     fn pick_or_toggle_attachment(&mut self) {
@@ -2933,6 +2964,14 @@ impl MailApp {
                 self.focus = FocusTarget::AccountManageReplyTo;
                 self.dirty = true;
             }
+            UiHit::AccountManageFieldCalDav => {
+                self.focus = FocusTarget::AccountManageCalDav;
+                self.dirty = true;
+            }
+            UiHit::AccountManageFieldCardDav => {
+                self.focus = FocusTarget::AccountManageCardDav;
+                self.dirty = true;
+            }
             UiHit::AccountManageSave => {
                 if let Some(acc_id) = self.account_modal.manage_selected_id.clone() {
                     let name = self.account_modal.manage_name.text().trim().to_string();
@@ -2952,12 +2991,43 @@ impl MailApp {
                         return;
                     }
                     let reply_to = (!rt_raw.is_empty()).then_some(rt_raw);
+                    let dav = |t: &TextInput| {
+                        let v = t.text().trim().to_string();
+                        (!v.is_empty()).then_some(v)
+                    };
+                    let caldav_url = dav(&self.account_modal.manage_caldav);
+                    let carddav_url = dav(&self.account_modal.manage_carddav);
+                    for (url, ft) in [
+                        (&caldav_url, FocusTarget::AccountManageCalDav),
+                        (&carddav_url, FocusTarget::AccountManageCardDav),
+                    ] {
+                        if url.as_deref().is_some_and(|u| !u.starts_with("https://")) {
+                            self.account_modal.error_msg =
+                                Some("DAV-Adressen müssen mit https:// beginnen.".into());
+                            self.focus = ft;
+                            self.dirty = true;
+                            return;
+                        }
+                    }
+                    let dav_changed = self
+                        .account_configs
+                        .iter()
+                        .find(|a| a.id == acc_id)
+                        .is_some_and(|a| {
+                            a.caldav_url != caldav_url || a.carddav_url != carddav_url
+                        });
                     self.worker.send(WorkerCmd::SaveAccountSettings {
                         account_id: acc_id,
                         name,
                         signature,
                         reply_to,
+                        caldav_url,
+                        carddav_url,
                     });
+                    if dav_changed {
+                        // Pick the new calendar/address book up right away.
+                        self.worker.send(WorkerCmd::SyncCalendarAndContacts);
+                    }
                 }
             }
             UiHit::AccountRemove(id) => {
@@ -3540,19 +3610,15 @@ impl MailApp {
                         FocusTarget::AccountM365ClientId => FocusTarget::AccountM365TenantId,
                         _ => FocusTarget::AccountM365ClientId,
                     },
-                    AccountModalTab::Manage => match (self.focus, backwards) {
-                        (FocusTarget::AccountManageName, false) => {
-                            FocusTarget::AccountManageSignature
+                    AccountModalTab::Manage => {
+                        let order = self.manage_field_order();
+                        let idx = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+                        if backwards {
+                            order[(idx + order.len() - 1) % order.len()]
+                        } else {
+                            order[(idx + 1) % order.len()]
                         }
-                        (FocusTarget::AccountManageSignature, false) => {
-                            FocusTarget::AccountManageReplyTo
-                        }
-                        (FocusTarget::AccountManageReplyTo, true) => {
-                            FocusTarget::AccountManageSignature
-                        }
-                        (FocusTarget::AccountManageName, true) => FocusTarget::AccountManageReplyTo,
-                        _ => FocusTarget::AccountManageName,
-                    },
+                    }
                 };
                 self.dirty = true;
                 return;
@@ -3573,6 +3639,8 @@ impl MailApp {
                 AccountModalTab::Manage => match self.focus {
                     FocusTarget::AccountManageSignature => &mut self.account_modal.manage_signature,
                     FocusTarget::AccountManageReplyTo => &mut self.account_modal.manage_reply_to,
+                    FocusTarget::AccountManageCalDav => &mut self.account_modal.manage_caldav,
+                    FocusTarget::AccountManageCardDav => &mut self.account_modal.manage_carddav,
                     _ => &mut self.account_modal.manage_name,
                 },
             };
@@ -3598,12 +3666,10 @@ impl MailApp {
                         }
                     }
                     AccountModalTab::Manage => {
-                        if self.focus == FocusTarget::AccountManageName {
-                            self.focus = FocusTarget::AccountManageSignature;
-                        } else if self.focus == FocusTarget::AccountManageSignature {
-                            self.focus = FocusTarget::AccountManageReplyTo;
-                        } else {
-                            self.handle_hit(UiHit::AccountManageSave);
+                        let order = self.manage_field_order();
+                        match order.iter().position(|f| *f == self.focus) {
+                            Some(i) if i + 1 < order.len() => self.focus = order[i + 1],
+                            _ => self.handle_hit(UiHit::AccountManageSave),
                         }
                     }
                 },
