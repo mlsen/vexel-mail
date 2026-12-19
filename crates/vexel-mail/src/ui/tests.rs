@@ -483,3 +483,381 @@ fn multiline_body_supports_word_jump_selection_and_bold_toggle() {
     body.insert_str("Neu");
     assert_eq!(body.text(), "Neu");
 }
+
+#[test]
+fn multiline_body_formats_italic_code_bullet_and_quote() {
+    let mut body = MultiLineBody::new();
+    body.insert_str("Wort");
+    body.select_all();
+    body.apply_format(ComposeFormat::Italic);
+    assert_eq!(body.text(), "*Wort*");
+    body.apply_format(ComposeFormat::Italic);
+    assert_eq!(body.text(), "Wort");
+
+    body.select_all();
+    body.apply_format(ComposeFormat::Code);
+    assert_eq!(body.text(), "`Wort`");
+
+    let mut lines = MultiLineBody::new();
+    lines.insert_str("Punkt eins");
+    lines.apply_format(ComposeFormat::List);
+    assert_eq!(lines.text(), "- Punkt eins");
+    lines.apply_format(ComposeFormat::List);
+    assert_eq!(lines.text(), "Punkt eins");
+
+    lines.apply_format(ComposeFormat::Quote);
+    assert_eq!(lines.text(), "> Punkt eins");
+    lines.apply_format(ComposeFormat::Quote);
+    assert_eq!(lines.text(), "Punkt eins");
+}
+
+#[test]
+fn compose_state_reply_reply_all_forward_and_pristine() {
+    let store = MailStore::open_in_memory().unwrap();
+    seed_demo_data_if_empty(&store).unwrap();
+    let accounts = store.list_accounts().unwrap();
+    let work = &accounts[0];
+    let mut msg = store.get_message("msg-1").unwrap().unwrap();
+    msg.reply_to = vec!["support@acme-corp.de".into()];
+    msg.recipients = vec![work.email.clone(), "bob@acme-corp.de".into()];
+
+    let mut compose = ComposeState::new();
+    compose.open_new(Some(work), Some("Viele Grüße"));
+    compose.mark_pristine();
+    assert!(compose.open);
+    assert!(compose.is_unchanged());
+    assert!(compose.body.text().contains("Viele Grüße"));
+    compose.subject.set_text("Geändert");
+    assert!(!compose.is_unchanged());
+
+    // Reply honours Reply-To over From
+    compose.open_reply(&msg, Some(work), None);
+    compose.mark_pristine();
+    assert_eq!(compose.to.text(), "support@acme-corp.de");
+    assert!(compose.subject.text().starts_with("Re: "));
+    assert!(compose.is_unchanged());
+
+    // Reply-all includes other recipients in CC, excluding own account email
+    compose.open_reply_all(&msg, Some(work), None);
+    assert_eq!(compose.to.text(), "support@acme-corp.de");
+    assert!(compose.cc.text().contains("bob@acme-corp.de"));
+    assert!(!compose.cc.text().contains(&work.email));
+
+    // Forward prefixes Fwd: and clears To
+    compose.open_forward(&msg, Some(work), None);
+    assert!(compose.to.text().is_empty());
+    assert!(compose.subject.text().starts_with("Fwd: "));
+
+    // mailto: prefill
+    let intent = vexel_mail_core::parse_mailto_uri(
+        "mailto:test@example.de?cc=cc@example.de&subject=Hi&body=Text",
+    )
+    .unwrap();
+    compose.open_mailto(&intent, Some(work), None);
+    assert_eq!(compose.to.text(), "test@example.de");
+    assert_eq!(compose.cc.text(), "cc@example.de");
+    assert_eq!(compose.subject.text(), "Hi");
+    assert!(compose.body.text().starts_with("Text"));
+}
+
+#[test]
+fn wrap_line_segments_breaks_at_spaces_and_handles_empty() {
+    let mut text = TextEngine::new();
+    let theme = default_fallback_theme();
+    let style = TextStyle {
+        font_family: Some(theme.typography.ui_font.as_str()),
+        size: 13.0,
+        ..TextStyle::default()
+    };
+    assert_eq!(
+        wrap_line_segments(&mut text, "", 120.0, style),
+        vec![(0, 0)]
+    );
+
+    let long = "Dies ist ein etwas längerer Satz zum Testen des Zeilenumbruchs";
+    let segs = wrap_line_segments(&mut text, long, 140.0, style);
+    assert!(segs.len() >= 2, "expected line wrap, got {segs:?}");
+    let reconstructed: String = segs.iter().map(|&(a, b)| &long[a..b]).collect();
+    assert_eq!(reconstructed, long);
+}
+
+#[test]
+fn renders_compose_and_all_dialog_modals_with_expected_hits() {
+    let store = MailStore::open_in_memory().unwrap();
+    seed_demo_data_if_empty(&store).unwrap();
+    let theme = default_fallback_theme();
+    let accounts = store.list_accounts().unwrap();
+    let account_unread = store.account_unread_counts().unwrap();
+    let folders = store.list_folders().unwrap();
+    let counts = store.counts().unwrap();
+    let selection = FolderSelection::UnifiedInbox;
+    let messages = store
+        .query_message_headers(&selection, ListFilter::All, "")
+        .unwrap();
+    let selected_msg = store.get_message(&messages[0].0.id).unwrap().unwrap();
+    let events = store.list_events("").unwrap();
+    let contacts = store.list_contacts("").unwrap();
+
+    let mut canvas = Canvas::new(1280, 800).unwrap();
+    let mut text = TextEngine::new();
+    let mut renderer = MailRenderer::new();
+    let mut search = TextInput::new();
+    let mut quick_reply = TextInput::new();
+    let mut compose = ComposeState::new();
+    let mut account_modal = AccountModalState::new();
+    let mut move_modal = MoveFolderModalState::new();
+    let mut folder_modal = FolderModalState::new();
+    let mut event_modal = NewEventModalState::new();
+    let mut contact_modal = NewContactModalState::new();
+    let mut settings = SettingsState::default();
+    let no_colors = HashMap::new();
+    let settings_view = SettingsView {
+        accounts: &accounts,
+        account_colors: &no_colors,
+        focus: FocusTarget::None,
+        theme_id: None,
+        compact: false,
+        spell_lang: "de_DE",
+        reminder_minutes: 15,
+        notify_new_mail: true,
+        sync_limit: 50,
+    };
+    let multi = HashSet::new();
+
+    // 1. Compose modal with crypto + autocomplete + attachments
+    compose.open_new(Some(&accounts[0]), None);
+    compose.to.set_text("ann");
+    compose.attachments.push("/tmp/report.pdf".into());
+    let input = MailRenderInput {
+        mode: AppMode::Mail,
+        theme: &theme,
+        accounts: &accounts,
+        account_colors: &no_colors,
+        account_unread: &account_unread,
+        folders: &folders,
+        counts: &counts,
+        selection: &selection,
+        can_load_older: false,
+        filter: ListFilter::All,
+        messages: &messages,
+        selected_id: Some(&selected_msg.id),
+        selected_message: Some(&selected_msg),
+        multi_selected: &multi,
+        undo_label: None,
+        outbox: &[],
+        outbox_open: false,
+        spell: None,
+        spell_label: "ABC",
+        compose_crypto: Some("OpenPGP"),
+        conversation: &[],
+        events: &events,
+        selected_event_id: events.first().map(|e| e.id.as_str()),
+        cal_year: 2026,
+        cal_month: 12,
+        cal_scroll: 0.0,
+        contacts: &contacts,
+        contact_filter: ContactFilter::All,
+        selected_contact_id: contacts.first().map(|c| c.id.as_str()),
+        armed_delete: None,
+        contacts_scroll: 0.0,
+        compact: true,
+        last_sync: Some("12:00"),
+        syncing: false,
+        status_msg: "",
+        hovered_url: None,
+        list_scroll: 0.0,
+        reader_scroll: 0.0,
+        focus: FocusTarget::ComposeTo,
+        pointer_pos: (-1.0, -1.0),
+    };
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input,
+        &mut search,
+        &mut quick_reply,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    for hit in [
+        UiHit::ComposeSend,
+        UiHit::ComposeSaveDraft,
+        UiHit::ComposeToggleSign,
+        UiHit::ComposeToggleEncrypt,
+        UiHit::ComposeAddAttachment,
+        UiHit::ComposeRemoveAttachment(0),
+        UiHit::ComposeInsertImage,
+        UiHit::ComposeFormatBtn(ComposeFormat::Bold),
+    ] {
+        assert!(
+            renderer.hits.iter().any(|(_, h)| *h == hit),
+            "missing compose hit {hit:?}"
+        );
+    }
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| matches!(h, UiHit::ComposePickAutocomplete(FocusTarget::ComposeTo, _))));
+    compose.open = false;
+
+    // 2. Encrypted mail in reader offers OpenEncrypted
+    let mut encrypted_msg = selected_msg.clone();
+    encrypted_msg.crypto = Some(vexel_mail_core::model::CryptoInfo {
+        kind: vexel_mail_core::model::CryptoKind::Pgp,
+        wrapped: true,
+        encrypted: true,
+        signature: None,
+    });
+    let conv = vec![store.get_message("msg-2").unwrap().unwrap()];
+    let mut input2 = input;
+    input2.selected_message = Some(&encrypted_msg);
+    input2.conversation = &conv;
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input2,
+        &mut search,
+        &mut quick_reply,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::OpenEncrypted));
+
+    // 3. Move-to-folder, Folder management, New Event, New Contact, Outbox & Auto-Reply modals
+    move_modal.open = true;
+    move_modal.account_id = accounts[0].id.clone();
+    move_modal.message_ids = vec![selected_msg.id.clone()];
+    move_modal.from_folder_id = Some(selected_msg.folder_id.clone());
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input2,
+        &mut search,
+        &mut quick_reply,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| matches!(h, UiHit::MoveToFolder(_))));
+    assert!(renderer
+        .hits
+        .iter()
+        .all(|(_, h)| *h != UiHit::MoveToFolder(selected_msg.folder_id.clone())));
+    move_modal.open = false;
+
+    folder_modal.open = true;
+    folder_modal.account_id = accounts[0].id.clone();
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input2,
+        &mut search,
+        &mut quick_reply,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::FolderSubmit));
+    folder_modal.open = false;
+
+    event_modal.open_fresh(
+        accounts[0].id.clone(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
+    );
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input2,
+        &mut search,
+        &mut quick_reply,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::NewEventSave));
+    event_modal.open = false;
+
+    contact_modal.open_fresh();
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input2,
+        &mut search,
+        &mut quick_reply,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::NewContactSave));
+    contact_modal.open = false;
+
+    account_modal.auto_reply.open = true;
+    account_modal.auto_reply.account_id = accounts[0].id.clone();
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input2,
+        &mut search,
+        &mut quick_reply,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::AutoReplySave));
+}

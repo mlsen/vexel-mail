@@ -26,6 +26,36 @@
         '';
       });
 
+      checks = forAllSystems (pkgs:
+        let
+          pkg = import ./nix/package.nix { inherit pkgs; };
+        in
+        {
+          build = pkg;
+
+          tests-and-clippy = pkg.overrideAttrs (old: {
+            pname = "vexel-mail-checks";
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+              pkgs.clippy
+              pkgs.rustfmt
+            ];
+            cargoBuildFlags = [ ];
+            doCheck = false;
+            buildPhase = ''
+              runHook preBuild
+              cargo fmt --all -- --check
+              cargo clippy --workspace --all-targets -- -D warnings
+              cargo test --workspace
+              runHook postBuild
+            '';
+            installPhase = ''
+              mkdir -p $out
+              touch $out/passed
+            '';
+            postInstall = "";
+          });
+        });
+
       devShells = forAllSystems (pkgs:
         let
           runtimeLibs = with pkgs; [
