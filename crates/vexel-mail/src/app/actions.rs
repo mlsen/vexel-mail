@@ -369,6 +369,9 @@ impl MailApp {
         self.reader_scroll = 0.0;
         // A half-typed quick reply belongs to the previous mail; never send it to this one.
         self.quick_reply_input.clear();
+        self.reader_selection = None;
+        self.reader_dragging = false;
+        self.reader_find.current = 0;
         if self.focus == FocusTarget::QuickReply {
             self.focus = FocusTarget::None;
         }
@@ -2831,6 +2834,75 @@ impl MailApp {
                 self.focus = FocusTarget::ContactNotes;
                 self.dirty = true;
             }
+            UiHit::ReaderFindBox => {
+                self.focus = FocusTarget::ReaderFind;
+                self.dirty = true;
+            }
+            UiHit::ReaderFindPrev => self.step_reader_find(-1),
+            UiHit::ReaderFindNext => self.step_reader_find(1),
+            UiHit::ReaderFindClose => self.close_reader_find(),
         }
+    }
+
+    pub(super) fn open_reader_find(&mut self) {
+        self.reader_find.open = true;
+        self.focus = FocusTarget::ReaderFind;
+        self.scroll_to_reader_find_match();
+        self.dirty = true;
+    }
+
+    pub(super) fn close_reader_find(&mut self) {
+        self.reader_find.open = false;
+        if self.focus == FocusTarget::ReaderFind {
+            self.focus = FocusTarget::None;
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn step_reader_find(&mut self, delta: isize) {
+        let matches = self
+            .renderer
+            .reader_find_matches(self.reader_find.input.text());
+        if matches.is_empty() {
+            self.reader_find.current = 0;
+            self.dirty = true;
+            return;
+        }
+        let len = matches.len() as isize;
+        let next = (self.reader_find.current as isize + delta).rem_euclid(len) as usize;
+        self.reader_find.current = next;
+        self.scroll_to_reader_find_match();
+        self.dirty = true;
+    }
+
+    pub(super) fn scroll_to_reader_find_match(&mut self) {
+        let matches = self
+            .renderer
+            .reader_find_matches(self.reader_find.input.text());
+        if matches.is_empty() {
+            self.reader_find.current = 0;
+            return;
+        }
+        if self.reader_find.current >= matches.len() {
+            self.reader_find.current = 0;
+        }
+        let target_y = matches[self.reader_find.current].y_off;
+        let view_h = self.renderer.reader_content_rect().h.max(1.0);
+        let desired = (target_y - view_h * 0.35).clamp(0.0, self.renderer.reader_max_scroll);
+        self.reader_scroll = desired;
+    }
+
+    pub(super) fn copy_reader_selection(&mut self) -> bool {
+        let Some(sel) = self.reader_selection else {
+            return false;
+        };
+        let Some(copied) = self.renderer.reader_selected_text(sel) else {
+            return false;
+        };
+        if write_clipboard_text(&copied) {
+            self.set_status(t("mail.app.status.copied_selection"));
+            return true;
+        }
+        false
     }
 }

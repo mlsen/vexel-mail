@@ -10,6 +10,9 @@ mod tests;
 pub use compose::MultiLineBody;
 pub use compose::{autocomplete_matches, ComposeState};
 use reader::ReaderLayoutCache;
+#[cfg(test)]
+pub use reader::ReaderPos;
+pub use reader::{ReaderFindState, ReaderSelection};
 
 use std::collections::{HashMap, HashSet};
 
@@ -76,6 +79,7 @@ pub(super) struct RenderCtx<'a> {
 pub enum FocusTarget {
     None,
     Search,
+    ReaderFind,
     FolderName,
     AutoReplyStart,
     AutoReplyEnd,
@@ -332,6 +336,10 @@ pub enum UiHit {
     OutboxSendNow,
     OutboxEdit(String),
     OutboxDelete(String),
+    ReaderFindBox,
+    ReaderFindPrev,
+    ReaderFindNext,
+    ReaderFindClose,
 }
 
 #[derive(Debug, Clone)]
@@ -486,6 +494,7 @@ pub struct MailRenderInput<'a> {
     pub hovered_url: Option<&'a str>,
     pub list_scroll: f32,
     pub reader_scroll: f32,
+    pub reader_selection: Option<ReaderSelection>,
     pub focus: FocusTarget,
     pub pointer_pos: (f32, f32),
 }
@@ -496,6 +505,9 @@ pub struct MailRenderer {
     pub reader_viewport: UiRect,
     pub list_max_scroll: f32,
     pub reader_max_scroll: f32,
+    pub(super) reader_content_rect: UiRect,
+    pub(super) reader_text_x: f32,
+    pub(super) reader_last_scroll: f32,
     reader_cache: Option<ReaderLayoutCache>,
     compose_body_rect: UiRect,
     /// First visible *visual* (wrapped) row of the compose body.
@@ -515,6 +527,9 @@ impl MailRenderer {
             reader_viewport: UiRect::default(),
             list_max_scroll: 0.0,
             reader_max_scroll: 0.0,
+            reader_content_rect: UiRect::default(),
+            reader_text_x: 0.0,
+            reader_last_scroll: 0.0,
             reader_cache: None,
             compose_body_rect: UiRect::default(),
             compose_first_line: 0,
@@ -542,6 +557,7 @@ impl MailRenderer {
         input: &MailRenderInput<'_>,
         search_input: &mut TextInput,
         quick_reply_input: &mut TextInput,
+        reader_find: &mut ReaderFindState,
         compose: &mut ComposeState,
         account_modal: &mut AccountModalState,
         move_modal: &MoveFolderModalState,
@@ -715,7 +731,7 @@ impl MailRenderer {
         } else {
             self.render_sidebar(canvas, text, input, &ctx);
             self.render_mail_list(canvas, text, input, search_input, &ctx);
-            self.render_reader_pane(canvas, text, input, quick_reply_input, &ctx);
+            self.render_reader_pane(canvas, text, input, quick_reply_input, reader_find, &ctx);
         }
 
         self.render_toolbar(canvas, text, input, search_input, &ctx);

@@ -77,6 +77,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
     let mut renderer = MailRenderer::new();
     let mut search = TextInput::new();
     let mut quick_reply = TextInput::new();
+    let mut reader_find = ReaderFindState::new();
     let mut compose = ComposeState::new();
     let mut account_modal = AccountModalState::new();
     let move_modal = MoveFolderModalState::new();
@@ -137,6 +138,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         hovered_url: None,
         list_scroll: 0.0,
         reader_scroll: 0.0,
+        reader_selection: None,
         focus: FocusTarget::None,
         pointer_pos: (-1.0, -1.0),
     };
@@ -147,6 +149,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         &input,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -179,6 +182,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         &input,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -209,6 +213,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         &input,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -233,6 +238,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         &input,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -266,6 +272,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
             &input,
             &mut search,
             &mut quick_reply,
+            &mut reader_find,
             &mut compose,
             &mut account_modal,
             &move_modal,
@@ -291,6 +298,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
             &input,
             &mut search,
             &mut quick_reply,
+            &mut reader_find,
             &mut compose,
             &mut account_modal,
             &move_modal,
@@ -343,6 +351,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
             &input,
             &mut search,
             &mut quick_reply,
+            &mut reader_find,
             &mut compose,
             &mut account_modal,
             &move_modal,
@@ -383,6 +392,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         &input,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -415,6 +425,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
             &input,
             &mut search,
             &mut quick_reply,
+            &mut reader_find,
             &mut compose,
             modal,
             &move_modal,
@@ -603,6 +614,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
     let mut renderer = MailRenderer::new();
     let mut search = TextInput::new();
     let mut quick_reply = TextInput::new();
+    let mut reader_find = ReaderFindState::new();
     let mut compose = ComposeState::new();
     let mut account_modal = AccountModalState::new();
     let mut move_modal = MoveFolderModalState::new();
@@ -667,6 +679,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         hovered_url: None,
         list_scroll: 0.0,
         reader_scroll: 0.0,
+        reader_selection: None,
         focus: FocusTarget::ComposeTo,
         pointer_pos: (-1.0, -1.0),
     };
@@ -676,6 +689,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &input,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -725,6 +739,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &input2,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -751,6 +766,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &input2,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -779,6 +795,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &input2,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -802,6 +819,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &input2,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -822,6 +840,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &input2,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -846,6 +865,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &input2,
         &mut search,
         &mut quick_reply,
+        &mut reader_find,
         &mut compose,
         &mut account_modal,
         &move_modal,
@@ -860,4 +880,195 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         .hits
         .iter()
         .any(|(_, h)| *h == UiHit::AutoReplySave));
+}
+
+#[test]
+fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
+    let store = MailStore::open_in_memory().unwrap();
+    seed_demo_data_if_empty(&store).unwrap();
+    let theme = default_fallback_theme();
+    let accounts = store.list_accounts().unwrap();
+    let account_unread = store.account_unread_counts().unwrap();
+    let folders = store.list_folders().unwrap();
+    let counts = store.counts().unwrap();
+    let selection = FolderSelection::UnifiedInbox;
+    let messages = store
+        .query_message_headers(&selection, ListFilter::All, "")
+        .unwrap();
+    let selected_msg = store.get_message(&messages[0].0.id).unwrap().unwrap();
+    let events = store.list_events("").unwrap();
+    let contacts = store.list_contacts("").unwrap();
+
+    let mut canvas = Canvas::new(1280, 800).unwrap();
+    let mut text = TextEngine::new();
+    let mut renderer = MailRenderer::new();
+    let mut search = TextInput::new();
+    let mut quick_reply = TextInput::new();
+    let mut reader_find = ReaderFindState::new();
+    reader_find.open = true;
+    reader_find.input.set_text("microsoft");
+    let mut compose = ComposeState::new();
+    let mut account_modal = AccountModalState::new();
+    let move_modal = MoveFolderModalState::new();
+    let mut folder_modal = FolderModalState::new();
+    let mut event_modal = NewEventModalState::new();
+    let mut contact_modal = NewContactModalState::new();
+    let mut settings = SettingsState::default();
+    let no_colors = HashMap::new();
+    let settings_view = SettingsView {
+        accounts: &accounts,
+        account_colors: &no_colors,
+        focus: FocusTarget::None,
+        theme_id: None,
+        compact: false,
+        spell_lang: "de_DE",
+        reminder_minutes: 15,
+        notify_new_mail: true,
+        sync_limit: 50,
+    };
+    let multi = HashSet::new();
+    let mut input = MailRenderInput {
+        mode: AppMode::Mail,
+        theme: &theme,
+        accounts: &accounts,
+        account_colors: &no_colors,
+        account_unread: &account_unread,
+        folders: &folders,
+        counts: &counts,
+        selection: &selection,
+        can_load_older: false,
+        filter: ListFilter::All,
+        messages: &messages,
+        selected_id: Some(&selected_msg.id),
+        selected_message: Some(&selected_msg),
+        multi_selected: &multi,
+        undo_label: None,
+        outbox: &[],
+        outbox_open: false,
+        spell: None,
+        spell_label: "ABC",
+        compose_crypto: None,
+        conversation: &[],
+        events: &events,
+        selected_event_id: None,
+        cal_year: 2026,
+        cal_month: 12,
+        cal_scroll: 0.0,
+        contacts: &contacts,
+        contact_filter: ContactFilter::All,
+        selected_contact_id: None,
+        armed_delete: None,
+        contacts_scroll: 0.0,
+        compact: false,
+        last_sync: None,
+        syncing: false,
+        status_msg: "",
+        hovered_url: None,
+        list_scroll: 0.0,
+        reader_scroll: 0.0,
+        reader_selection: None,
+        focus: FocusTarget::ReaderFind,
+        pointer_pos: (-1.0, -1.0),
+    };
+
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input,
+        &mut search,
+        &mut quick_reply,
+        &mut reader_find,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+
+    // Find bar hit targets exist
+    for hit in [
+        UiHit::ReaderFindBox,
+        UiHit::ReaderFindPrev,
+        UiHit::ReaderFindNext,
+        UiHit::ReaderFindClose,
+    ] {
+        assert!(
+            renderer.hits.iter().any(|(_, h)| *h == hit),
+            "missing {hit:?}"
+        );
+    }
+
+    // Case-insensitive match finding across blocks
+    let matches = renderer.reader_find_matches("microsoft");
+    assert!(
+        !matches.is_empty(),
+        "expected matches for 'microsoft' in demo mail"
+    );
+    let first = &matches[0];
+
+    // Selection extraction from match range
+    let sel = ReaderSelection {
+        anchor: ReaderPos {
+            block: first.block,
+            byte: first.start,
+        },
+        focus: ReaderPos {
+            block: first.block,
+            byte: first.end,
+        },
+    };
+    assert_eq!(
+        renderer.reader_selected_text(sel).as_deref(),
+        Some("Microsoft")
+    );
+
+    // Reverse selection order yields identical text
+    let rev = ReaderSelection {
+        anchor: sel.focus,
+        focus: sel.anchor,
+    };
+    assert_eq!(
+        renderer.reader_selected_text(rev).as_deref(),
+        Some("Microsoft")
+    );
+
+    // Word bounds around the middle of "Microsoft"
+    let mid = ReaderPos {
+        block: first.block,
+        byte: first.start + 3,
+    };
+    let (wa, wb) = renderer.reader_word_bounds(mid).unwrap();
+    assert_eq!(
+        renderer
+            .reader_selected_text(ReaderSelection {
+                anchor: wa,
+                focus: wb
+            })
+            .as_deref(),
+        Some("Microsoft")
+    );
+
+    // Re-render with selection active (verifies highlight drawing path doesn't panic)
+    input.reader_selection = Some(sel);
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input,
+        &mut search,
+        &mut quick_reply,
+        &mut reader_find,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
 }

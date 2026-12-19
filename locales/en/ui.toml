@@ -78,6 +78,9 @@ browser = "Browser ↗"
 quick_reply = "Quick reply to {name}..."
 send = "Send"
 nothing_selected = "No message selected"
+find_placeholder = "Find in message…"
+find_no_matches = "No matches"
+find_count = "{current} / {total}"
 
 # Top toolbar: primary button, mode switcher, sync button, search placeholders.
 [mail.ui.toolbar]

@@ -48,7 +48,7 @@ use crate::spell;
 use crate::theme::load_builtin_theme;
 use crate::ui::{
     AccountModalState, ComposeState, FocusTarget, M365AuthUiPrompt, MailRenderInput, MailRenderer,
-    UiHit,
+    ReaderFindState, ReaderSelection, UiHit,
 };
 use crate::views::{
     self, AppMode, ContactFilter, FolderModalState, MoveFolderModalState, NewContactModalState,
@@ -211,6 +211,10 @@ pub(crate) struct MailApp {
 
     pub(crate) list_scroll: f32,
     pub(crate) reader_scroll: f32,
+    pub(crate) reader_selection: Option<ReaderSelection>,
+    pub(crate) reader_dragging: bool,
+    pub(crate) reader_last_click: Option<(Instant, (f32, f32), u8)>,
+    pub(crate) reader_find: ReaderFindState,
     pub(crate) status_msg: String,
     pub(crate) status_until: Option<Instant>,
     pub(crate) last_title: String,
@@ -883,6 +887,7 @@ impl MailApp {
                 hovered_url,
                 list_scroll: self.list_scroll,
                 reader_scroll: self.reader_scroll,
+                reader_selection: self.reader_selection,
                 focus: self.focus,
                 pointer_pos: self.pointer_pos,
             };
@@ -892,6 +897,7 @@ impl MailApp {
                 &render_in,
                 &mut self.search_input,
                 &mut self.quick_reply_input,
+                &mut self.reader_find,
                 &mut self.compose,
                 &mut self.account_modal,
                 &self.move_modal,

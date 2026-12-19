@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use smithay_client_toolkit::{
     compositor::CompositorHandler,
     delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
@@ -19,7 +21,7 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::ui::FocusTarget;
+use crate::ui::{FocusTarget, ReaderSelection};
 use crate::views::AppMode;
 
 use super::input::is_repeatable_keysym;
@@ -274,6 +276,22 @@ impl PointerHandler for MailApp {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_pos = (px, py);
+                    if self.reader_dragging {
+                        if let Some(pos) = self.renderer.reader_point_to_pos(
+                            px,
+                            py,
+                            &mut self.text_engine,
+                            &self.theme,
+                        ) {
+                            if let Some(sel) = self.reader_selection.as_mut() {
+                                if sel.focus != pos {
+                                    sel.focus = pos;
+                                    self.dirty = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let next_hover = self.renderer.hit_test(px, py);
                     if next_hover != self.hovered_hit {
                         self.hovered_hit = next_hover;
@@ -282,6 +300,7 @@ impl PointerHandler for MailApp {
                 }
                 PointerEventKind::Leave { .. } => {
                     self.pointer_pos = (-1.0, -1.0);
+                    self.reader_dragging = false;
                     if self.hovered_hit.take().is_some() {
                         self.dirty = true;
                     }
@@ -291,10 +310,75 @@ impl PointerHandler for MailApp {
                 } => {
                     self.pointer_pos = (px, py);
                     if let Some(hit) = self.renderer.hit_test(px, py) {
+                        self.reader_dragging = false;
                         self.handle_hit(hit);
+                    } else if !self.any_modal_open()
+                        && self.mode == AppMode::Mail
+                        && self.selected_message.is_some()
+                        && self.renderer.reader_content_rect().contains(px, py)
+                    {
+                        self.focus = FocusTarget::None;
+                        let now = Instant::now();
+                        let clicks = match self.reader_last_click {
+                            Some((t, (lx, ly), count))
+                                if now.duration_since(t) <= Duration::from_millis(380)
+                                    && (px - lx).hypot(py - ly) <= 8.0 * bs =>
+                            {
+                                (count % 3) + 1
+                            }
+                            _ => 1,
+                        };
+                        self.reader_last_click = Some((now, (px, py), clicks));
+                        if let Some(pos) = self.renderer.reader_point_to_pos(
+                            px,
+                            py,
+                            &mut self.text_engine,
+                            &self.theme,
+                        ) {
+                            if clicks == 2 {
+                                if let Some((a, b)) = self.renderer.reader_word_bounds(pos) {
+                                    self.reader_selection = Some(ReaderSelection {
+                                        anchor: a,
+                                        focus: b,
+                                    });
+                                }
+                                self.reader_dragging = false;
+                            } else if clicks == 3 {
+                                if let Some((a, b)) = self.renderer.reader_block_bounds(pos) {
+                                    self.reader_selection = Some(ReaderSelection {
+                                        anchor: a,
+                                        focus: b,
+                                    });
+                                }
+                                self.reader_dragging = false;
+                            } else {
+                                self.reader_selection = Some(ReaderSelection {
+                                    anchor: pos,
+                                    focus: pos,
+                                });
+                                self.reader_dragging = true;
+                            }
+                        } else {
+                            self.reader_selection = None;
+                            self.reader_dragging = false;
+                        }
+                        self.dirty = true;
                     } else if !self.compose.open && !self.account_modal.open {
+                        self.reader_selection = None;
+                        self.reader_dragging = false;
                         self.focus = FocusTarget::None;
                         self.dirty = true;
+                    }
+                }
+                PointerEventKind::Release {
+                    button: BTN_LEFT, ..
+                } => {
+                    if self.reader_dragging {
+                        self.reader_dragging = false;
+                        if self.reader_selection.is_some_and(|s| s.is_empty()) {
+                            self.reader_selection = None;
+                            self.dirty = true;
+                        }
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {

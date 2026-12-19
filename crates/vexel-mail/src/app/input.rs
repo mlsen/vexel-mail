@@ -590,6 +590,33 @@ impl MailApp {
             return;
         }
 
+        // In-mail Find Bar focus (Ctrl+F)
+        if self.focus == FocusTarget::ReaderFind && self.reader_find.open {
+            if ctrl && matches!(keysym, Keysym::f | Keysym::F) {
+                self.step_reader_find(1);
+                return;
+            }
+            let key = keysym_to_input_key(keysym, utf8);
+            match self
+                .reader_find
+                .input
+                .handle_key(key, utf8, ctrl, shift, alt)
+            {
+                TextInputEvent::Submitted => self.step_reader_find(if shift { -1 } else { 1 }),
+                TextInputEvent::Cancelled => self.close_reader_find(),
+                TextInputEvent::Changed => {
+                    self.reader_find.current = 0;
+                    self.scroll_to_reader_find_match();
+                    self.dirty = true;
+                }
+                TextInputEvent::Moved => {
+                    self.dirty = true;
+                }
+                TextInputEvent::Ignored => {}
+            }
+            return;
+        }
+
         // Quick Reply input focus
         if self.focus == FocusTarget::QuickReply {
             let key = keysym_to_input_key(keysym, utf8);
@@ -618,11 +645,22 @@ impl MailApp {
             && !matches!(keysym, Keysym::F5 | Keysym::Down | Keysym::Up)
         {
             if ctrl && matches!(keysym, Keysym::f | Keysym::F) {
+                if self.mode == AppMode::Mail && self.selected_message.is_some() && !shift {
+                    self.open_reader_find();
+                } else {
+                    self.focus = FocusTarget::Search;
+                    self.dirty = true;
+                }
+            }
+            if ctrl && matches!(keysym, Keysym::k | Keysym::K) {
                 self.focus = FocusTarget::Search;
                 self.dirty = true;
             }
             if ctrl && self.mode == AppMode::Mail {
                 match keysym {
+                    Keysym::c | Keysym::C => {
+                        let _ = self.copy_reader_selection();
+                    }
                     Keysym::a | Keysym::A => self.select_all_listed(),
                     Keysym::z | Keysym::Z => self.undo_last(),
                     Keysym::p | Keysym::P => self.print_selected(),
@@ -632,6 +670,11 @@ impl MailApp {
             return;
         }
         match keysym {
+            Keysym::Escape if self.reader_find.open => self.close_reader_find(),
+            Keysym::Escape if self.reader_selection.is_some() => {
+                self.reader_selection = None;
+                self.dirty = true;
+            }
             Keysym::_1 if alt => self.handle_hit(UiHit::SetMode(AppMode::Mail)),
             Keysym::_2 if alt => self.handle_hit(UiHit::SetMode(AppMode::Calendar)),
             Keysym::_3 if alt => self.handle_hit(UiHit::SetMode(AppMode::Contacts)),

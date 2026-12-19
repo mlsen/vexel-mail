@@ -5,6 +5,7 @@ title_contacts = "VEXEL Mail — Contacts"
 
 # Status-bar messages of the main window.
 [mail.app.status]
+copied_selection = "Selection copied to clipboard"
 confirm_click_again = "Click again to confirm"
 syncing = "Syncing..."
 no_server_folder = "No server folder for this view"

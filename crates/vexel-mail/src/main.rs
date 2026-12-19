@@ -44,7 +44,7 @@ use crate::app::{read_compose_autosave, MailApp, OUTBOX_RETRY_INTERVAL};
 use crate::cli::{run_account_cli, run_desktop_cli, Cli, CliCommand};
 use crate::settings::SettingsState;
 use crate::theme::resolve_initial_theme;
-use crate::ui::{AccountModalState, ComposeState, FocusTarget, MailRenderer};
+use crate::ui::{AccountModalState, ComposeState, FocusTarget, MailRenderer, ReaderFindState};
 use crate::views::{
     AppMode, ContactFilter, FolderModalState, MoveFolderModalState, NewContactModalState,
     NewEventModalState,
@@ -248,6 +248,10 @@ fn main() {
         focus: FocusTarget::None,
         list_scroll: 0.0,
         reader_scroll: 0.0,
+        reader_selection: None,
+        reader_dragging: false,
+        reader_last_click: None,
+        reader_find: ReaderFindState::new(),
         status_msg: String::new(),
         status_until: None,
         last_title: "VEXEL Mail".into(),
