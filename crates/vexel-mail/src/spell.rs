@@ -181,6 +181,7 @@ impl Backend {
         for (bin, args) in attempts {
             let Ok(mut child) = Command::new(bin)
                 .args(&args)
+                .env_remove("LD_LIBRARY_PATH")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())

@@ -88,6 +88,7 @@ fn convert_to_pdf(html: &Path, pdf: &Path) -> Option<&'static str> {
     for (bin, args) in attempts {
         let child = Command::new(bin)
             .args(&args)
+            .env_remove("LD_LIBRARY_PATH")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
