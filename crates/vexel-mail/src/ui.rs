@@ -12,15 +12,17 @@ use vexel_ui::{
 };
 
 use crate::views::{
-    render_account_manage_tab, render_calendar_view, render_contacts_view,
+    render_account_manage_tab, render_calendar_view, render_contacts_view, render_folder_modal,
     render_move_folder_modal, render_new_contact_modal, render_new_event_modal, AppMode,
-    ContactFilter, MoveFolderModalState, NewContactModalState, NewEventModalState, ViewPalette,
+    ContactFilter, FolderModalState, MoveFolderModalState, NewContactModalState,
+    NewEventModalState, ViewPalette,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusTarget {
     None,
     Search,
+    FolderName,
     QuickReply,
     ComposeTo,
     ComposeCc,
@@ -187,6 +189,14 @@ pub enum UiHit {
     /// Full-window catcher pushed under every modal so clicks on the scrim never reach the
     /// (dimmed) UI underneath, e.g. "Löschen" in the reader while composing.
     ModalBackdrop,
+    /// Sidebar "Verwalten" next to ORDNER: opens the folder dialog.
+    ManageFolders,
+    FolderModalClose,
+    FolderModalCycleAccount,
+    FolderFieldName,
+    FolderSubmit,
+    FolderRenameStart(String),
+    FolderDelete(String),
 }
 
 #[derive(Debug, Clone)]
@@ -1235,6 +1245,7 @@ impl MailRenderer {
         compose: &mut ComposeState,
         account_modal: &mut AccountModalState,
         move_modal: &MoveFolderModalState,
+        folder_modal: &mut FolderModalState,
         event_modal: &mut NewEventModalState,
         contact_modal: &mut NewContactModalState,
         buf_scale: f32,
@@ -1597,8 +1608,13 @@ impl MailRenderer {
                 // Junk is listed too: it is synced, and false positives must be findable.
                 .filter(|f| matches!(f.role, FolderRole::Custom | FolderRole::Spam))
                 .collect();
-            if !custom_folders.is_empty() && sy + 40.0 * s < body_y + body_h {
+            let any_remote = input
+                .accounts
+                .iter()
+                .any(|a| matches!(a.protocol, ProtocolKind::Imap | ProtocolKind::Exchange365));
+            if (!custom_folders.is_empty() || any_remote) && sy + 40.0 * s < body_y + body_h {
                 sy += 10.0 * s;
+                let label_y = sy;
                 sy = draw_section_label(
                     canvas,
                     text,
@@ -1610,6 +1626,28 @@ impl MailRenderer {
                     ui_font,
                     s,
                 );
+                if any_remote {
+                    let manage_w = 64.0 * s;
+                    let mr = UiRect::new(sx + sw - manage_w, label_y, manage_w, 18.0 * s);
+                    let hov = mr.contains(mx, my);
+                    text.draw_text(
+                        canvas,
+                        "Verwalten",
+                        mr.x as i32,
+                        mr.y as i32,
+                        (mr.w - 6.0 * s) as i32,
+                        mr.h as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 10.0 * s,
+                            bold: hov,
+                            color: if hov { c_accent } else { c_text_muted },
+                            align: TextAlign::Right,
+                            ..TextStyle::default()
+                        },
+                    );
+                    self.hits.push((mr, UiHit::ManageFolders));
+                }
                 for folder in custom_folders {
                     if sy + row_h > body_y + body_h - 6.0 * s {
                         break;
@@ -4803,9 +4841,26 @@ impl MailRenderer {
         // ===================================================================
         // 8. MOVE-TO-FOLDER, NEW EVENT & NEW CONTACT MODALS
         // ===================================================================
-        if move_modal.open || event_modal.open || contact_modal.open {
+        if move_modal.open || folder_modal.open || event_modal.open || contact_modal.open {
             self.hits
                 .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
+        }
+        if folder_modal.open {
+            render_folder_modal(
+                canvas,
+                text,
+                &pal,
+                folder_modal,
+                input.accounts,
+                input.folders,
+                input.armed_delete,
+                input.focus,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
         }
         if move_modal.open {
             render_move_folder_modal(
@@ -5521,6 +5576,7 @@ mod tests {
         let mut compose = ComposeState::new();
         let mut account_modal = AccountModalState::new();
         let move_modal = MoveFolderModalState::new();
+        let mut folder_modal = FolderModalState::new();
         let mut event_modal = NewEventModalState::new();
         let mut contact_modal = NewContactModalState::new();
 
@@ -5569,6 +5625,7 @@ mod tests {
             &mut compose,
             &mut account_modal,
             &move_modal,
+            &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
             1.0,
@@ -5598,6 +5655,7 @@ mod tests {
             &mut compose,
             &mut account_modal,
             &move_modal,
+            &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
             1.0,
@@ -5625,6 +5683,7 @@ mod tests {
             &mut compose,
             &mut account_modal,
             &move_modal,
+            &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
             1.0,
@@ -5646,6 +5705,7 @@ mod tests {
             &mut compose,
             &mut account_modal,
             &move_modal,
+            &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
             1.0,

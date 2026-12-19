@@ -65,7 +65,8 @@ use crate::ui::{
     MailRenderInput, MailRenderer, UiHit,
 };
 use crate::views::{
-    AppMode, ContactFilter, MoveFolderModalState, NewContactModalState, NewEventModalState,
+    AppMode, ContactFilter, FolderModalState, MoveFolderModalState, NewContactModalState,
+    NewEventModalState,
 };
 use crate::waker::Waker;
 use crate::worker::{spawn_detached, PendingMove, SyncWorker, WorkerCmd, WorkerEvent};
@@ -687,6 +688,7 @@ struct MailApp {
     compose: ComposeState,
     account_modal: AccountModalState,
     move_modal: MoveFolderModalState,
+    folder_modal: FolderModalState,
     event_modal: NewEventModalState,
     contact_modal: NewContactModalState,
     focus: FocusTarget,
@@ -716,6 +718,7 @@ impl MailApp {
         self.compose.open
             || self.account_modal.open
             || self.move_modal.open
+            || self.folder_modal.open
             || self.event_modal.open
             || self.contact_modal.open
     }
@@ -847,6 +850,78 @@ impl MailApp {
     }
 
     /// First click on a destructive button arms it ("Wirklich?"), the second one confirms.
+    fn open_folder_modal(&mut self) {
+        let is_remote = |id: &str, accounts: &[Account]| {
+            accounts.iter().any(|a| {
+                a.id == id && matches!(a.protocol, ProtocolKind::Imap | ProtocolKind::Exchange365)
+            })
+        };
+        // Start with the account the user is looking at.
+        let preferred = match &self.selection {
+            FolderSelection::CustomFolder { account_id, .. } => Some(account_id.clone()),
+            _ => self.selected_message().map(|m| m.account_id.clone()),
+        };
+        let account_id = preferred
+            .filter(|id| is_remote(id, &self.accounts))
+            .or_else(|| {
+                self.accounts
+                    .iter()
+                    .find(|a| is_remote(&a.id, &self.accounts))
+                    .map(|a| a.id.clone())
+            });
+        let Some(account_id) = account_id else {
+            self.set_status("Kein IMAP- oder Microsoft-365-Konto eingerichtet");
+            return;
+        };
+        self.folder_modal.account_id = account_id;
+        self.folder_modal.name.clear();
+        self.folder_modal.renaming = None;
+        self.folder_modal.error_msg = None;
+        self.folder_modal.open = true;
+        self.focus = FocusTarget::FolderName;
+        self.dirty = true;
+    }
+
+    fn submit_folder_modal(&mut self) {
+        let name = self.folder_modal.name.text().trim().to_string();
+        if name.is_empty() {
+            self.folder_modal.error_msg = Some("Bitte einen Ordnernamen eingeben.".into());
+            self.focus = FocusTarget::FolderName;
+            self.dirty = true;
+            return;
+        }
+        let account_id = self.folder_modal.account_id.clone();
+        let renaming = self.folder_modal.renaming.clone();
+        let taken = self.folders.iter().any(|f| {
+            f.account_id == account_id
+                && f.name.eq_ignore_ascii_case(&name)
+                && renaming.as_deref() != Some(f.id.as_str())
+        });
+        if taken {
+            self.folder_modal.error_msg = Some(format!("„{name}“ gibt es in diesem Konto schon."));
+            self.dirty = true;
+            return;
+        }
+        match renaming {
+            Some(folder_id) => {
+                self.worker.send(WorkerCmd::RenameFolder {
+                    folder_id,
+                    new_name: name,
+                });
+                self.set_status("Ordner wird umbenannt…");
+            }
+            None => {
+                self.worker
+                    .send(WorkerCmd::CreateFolder { account_id, name });
+                self.set_status("Ordner wird angelegt…");
+            }
+        }
+        self.folder_modal.renaming = None;
+        self.folder_modal.error_msg = None;
+        self.folder_modal.name.clear();
+        self.dirty = true;
+    }
+
     fn confirm_destructive(&mut self, hit: UiHit) -> bool {
         self.dirty = true;
         if self.armed_delete.as_ref() == Some(&hit) {
@@ -2115,7 +2190,10 @@ impl MailApp {
         if self.armed_delete.is_some()
             && !matches!(
                 hit,
-                UiHit::AccountRemove(_) | UiHit::DeleteContact(_) | UiHit::ComposeDiscard
+                UiHit::AccountRemove(_)
+                    | UiHit::DeleteContact(_)
+                    | UiHit::ComposeDiscard
+                    | UiHit::FolderDelete(_)
             )
         {
             self.armed_delete = None;
@@ -2123,6 +2201,62 @@ impl MailApp {
         }
         match hit {
             UiHit::ModalBackdrop => {}
+            UiHit::ManageFolders => self.open_folder_modal(),
+            UiHit::FolderModalClose => {
+                self.folder_modal.open = false;
+                self.focus = FocusTarget::None;
+                self.dirty = true;
+            }
+            UiHit::FolderModalCycleAccount => {
+                let remote: Vec<String> = self
+                    .accounts
+                    .iter()
+                    .filter(|a| {
+                        matches!(a.protocol, ProtocolKind::Imap | ProtocolKind::Exchange365)
+                    })
+                    .map(|a| a.id.clone())
+                    .collect();
+                if let Some(pos) = remote
+                    .iter()
+                    .position(|id| *id == self.folder_modal.account_id)
+                {
+                    self.folder_modal.account_id = remote[(pos + 1) % remote.len()].clone();
+                } else if let Some(first) = remote.first() {
+                    self.folder_modal.account_id = first.clone();
+                }
+                self.folder_modal.renaming = None;
+                self.folder_modal.name.clear();
+                self.folder_modal.error_msg = None;
+                self.dirty = true;
+            }
+            UiHit::FolderFieldName => {
+                self.focus = FocusTarget::FolderName;
+                self.dirty = true;
+            }
+            UiHit::FolderRenameStart(id) => {
+                if let Some(f) = self.folders.iter().find(|f| f.id == id) {
+                    self.folder_modal.name.set_text(&f.name);
+                    self.folder_modal.renaming = Some(id);
+                    self.folder_modal.error_msg = None;
+                    self.focus = FocusTarget::FolderName;
+                    self.dirty = true;
+                }
+            }
+            UiHit::FolderDelete(id) => {
+                if self.confirm_destructive(UiHit::FolderDelete(id.clone())) {
+                    if matches!(&self.selection, FolderSelection::CustomFolder { folder_id, .. } if *folder_id == id)
+                    {
+                        self.handle_hit(UiHit::SelectFolder(FolderSelection::UnifiedInbox));
+                    }
+                    if self.folder_modal.renaming.as_deref() == Some(id.as_str()) {
+                        self.folder_modal.renaming = None;
+                        self.folder_modal.name.clear();
+                    }
+                    self.worker.send(WorkerCmd::DeleteFolder { folder_id: id });
+                    self.set_status("Ordner wird gelöscht…");
+                }
+            }
+            UiHit::FolderSubmit => self.submit_folder_modal(),
             UiHit::SetMode(m) => {
                 if m == AppMode::Calendar && self.mode != AppMode::Calendar {
                     let today = Local::now().date_naive();
@@ -2866,6 +3000,7 @@ impl MailApp {
                 &mut self.compose,
                 &mut self.account_modal,
                 &self.move_modal,
+                &mut self.folder_modal,
                 &mut self.event_modal,
                 &mut self.contact_modal,
                 scale,
@@ -2922,6 +3057,33 @@ impl MailApp {
 
         if ctrl && matches!(keysym, Keysym::q | Keysym::Q) {
             self.exit = true;
+            return;
+        }
+
+        if self.folder_modal.open {
+            match keysym {
+                Keysym::Escape if self.folder_modal.renaming.is_some() => {
+                    self.folder_modal.renaming = None;
+                    self.folder_modal.name.clear();
+                }
+                Keysym::Escape => {
+                    self.folder_modal.open = false;
+                    self.focus = FocusTarget::None;
+                }
+                _ => {
+                    let key = keysym_to_input_key(keysym, utf8);
+                    match self
+                        .folder_modal
+                        .name
+                        .handle_key(key, utf8, ctrl, shift, alt)
+                    {
+                        TextInputEvent::Submitted => self.submit_folder_modal(),
+                        TextInputEvent::Ignored => return,
+                        _ => {}
+                    }
+                }
+            }
+            self.dirty = true;
             return;
         }
 
@@ -3779,6 +3941,7 @@ impl PointerHandler for MailApp {
                     if self.compose.open
                         || self.account_modal.open
                         || self.move_modal.open
+                        || self.folder_modal.open
                         || self.event_modal.open
                         || self.contact_modal.open
                     {
@@ -4010,6 +4173,7 @@ fn main() {
         compose: ComposeState::new(),
         account_modal: AccountModalState::new(),
         move_modal: MoveFolderModalState::new(),
+        folder_modal: FolderModalState::new(),
         event_modal: NewEventModalState::new(),
         contact_modal: NewContactModalState::new(),
         focus: FocusTarget::None,

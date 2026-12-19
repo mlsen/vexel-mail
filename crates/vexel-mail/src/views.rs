@@ -1,6 +1,6 @@
 use chrono::{Datelike, Local, NaiveDate};
 use vexel_mail_core::{
-    Account, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder,
+    Account, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder, FolderRole,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
@@ -37,6 +37,30 @@ impl MoveFolderModalState {
             open: false,
             message_ids: Vec::new(),
             account_id: String::new(),
+        }
+    }
+}
+
+/// "Ordner verwalten": create, rename and delete an account's own folders.
+pub struct FolderModalState {
+    pub open: bool,
+    pub account_id: String,
+    pub name: TextInput,
+    /// Folder being renamed (its name is in `name`); `None` = the input creates a new folder.
+    pub renaming: Option<String>,
+    pub error_msg: Option<String>,
+}
+
+impl FolderModalState {
+    pub fn new() -> Self {
+        let mut name = TextInput::new();
+        name.focused = false;
+        Self {
+            open: false,
+            account_id: String::new(),
+            name,
+            renaming: None,
+            error_msg: None,
         }
     }
 }
@@ -2263,6 +2287,279 @@ pub fn render_account_manage_tab(
         hits,
     );
     fy - 1.0 * s
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_folder_modal(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    pal: &ViewPalette<'_>,
+    modal: &mut FolderModalState,
+    accounts: &[Account],
+    folders: &[Folder],
+    armed_delete: Option<&UiHit>,
+    focus: FocusTarget,
+    pointer: (f32, f32),
+    w: f32,
+    h: f32,
+    s: f32,
+    hits: &mut Vec<(UiRect, UiHit)>,
+) {
+    let (mx, my) = pointer;
+    let own: Vec<&Folder> = folders
+        .iter()
+        .filter(|f| f.account_id == modal.account_id && f.role == FolderRole::Custom)
+        .collect();
+    let account_name = accounts
+        .iter()
+        .find(|a| a.id == modal.account_id)
+        .map(|a| a.name.as_str())
+        .unwrap_or("–");
+    let row_h = 30.0 * s;
+    let head_h = 34.0 * s;
+    let mw = (460.0 * s).min(w - 32.0 * s);
+    let list_max = ((h - 220.0 * s) / row_h).floor().max(1.0) as usize;
+    let shown = own.len().min(list_max);
+    let mh = head_h + 44.0 * s + (shown.max(1) as f32) * row_h + 92.0 * s;
+    let mx0 = ((w - mw) * 0.5).max(16.0 * s);
+    let my0 = ((h - mh) * 0.5).max(16.0 * s);
+
+    canvas.fill_rect(0.0, 0.0, w, h, Color::rgba(10, 12, 20, 130));
+    canvas.fill_rounded_rect(mx0, my0, mw, mh, 8.0 * s, pal.titlebar);
+    canvas.stroke_rounded_rect(mx0, my0, mw, mh, 8.0 * s, 1.0, pal.accent_border);
+    canvas.fill_rounded_rect_corners(
+        mx0 + 1.0,
+        my0 + 1.0,
+        mw - 2.0,
+        head_h,
+        7.0 * s,
+        7.0 * s,
+        0.0,
+        0.0,
+        pal.surface,
+    );
+    text.draw_text(
+        canvas,
+        "Ordner verwalten",
+        (mx0 + 12.0 * s) as i32,
+        my0 as i32,
+        (mw - 48.0 * s) as i32,
+        head_h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 12.4 * s,
+            bold: true,
+            color: pal.text,
+            ..TextStyle::default()
+        },
+    );
+    let close_r = UiRect::new(mx0 + mw - 28.0 * s, my0 + 5.0 * s, 22.0 * s, 22.0 * s);
+    text.draw_text(
+        canvas,
+        "✕",
+        close_r.x as i32,
+        close_r.y as i32,
+        close_r.w as i32,
+        close_r.h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 12.0 * s,
+            color: pal.text_sec,
+            align: TextAlign::Center,
+            ..TextStyle::default()
+        },
+    );
+    hits.push((close_r, UiHit::FolderModalClose));
+
+    // Account (click cycles through the mail accounts).
+    let mut y = my0 + head_h + 10.0 * s;
+    let acc_r = UiRect::new(mx0 + 12.0 * s, y, mw - 24.0 * s, 26.0 * s);
+    draw_subtle_button(
+        canvas,
+        text,
+        acc_r,
+        &format!("Konto: {account_name}  ▸"),
+        acc_r.contains(mx, my),
+        pal.bg,
+        pal.hover,
+        pal.border_soft,
+        pal.text,
+        pal.ui_font,
+        11.6 * s,
+        s,
+    );
+    hits.push((acc_r, UiHit::FolderModalCycleAccount));
+    y += 34.0 * s;
+
+    if own.is_empty() {
+        text.draw_text(
+            canvas,
+            "Noch keine eigenen Ordner.",
+            (mx0 + 14.0 * s) as i32,
+            y as i32,
+            (mw - 28.0 * s) as i32,
+            row_h as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 11.6 * s,
+                color: pal.text_muted,
+                ..TextStyle::default()
+            },
+        );
+    }
+    for f in own.iter().take(shown) {
+        let r = UiRect::new(mx0 + 12.0 * s, y, mw - 24.0 * s, row_h - 4.0 * s);
+        let renaming = modal.renaming.as_deref() == Some(f.id.as_str());
+        canvas.fill_rounded_rect(
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            5.0 * s,
+            if renaming { pal.accent_soft } else { pal.bg },
+        );
+        let del_w = 74.0 * s;
+        let ren_w = 96.0 * s;
+        let del_r = UiRect::new(
+            r.x + r.w - del_w - 3.0 * s,
+            r.y + 3.0 * s,
+            del_w,
+            r.h - 6.0 * s,
+        );
+        let ren_r = UiRect::new(del_r.x - ren_w - 6.0 * s, del_r.y, ren_w, del_r.h);
+        text.draw_text_ellipsized(
+            canvas,
+            &f.name,
+            (r.x + 10.0 * s) as i32,
+            r.y as i32,
+            (ren_r.x - r.x - 16.0 * s) as i32,
+            r.h as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 12.0 * s,
+                color: pal.text,
+                ..TextStyle::default()
+            },
+        );
+        draw_subtle_button(
+            canvas,
+            text,
+            ren_r,
+            "Umbenennen",
+            ren_r.contains(mx, my),
+            pal.surface,
+            pal.hover,
+            pal.border_soft,
+            pal.text_sec,
+            pal.ui_font,
+            11.0 * s,
+            s,
+        );
+        hits.push((ren_r, UiHit::FolderRenameStart(f.id.clone())));
+        let del_hit = UiHit::FolderDelete(f.id.clone());
+        let armed = armed_delete == Some(&del_hit);
+        draw_subtle_button(
+            canvas,
+            text,
+            del_r,
+            if armed { "Wirklich?" } else { "Löschen" },
+            del_r.contains(mx, my) || armed,
+            pal.surface,
+            pal.err.with_alpha(36),
+            pal.border_soft,
+            pal.err,
+            pal.ui_font,
+            11.0 * s,
+            s,
+        );
+        hits.push((del_r, del_hit));
+        y += row_h;
+    }
+    if own.len() > shown {
+        text.draw_text(
+            canvas,
+            &format!("… und {} weitere", own.len() - shown),
+            (mx0 + 14.0 * s) as i32,
+            y as i32,
+            (mw - 28.0 * s) as i32,
+            (18.0 * s) as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 10.8 * s,
+                color: pal.text_muted,
+                ..TextStyle::default()
+            },
+        );
+    }
+
+    // Name input + create/rename button at the bottom.
+    let fy = my0 + mh - 82.0 * s;
+    let btn_w = 104.0 * s;
+    let fh = 28.0 * s;
+    let fw = mw - 36.0 * s - btn_w;
+    modal.name.focused = focus == FocusTarget::FolderName;
+    let res = modal.name.render(
+        canvas,
+        text,
+        mx0 + 12.0 * s,
+        fy,
+        fw,
+        fh,
+        s,
+        pal.theme,
+        if modal.renaming.is_some() {
+            "Neuer Name…"
+        } else {
+            "Neuer Ordner…"
+        },
+        12.0 * s,
+        None,
+    );
+    hits.push((res.box_rect, UiHit::FolderFieldName));
+    let ok_r = UiRect::new(mx0 + mw - 12.0 * s - btn_w, fy, btn_w, fh);
+    canvas.fill_rounded_rect(ok_r.x, ok_r.y, ok_r.w, ok_r.h, 5.0 * s, pal.accent);
+    text.draw_text(
+        canvas,
+        if modal.renaming.is_some() {
+            "Umbenennen"
+        } else {
+            "Anlegen"
+        },
+        ok_r.x as i32,
+        ok_r.y as i32,
+        ok_r.w as i32,
+        ok_r.h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 12.0 * s,
+            bold: true,
+            color: pal.accent_text,
+            align: TextAlign::Center,
+            ..TextStyle::default()
+        },
+    );
+    hits.push((ok_r, UiHit::FolderSubmit));
+    let note = match &modal.error_msg {
+        Some(err) => (err.as_str(), pal.err),
+        None => (
+            "Löschen entfernt den Ordner samt Inhalt auch auf dem Server.",
+            pal.text_muted,
+        ),
+    };
+    text.draw_text_ellipsized(
+        canvas,
+        note.0,
+        (mx0 + 14.0 * s) as i32,
+        (fy + fh + 8.0 * s) as i32,
+        (mw - 28.0 * s) as i32,
+        (18.0 * s) as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 10.8 * s,
+            color: note.1,
+            ..TextStyle::default()
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

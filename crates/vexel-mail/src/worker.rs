@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use vexel_mail_core::{
     delete_token_bundle, fetch_profile, login_pkce_loopback, poll_device_code, save_token_bundle,
     start_device_code, AccountConfig, AppConfig, CalendarEvent, Contact, CredentialStore,
-    EventResponseStatus, FolderRole, GraphBackend, ImapBackend, MailStore, NewEventDraft,
+    EventResponseStatus, Folder, FolderRole, GraphBackend, ImapBackend, MailStore, NewEventDraft,
     OAuthTokenBundle, OutgoingDraft, ProtocolKind, SecretStorageKind,
 };
 
@@ -54,6 +54,17 @@ pub enum WorkerCmd {
     },
     /// Server side of moves already applied to the local cache (delete, archive, move).
     MoveMessages(Vec<PendingMove>),
+    CreateFolder {
+        account_id: String,
+        name: String,
+    },
+    RenameFolder {
+        folder_id: String,
+        new_name: String,
+    },
+    DeleteFolder {
+        folder_id: String,
+    },
     AddImapAccount {
         cfg: AccountConfig,
         password: String,
@@ -864,6 +875,95 @@ fn run_worker_loop(
                         warn!(account = %acc.id, error = %err, "remote set_flagged failed");
                     }
                 }
+            }
+
+            WorkerCmd::CreateFolder { account_id, name } => {
+                let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() else {
+                    continue;
+                };
+                let res = match acc.protocol {
+                    ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
+                        .and_then(|b| b.create_folder(&name)),
+                    ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
+                        .and_then(|b| b.create_folder(&name)),
+                    ProtocolKind::ExchangeOnPrem => Err(vexel_mail_core::CoreError::Backend(
+                        "Für dieses Konto nicht unterstützt".into(),
+                    )),
+                };
+                match res.and_then(|f| store.upsert_folder(&f).map(|()| f)) {
+                    Ok(f) => emit(WorkerEvent::Info(format!("Ordner „{}“ angelegt", f.name))),
+                    Err(err) => emit(WorkerEvent::Error(format!(
+                        "Ordner anlegen fehlgeschlagen: {err}"
+                    ))),
+                }
+                emit(WorkerEvent::StoreChanged);
+            }
+
+            WorkerCmd::RenameFolder {
+                folder_id,
+                new_name,
+            } => {
+                let Some(folder) = store.folder_by_id(&folder_id).ok().flatten() else {
+                    continue;
+                };
+                let Some(acc) = accounts.iter().find(|a| a.id == folder.account_id).cloned() else {
+                    continue;
+                };
+                let res = match acc.protocol {
+                    ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
+                        .and_then(|b| b.rename_folder(&folder.remote_name, &new_name)),
+                    ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
+                        .and_then(|b| b.rename_folder(&folder.remote_name, &new_name))
+                        .map(|()| Folder {
+                            name: new_name.trim().to_string(),
+                            ..folder.clone()
+                        }),
+                    ProtocolKind::ExchangeOnPrem => Err(vexel_mail_core::CoreError::Backend(
+                        "Für dieses Konto nicht unterstützt".into(),
+                    )),
+                };
+                match res.and_then(|f| store.rename_folder(&folder.id, &f).map(|()| f)) {
+                    Ok(f) => emit(WorkerEvent::Info(format!(
+                        "„{}“ umbenannt in „{}“",
+                        folder.name, f.name
+                    ))),
+                    Err(err) => emit(WorkerEvent::Error(format!(
+                        "Umbenennen fehlgeschlagen: {err}"
+                    ))),
+                }
+                emit(WorkerEvent::StoreChanged);
+            }
+
+            WorkerCmd::DeleteFolder { folder_id } => {
+                let Some(folder) = store.folder_by_id(&folder_id).ok().flatten() else {
+                    continue;
+                };
+                if folder.role != FolderRole::Custom {
+                    emit(WorkerEvent::Error(
+                        "Systemordner können nicht gelöscht werden".into(),
+                    ));
+                    continue;
+                }
+                let Some(acc) = accounts.iter().find(|a| a.id == folder.account_id).cloned() else {
+                    continue;
+                };
+                let res = match acc.protocol {
+                    ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
+                        .and_then(|b| b.delete_folder(&folder.remote_name)),
+                    ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
+                        .and_then(|b| b.delete_folder(&folder.remote_name)),
+                    ProtocolKind::ExchangeOnPrem => Ok(()),
+                };
+                match res.and_then(|()| store.delete_folder(&folder.id)) {
+                    Ok(()) => emit(WorkerEvent::Info(format!(
+                        "Ordner „{}“ gelöscht",
+                        folder.name
+                    ))),
+                    Err(err) => emit(WorkerEvent::Error(format!(
+                        "Ordner löschen fehlgeschlagen: {err}"
+                    ))),
+                }
+                emit(WorkerEvent::StoreChanged);
             }
 
             WorkerCmd::MoveMessages(moves) => {

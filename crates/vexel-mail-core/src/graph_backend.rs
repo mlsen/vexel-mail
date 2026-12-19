@@ -203,6 +203,51 @@ impl GraphBackend {
         ))
     }
 
+    /// Creates a top-level mail folder; returns it for the local cache.
+    pub fn create_folder(&self, name: &str) -> Result<Folder> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(CoreError::Backend("Ordnername fehlt".into()));
+        }
+        let created: GraphFolder = graph_post_json_returning(
+            &format!("{GRAPH_BASE}/me/mailFolders"),
+            &self.access_token,
+            &json!({ "displayName": name }),
+        )?;
+        Ok(Folder {
+            id: graph_folder_id(&self.cfg.id, &created.id),
+            account_id: self.cfg.id.clone(),
+            name: created.display_name,
+            remote_name: created.id,
+            role: FolderRole::Custom,
+            unread_count: 0,
+        })
+    }
+
+    pub fn rename_folder(&self, remote_id: &str, new_name: &str) -> Result<()> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err(CoreError::Backend("Ordnername fehlt".into()));
+        }
+        graph_patch_json(
+            &format!("{GRAPH_BASE}/me/mailFolders/{remote_id}"),
+            &self.access_token,
+            &json!({ "displayName": new_name }),
+        )
+    }
+
+    /// Deletes a folder (Exchange moves it to "Gelöschte Elemente").
+    pub fn delete_folder(&self, remote_id: &str) -> Result<()> {
+        graph_request(
+            "DELETE",
+            &format!("{GRAPH_BASE}/me/mailFolders/{remote_id}"),
+            &self.access_token,
+            None,
+            false,
+        )?;
+        Ok(())
+    }
+
     /// Synchronizes folders and messages (with incremental `@odata.deltaLink` when available).
     pub fn sync_account(
         &self,

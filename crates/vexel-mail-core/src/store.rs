@@ -578,6 +578,55 @@ impl MailStore {
         Ok(())
     }
 
+    /// Removes a folder and every cached mail in it (search index included).
+    pub fn delete_folder(&self, folder_id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT fts_rowid FROM messages WHERE folder_id = ?1)",
+            params![folder_id],
+        )?;
+        tx.execute(
+            "DELETE FROM messages WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_state WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        tx.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A folder got a new name (and, on IMAP, a new id): keep its cached mails.
+    pub fn rename_folder(&self, old_id: &str, renamed: &Folder) -> Result<()> {
+        if old_id == renamed.id {
+            self.conn.execute(
+                "UPDATE folders SET name = ?1, remote_name = ?2 WHERE id = ?3",
+                params![renamed.name, renamed.remote_name, old_id],
+            )?;
+            return Ok(());
+        }
+        self.upsert_folder(renamed)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE folders SET uid_validity = (SELECT uid_validity FROM folders WHERE id = ?1)
+             WHERE id = ?2",
+            params![old_id, renamed.id],
+        )?;
+        tx.execute(
+            "UPDATE messages SET folder_id = ?1 WHERE folder_id = ?2",
+            params![renamed.id, old_id],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_state WHERE folder_id = ?1",
+            params![old_id],
+        )?;
+        tx.execute("DELETE FROM folders WHERE id = ?1", params![old_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Marks a locally moved message as "remote move in flight": its old IMAP UID / Graph id
     /// is only valid in the source folder, so further remote actions must not use it until the
     /// worker has completed the server-side move.
@@ -1878,6 +1927,55 @@ mod tests {
             store.folder_status_key(&inboxes[0].id).unwrap().as_deref(),
             Some("3:17")
         );
+    }
+
+    #[test]
+    fn folders_can_be_renamed_and_deleted() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+        let inbox = store
+            .folders_for_selection(&FolderSelection::UnifiedInbox)
+            .unwrap()
+            .remove(0);
+        let custom = Folder {
+            id: format!("{}:projekte", inbox.account_id),
+            account_id: inbox.account_id.clone(),
+            name: "Projekte".into(),
+            remote_name: "Projekte".into(),
+            role: FolderRole::Custom,
+            unread_count: 0,
+        };
+        store.upsert_folder(&custom).unwrap();
+        let msg_id = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+            .unwrap()
+            .into_iter()
+            .find(|(m, _)| m.folder_id == inbox.id)
+            .unwrap()
+            .0
+            .id;
+        store.move_message_to_folder(&msg_id, &custom.id).unwrap();
+
+        let renamed = Folder {
+            id: format!("{}:kunden", inbox.account_id),
+            name: "Kunden".into(),
+            remote_name: "Kunden".into(),
+            ..custom.clone()
+        };
+        store.rename_folder(&custom.id, &renamed).unwrap();
+        assert!(store.folder_by_id(&custom.id).unwrap().is_none());
+        assert_eq!(
+            store.get_message(&msg_id).unwrap().unwrap().folder_id,
+            renamed.id,
+            "cached mails follow the renamed folder"
+        );
+
+        store.delete_folder(&renamed.id).unwrap();
+        assert!(store.folder_by_id(&renamed.id).unwrap().is_none());
+        assert!(store.get_message(&msg_id).unwrap().is_none());
+        assert!(store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+            .is_ok());
     }
 
     #[test]

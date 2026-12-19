@@ -638,6 +638,99 @@ impl ImapBackend {
         res
     }
 
+    /// Hierarchy delimiter and the prefix new top-level folders need (`INBOX.` on servers
+    /// that keep every folder below the inbox, e.g. Courier or some Dovecot setups).
+    fn folder_layout(session: &mut ImapSession) -> Result<(String, String)> {
+        let names = session
+            .list(None, Some("*"))
+            .map_err(|e| CoreError::Backend(format!("IMAP LIST failed: {e}")))?;
+        let delim = names
+            .iter()
+            .find_map(|n| n.delimiter().map(str::to_string))
+            .unwrap_or_else(|| "/".into());
+        let inbox_prefix = format!("INBOX{delim}");
+        let others: Vec<&str> = names
+            .iter()
+            .map(|n| n.name())
+            .filter(|n| !n.eq_ignore_ascii_case("INBOX"))
+            .collect();
+        let under_inbox = !others.is_empty()
+            && others.iter().all(|n| {
+                n.len() > inbox_prefix.len()
+                    && n[..inbox_prefix.len()].eq_ignore_ascii_case(&inbox_prefix)
+            });
+        Ok((
+            delim,
+            if under_inbox {
+                inbox_prefix
+            } else {
+                String::new()
+            },
+        ))
+    }
+
+    fn folder_for(&self, remote_name: String) -> Folder {
+        let decoded = decode_modified_utf7(&remote_name);
+        Folder {
+            id: folder_id_for(&self.cfg.id, &remote_name),
+            account_id: self.cfg.id.clone(),
+            name: display_name_for_folder(&decoded, FolderRole::Custom),
+            remote_name,
+            role: FolderRole::Custom,
+            unread_count: 0,
+        }
+    }
+
+    /// Creates (and subscribes) a top-level folder; returns it for the local cache.
+    pub fn create_folder(&self, name: &str) -> Result<Folder> {
+        let mut session = self.connect()?;
+        let res = (|| {
+            let (delim, prefix) = Self::folder_layout(&mut session)?;
+            let name = validate_folder_name(name, &delim)?;
+            let remote = format!("{prefix}{}", encode_modified_utf7(&name));
+            session
+                .create(&remote)
+                .map_err(|e| CoreError::Backend(format!("IMAP CREATE {name}: {e}")))?;
+            let _ = session.subscribe(&remote);
+            Ok(self.folder_for(remote))
+        })();
+        let _ = session.logout();
+        res
+    }
+
+    /// Renames a folder in place (same parent); returns the folder under its new name.
+    pub fn rename_folder(&self, old_remote: &str, new_name: &str) -> Result<Folder> {
+        let mut session = self.connect()?;
+        let res = (|| {
+            let (delim, _) = Self::folder_layout(&mut session)?;
+            let new_name = validate_folder_name(new_name, &delim)?;
+            let parent = old_remote
+                .rfind(delim.as_str())
+                .map(|i| &old_remote[..i + delim.len()])
+                .unwrap_or("");
+            let remote = format!("{parent}{}", encode_modified_utf7(&new_name));
+            session
+                .rename(old_remote, &remote)
+                .map_err(|e| CoreError::Backend(format!("IMAP RENAME: {e}")))?;
+            let _ = session.unsubscribe(old_remote);
+            let _ = session.subscribe(&remote);
+            Ok(self.folder_for(remote))
+        })();
+        let _ = session.logout();
+        res
+    }
+
+    /// Deletes a folder on the server, including the mails in it.
+    pub fn delete_folder(&self, remote: &str) -> Result<()> {
+        let mut session = self.connect()?;
+        let _ = session.unsubscribe(remote);
+        let res = session
+            .delete(remote)
+            .map_err(|e| CoreError::Backend(format!("IMAP DELETE: {e}")));
+        let _ = session.logout();
+        res
+    }
+
     /// Builds the RFC 5322 message for `draft` (From, Message-ID, threading headers, text or
     /// Markdown→HTML alternative, attachments).
     fn build_message(
@@ -1169,6 +1262,41 @@ pub fn classify_imap_folder(remote_name: &str, attrs: &[NameAttribute<'_>]) -> F
     }
 }
 
+/// Encodes a mailbox name as modified UTF-7 (RFC 3501 §5.1.3): printable ASCII stays, `&`
+/// becomes `&-`, everything else is UTF-16 in base64 (`,` for `/`) between `&` and `-`.
+pub fn encode_modified_utf7(name: &str) -> String {
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    use base64::Engine;
+
+    let mut out = String::with_capacity(name.len());
+    let mut pending: Vec<u16> = Vec::new();
+    let flush = |pending: &mut Vec<u16>, out: &mut String| {
+        if pending.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = pending.iter().flat_map(|u| u.to_be_bytes()).collect();
+        out.push('&');
+        out.push_str(&STANDARD_NO_PAD.encode(bytes).replace('/', ","));
+        out.push('-');
+        pending.clear();
+    };
+    for c in name.chars() {
+        if (' '..='~').contains(&c) {
+            flush(&mut pending, &mut out);
+            if c == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(c);
+            }
+        } else {
+            let mut buf = [0u16; 2];
+            pending.extend_from_slice(c.encode_utf16(&mut buf));
+        }
+    }
+    flush(&mut pending, &mut out);
+    out
+}
+
 /// Decodes an IMAP mailbox name from modified UTF-7 (RFC 3501 §5.1.3). Returns the input
 /// unchanged if it is not valid modified UTF-7.
 pub fn decode_modified_utf7(name: &str) -> String {
@@ -1217,6 +1345,25 @@ pub fn decode_modified_utf7(name: &str) -> String {
     out
 }
 
+/// Trimmed folder name, or an error for empty names and ones containing the delimiter.
+pub fn validate_folder_name(name: &str, delim: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(CoreError::Backend("Ordnername fehlt".into()));
+    }
+    if !delim.is_empty() && name.contains(delim) {
+        return Err(CoreError::Backend(format!(
+            "Ordnername darf kein „{delim}“ enthalten"
+        )));
+    }
+    if name.chars().any(|c| c.is_control() || c == '*' || c == '%') {
+        return Err(CoreError::Backend(
+            "Ordnername enthält ungültige Zeichen".into(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
 fn display_name_for_folder(remote_name: &str, role: FolderRole) -> String {
     match role {
         FolderRole::Inbox => "Posteingang".into(),
@@ -1230,6 +1377,39 @@ fn display_name_for_folder(remote_name: &str, role: FolderRole) -> String {
             .next()
             .unwrap_or(remote_name)
             .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod folder_name_tests {
+    use super::*;
+
+    #[test]
+    fn modified_utf7_round_trips() {
+        assert_eq!(encode_modified_utf7("Entwürfe"), "Entw&APw-rfe");
+        assert_eq!(encode_modified_utf7("A&B"), "A&-B");
+        assert_eq!(encode_modified_utf7("Plain"), "Plain");
+        for name in [
+            "Entwürfe",
+            "Kunden & Partner",
+            "日本語",
+            "Ärger/Öl",
+            "😀 Fun",
+        ] {
+            assert_eq!(decode_modified_utf7(&encode_modified_utf7(name)), name);
+        }
+    }
+
+    #[test]
+    fn folder_names_are_validated() {
+        assert_eq!(
+            validate_folder_name("  Projekte ", ".").unwrap(),
+            "Projekte"
+        );
+        assert!(validate_folder_name("", ".").is_err());
+        assert!(validate_folder_name("a.b", ".").is_err());
+        assert!(validate_folder_name("a.b", "/").is_ok());
+        assert!(validate_folder_name("a*", "/").is_err());
     }
 }
 
