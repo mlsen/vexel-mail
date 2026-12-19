@@ -694,6 +694,11 @@ struct MailApp {
     outbox: Vec<OutboxItem>,
     outbox_open: bool,
     next_outbox_flush: Instant,
+    /// Other mails of the open mail's thread, and the mail (and its cache revision) they
+    /// were looked up for.
+    conversation: Vec<Message>,
+    conversation_for: Option<(String, u64)>,
+    store_revision: u64,
     event_modal: NewEventModalState,
     contact_modal: NewContactModalState,
     focus: FocusTarget,
@@ -742,6 +747,8 @@ impl MailApp {
         self.folders = self.store.list_folders().unwrap_or_default();
         self.counts = self.store.counts().unwrap_or_default();
         self.outbox = self.store.outbox_list().unwrap_or_default();
+        // A sync may have brought new replies: look the conversation up again.
+        self.store_revision += 1;
         if self.outbox.is_empty() {
             self.outbox_open = false;
         }
@@ -1668,6 +1675,23 @@ impl MailApp {
     /// 5 minutes ago while the app was closed is skipped.
     /// Retries the outbox every minute while mails wait in it (the worker skips the ones whose
     /// back-off hasn't passed yet).
+    /// Looks up the open mail's conversation when the mail or the cache changed.
+    fn ensure_conversation(&mut self) {
+        let key = self
+            .selected_message
+            .as_ref()
+            .map(|m| (m.id.clone(), self.store_revision));
+        if key == self.conversation_for {
+            return;
+        }
+        self.conversation = match &key {
+            Some((id, _)) => self.store.conversation_of(id, 30).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.conversation_for = key;
+        self.dirty = true;
+    }
+
     fn tick_outbox(&mut self) {
         if self.outbox.is_empty() || Instant::now() < self.next_outbox_flush {
             return;
@@ -2235,6 +2259,12 @@ impl MailApp {
         match hit {
             UiHit::ModalBackdrop => {}
             UiHit::ManageFolders => self.open_folder_modal(),
+            UiHit::OpenConversationMessage(id) => {
+                if !self.multi_selected.is_empty() {
+                    self.clear_multi_selection();
+                }
+                self.select_message_by_id(id);
+            }
             UiHit::OpenOutbox => {
                 self.outbox = self.store.outbox_list().unwrap_or_default();
                 self.outbox_open = true;
@@ -3033,6 +3063,7 @@ impl MailApp {
                 undo_label: self.undo.as_ref().map(|u| u.label.as_str()),
                 outbox: &self.outbox,
                 outbox_open: self.outbox_open,
+                conversation: &self.conversation,
                 events: &self.events,
                 selected_event_id: self.selected_event_id.as_deref(),
                 cal_year: self.cal_year,
@@ -4248,6 +4279,9 @@ fn main() {
         outbox: Vec::new(),
         outbox_open: false,
         next_outbox_flush: Instant::now() + OUTBOX_RETRY_INTERVAL,
+        conversation: Vec::new(),
+        conversation_for: None,
+        store_revision: 0,
         event_modal: NewEventModalState::new(),
         contact_modal: NewContactModalState::new(),
         focus: FocusTarget::None,
@@ -4337,6 +4371,7 @@ fn main() {
         }
 
         app.update_title();
+        app.ensure_conversation();
         if app.dirty && app.can_draw_now() {
             app.draw(&qh);
         }

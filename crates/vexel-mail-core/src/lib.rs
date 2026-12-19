@@ -22,7 +22,7 @@ pub use graph_auth::{
 pub use graph_backend::{fetch_profile, GraphBackend, GraphProfile};
 pub use imap_backend::ImapBackend;
 pub use mime::{html_to_reader_text, parse_rfc822, ParsedAttachment, ParsedMail};
-pub use model::{is_transient_send_error, outbox_backoff};
+pub use model::{conversation_subject, is_transient_send_error, outbox_backoff};
 pub use model::{
     parse_mailto_uri, Account, Attachment, CalendarEvent, Contact, ContactSource,
     EventResponseStatus, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,

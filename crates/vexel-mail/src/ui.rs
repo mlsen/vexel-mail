@@ -198,6 +198,8 @@ pub enum UiHit {
     FolderRenameStart(String),
     FolderDelete(String),
     OpenOutbox,
+    /// Open another mail of the conversation shown under the current one.
+    OpenConversationMessage(String),
     OutboxClose,
     OutboxSendNow,
     OutboxEdit(String),
@@ -1047,6 +1049,8 @@ pub struct MailRenderInput<'a> {
     /// Mails waiting to be sent (no connection); the dialog lists them when `outbox_open`.
     pub outbox: &'a [OutboxItem],
     pub outbox_open: bool,
+    /// Other mails of the open mail's conversation (oldest first).
+    pub conversation: &'a [Message],
     pub events: &'a [CalendarEvent],
     pub selected_event_id: Option<&'a str>,
     pub cal_year: i32,
@@ -2367,7 +2371,14 @@ impl MailRenderer {
                 }
 
                 let layout = self.reader_cache.as_ref().expect("reader_cache populated");
-                let total_h = layout.total_h;
+                let conv_row_h = 38.0 * s;
+                let conv_y = layout.total_h;
+                let conv_h = if input.conversation.is_empty() {
+                    0.0
+                } else {
+                    34.0 * s + input.conversation.len() as f32 * conv_row_h + 10.0 * s
+                };
+                let total_h = layout.total_h + conv_h;
                 self.reader_max_scroll = (total_h - content_h_avail).max(0.0);
                 let r_scroll = input.reader_scroll.clamp(0.0, self.reader_max_scroll);
 
@@ -2732,6 +2743,103 @@ impl MailRenderer {
                             }
                         }
                         ax += aw + 8.0 * s;
+                    }
+                }
+
+                // Conversation: the other mails of this thread, oldest first.
+                if !input.conversation.is_empty() {
+                    let mut cy = content_y0 + conv_y - r_scroll;
+                    canvas.fill_rect(rx, cy, body_max_w as f32, 1.0, c_border_soft);
+                    cy += 8.0 * s;
+                    if cy + 22.0 * s > content_y0 && cy < clip_bottom {
+                        text.draw_text(
+                            canvas,
+                            &format!("KONVERSATION · {} weitere", input.conversation.len()),
+                            rx as i32,
+                            cy as i32,
+                            body_max_w,
+                            (20.0 * s) as i32,
+                            TextStyle {
+                                font_family: ui_font,
+                                size: 10.0 * s,
+                                bold: true,
+                                color: c_text_muted,
+                                ..TextStyle::default()
+                            },
+                        );
+                    }
+                    cy += 26.0 * s;
+                    for other in input.conversation {
+                        if cy > clip_bottom {
+                            break;
+                        }
+                        let r = UiRect::new(rx, cy, body_max_w as f32, conv_row_h - 4.0 * s);
+                        if r.y + r.h > content_y0 {
+                            let hov = r.contains(mx, my);
+                            canvas.fill_rounded_rect(
+                                r.x,
+                                r.y,
+                                r.w,
+                                r.h,
+                                5.0 * s,
+                                if hov { c_hover } else { c_surface },
+                            );
+                            let own = other.folder_role == FolderRole::Sent;
+                            let who = if own {
+                                format!("Du → {}", other.recipients.join(", "))
+                            } else {
+                                other.sender_name.clone()
+                            };
+                            let when = other.formatted_time();
+                            let when_w = 70.0 * s;
+                            text.draw_text_ellipsized(
+                                canvas,
+                                &who,
+                                (r.x + 10.0 * s) as i32,
+                                (r.y + 2.0 * s) as i32,
+                                (r.w * 0.45) as i32,
+                                (16.0 * s) as i32,
+                                TextStyle {
+                                    font_family: ui_font,
+                                    size: 11.4 * s,
+                                    bold: other.unread,
+                                    color: if own { c_accent } else { c_text },
+                                    ..TextStyle::default()
+                                },
+                            );
+                            text.draw_text(
+                                canvas,
+                                &when,
+                                (r.x + r.w - when_w - 8.0 * s) as i32,
+                                (r.y + 2.0 * s) as i32,
+                                when_w as i32,
+                                (16.0 * s) as i32,
+                                TextStyle {
+                                    font_family: ui_font,
+                                    size: 10.4 * s,
+                                    color: c_text_muted,
+                                    align: TextAlign::Right,
+                                    ..TextStyle::default()
+                                },
+                            );
+                            text.draw_text_ellipsized(
+                                canvas,
+                                &other.snippet,
+                                (r.x + 10.0 * s) as i32,
+                                (r.y + 17.0 * s) as i32,
+                                (r.w - 20.0 * s) as i32,
+                                (16.0 * s) as i32,
+                                TextStyle {
+                                    font_family: ui_font,
+                                    size: 10.6 * s,
+                                    color: c_text_sec,
+                                    ..TextStyle::default()
+                                },
+                            );
+                            self.hits
+                                .push((r, UiHit::OpenConversationMessage(other.id.clone())));
+                        }
+                        cy += conv_row_h;
                     }
                 }
 
@@ -5671,6 +5779,7 @@ mod tests {
             undo_label: None,
             outbox: &[],
             outbox_open: false,
+            conversation: &[],
             events: &events,
             selected_event_id: events.first().map(|e| e.id.as_str()),
             cal_year: 2026,

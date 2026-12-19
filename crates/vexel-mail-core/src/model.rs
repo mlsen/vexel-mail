@@ -281,6 +281,34 @@ fn has_prefix_ci(subject: &str, prefixes: &[&str]) -> bool {
     })
 }
 
+/// Subject without reply/forward prefixes ("AW: WG: Re[2]: Angebot" → "angebot"), lowercased:
+/// mails with the same one belong to the same conversation.
+pub fn conversation_subject(subject: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let prefix_len = ["re", "aw", "antw", "sv", "fwd", "fw", "wg", "tr"]
+            .iter()
+            .find_map(|p| {
+                let rest = lower.strip_prefix(p)?;
+                // "Re:", "Re[2]:", "Re(3):"
+                let rest_trim = rest
+                    .strip_prefix(|c| c == '[' || c == '(')
+                    .map(|r| r.trim_start_matches(|c: char| c.is_ascii_digit()))
+                    .and_then(|r| r.strip_prefix(|c| c == ']' || c == ')'))
+                    .unwrap_or(rest);
+                rest_trim
+                    .strip_prefix(':')
+                    .map(|after| lower.len() - after.len())
+            });
+        match prefix_len {
+            Some(n) => s = s[n..].trim_start(),
+            None => break,
+        }
+    }
+    s.to_lowercase()
+}
+
 /// Subject for a reply: no "Re: AW: Re:" chains; German/Nordic clients use AW:/SV:.
 pub fn reply_subject(subject: &str) -> String {
     if has_prefix_ci(subject, &["re:", "aw:", "antw:", "sv:"]) {
@@ -747,6 +775,17 @@ mod subject_tests {
         assert!(!ev.covers_day(d(22)), "exclusive end at midnight");
         ev.end_at = ev.start_at;
         assert_eq!(ev.day_span(), (d(20), d(20)));
+    }
+
+    #[test]
+    fn conversation_subjects_drop_prefixes() {
+        assert_eq!(
+            conversation_subject("AW: WG: Re[2]: Angebot Q1"),
+            "angebot q1"
+        );
+        assert_eq!(conversation_subject("Re: re: Fwd: Ärger"), "ärger");
+        assert_eq!(conversation_subject("Review: Plan"), "review: plan");
+        assert_eq!(conversation_subject("  Angebot "), "angebot");
     }
 
     #[test]

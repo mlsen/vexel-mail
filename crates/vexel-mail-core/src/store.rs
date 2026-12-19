@@ -335,6 +335,73 @@ impl MailStore {
         Ok(())
     }
 
+    /// The other mails of `message_id`'s conversation (oldest first, at most `limit`, the most
+    /// recent ones): linked by Message-ID/References, else by the same subject without
+    /// Re:/AW:/WG: prefixes in the same account within 90 days. Trash and junk are left out.
+    pub fn conversation_of(&self, message_id: &str, limit: usize) -> Result<Vec<Message>> {
+        let Some(msg) = self.get_message(message_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut ids: HashSet<String> = HashSet::new();
+
+        if let Some((own, refs)) = self.thread_headers(message_id)? {
+            let mut known: Vec<String> = refs.split_whitespace().map(str::to_string).collect();
+            if !own.is_empty() {
+                known.push(own.clone());
+            }
+            let root = known.first().cloned().unwrap_or_default();
+            if !root.is_empty() {
+                let placeholders = vec!["?"; known.len()].join(",");
+                let sql = format!(
+                    "SELECT message_id FROM message_thread_headers
+                     WHERE rfc_message_id IN ({placeholders}) OR refs LIKE ?"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let like = format!("%{root}%");
+                let mut args: Vec<&dyn rusqlite::ToSql> =
+                    known.iter().map(|k| k as &dyn rusqlite::ToSql).collect();
+                args.push(&like);
+                let rows = stmt.query_map(args.as_slice(), |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    ids.insert(r?);
+                }
+            }
+        }
+
+        let core = crate::model::conversation_subject(&msg.subject);
+        if core.chars().count() >= 4 && core != "(kein betreff)" {
+            let from = (msg.received_at - chrono::Duration::days(90)).to_rfc3339();
+            let to = (msg.received_at + chrono::Duration::days(90)).to_rfc3339();
+            let mut stmt = self.conn.prepare(
+                "SELECT id, subject FROM messages
+                 WHERE account_id = ?1 AND subject LIKE ?2 AND received_at BETWEEN ?3 AND ?4
+                 LIMIT 300",
+            )?;
+            let like = format!("%{}%", core.replace(['%', '_'], ""));
+            let rows = stmt.query_map(params![msg.account_id, like, from, to], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (id, subject) = r?;
+                if crate::model::conversation_subject(&subject) == core {
+                    ids.insert(id);
+                }
+            }
+        }
+
+        ids.remove(message_id);
+        let mut out: Vec<Message> = ids
+            .into_iter()
+            .filter_map(|id| self.get_message(&id).ok().flatten())
+            .filter(|m| !matches!(m.folder_role, FolderRole::Trash | FolderRole::Spam))
+            .collect();
+        out.sort_by_key(|m| m.received_at);
+        if out.len() > limit {
+            out.drain(..out.len() - limit);
+        }
+        Ok(out)
+    }
+
     /// `(Message-ID, References)` of a stored mail, if known.
     pub fn thread_headers(&self, message_id: &str) -> Result<Option<(String, String)>> {
         Ok(self
@@ -2029,6 +2096,56 @@ mod tests {
             store.folder_status_key(&inboxes[0].id).unwrap().as_deref(),
             Some("3:17")
         );
+    }
+
+    #[test]
+    fn conversation_links_replies_by_subject_and_headers() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+        let (orig, _) = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+            .unwrap()
+            .into_iter()
+            .find(|(m, _)| {
+                crate::model::conversation_subject(&m.subject)
+                    .chars()
+                    .count()
+                    >= 4
+            })
+            .unwrap();
+        assert!(store.conversation_of(&orig.id, 30).unwrap().is_empty());
+
+        // Our reply lands in "Gesendet" with "AW:" in front.
+        let reply = OutgoingDraft {
+            account_id: orig.account_id.clone(),
+            to: vec![orig.sender_email.clone()],
+            subject: format!("AW: {}", orig.subject),
+            body_text: "Danke!".into(),
+            in_reply_to: Some(orig.id.clone()),
+            ..Default::default()
+        };
+        store.record_sent_draft(&reply).unwrap();
+        let conv = store.conversation_of(&orig.id, 30).unwrap();
+        assert_eq!(conv.len(), 1);
+        assert_eq!(conv[0].folder_role, FolderRole::Sent);
+        let back = store.conversation_of(&conv[0].id, 30).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].id, orig.id);
+
+        // Header link even with a changed subject.
+        store.set_thread_headers(&orig.id, "root@x.de", "").unwrap();
+        let other = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+            .unwrap()
+            .into_iter()
+            .find(|(m, _)| m.id != orig.id)
+            .unwrap()
+            .0;
+        store
+            .set_thread_headers(&other.id, "child@x.de", "root@x.de")
+            .unwrap();
+        let conv = store.conversation_of(&orig.id, 30).unwrap();
+        assert!(conv.iter().any(|m| m.id == other.id));
     }
 
     #[test]
