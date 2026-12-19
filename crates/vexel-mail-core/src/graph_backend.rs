@@ -642,7 +642,10 @@ impl GraphBackend {
         self.store_graph_message(store, attachments_dir, dest, moved)
     }
 
-    pub fn send_mail(&self, draft: &OutgoingDraft) -> Result<()> {
+    /// Sends `draft`. With `reply_to_remote` (the Graph id of the mail being answered) the
+    /// mail goes out via `createReply`, so Exchange sets In-Reply-To/References and keeps the
+    /// conversation together; if the original is gone, it falls back to a plain `sendMail`.
+    pub fn send_mail(&self, draft: &OutgoingDraft, reply_to_remote: Option<&str>) -> Result<()> {
         if draft.to.is_empty() {
             return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
         }
@@ -692,6 +695,18 @@ impl GraphBackend {
             "toRecipients": to_recipients,
             "ccRecipients": cc_recipients
         });
+        if let Some(remote_id) = reply_to_remote.filter(|id| !id.is_empty()) {
+            match self.send_as_reply(remote_id, &msg_obj, &graph_attachments) {
+                Ok(()) => {
+                    info!(account = %self.cfg.id, to = ?draft.to, "Exchange 365 reply sent");
+                    return Ok(());
+                }
+                Err(ReplyError::NoDraft(err)) => {
+                    warn!(%err, "createReply failed, sending as new mail");
+                }
+                Err(ReplyError::Failed(err)) => return Err(err),
+            }
+        }
         if !graph_attachments.is_empty() {
             msg_obj["attachments"] = serde_json::Value::Array(graph_attachments);
         }
@@ -705,6 +720,41 @@ impl GraphBackend {
         graph_post_json(&url, &self.access_token, &payload)?;
         info!(account = %self.cfg.id, to = ?draft.to, attachments = draft.attachments.len(), "Exchange 365 Graph mail sent");
         Ok(())
+    }
+
+    fn send_as_reply(
+        &self,
+        remote_id: &str,
+        msg_obj: &serde_json::Value,
+        attachments: &[serde_json::Value],
+    ) -> std::result::Result<(), ReplyError> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        let token = &self.access_token;
+        let created: Created = graph_post_json_returning(
+            &format!("{GRAPH_BASE}/me/messages/{remote_id}/createReply"),
+            token,
+            &json!({ "message": msg_obj }),
+        )
+        .map_err(ReplyError::NoDraft)?;
+        let draft_url = format!("{GRAPH_BASE}/me/messages/{}", created.id);
+        let res = (|| {
+            for att in attachments {
+                graph_post_json(&format!("{draft_url}/attachments"), token, att)?;
+            }
+            graph_post_json(
+                &format!("{draft_url}/send"),
+                token,
+                &serde_json::Value::Null,
+            )
+        })();
+        if res.is_err() {
+            // Don't leave a half-built reply in the user's Drafts folder.
+            let _ = graph_request("DELETE", &draft_url, token, None, false);
+        }
+        res.map_err(ReplyError::Failed)
     }
 
     // -----------------------------------------------------------------------
@@ -1036,6 +1086,13 @@ const GRAPH_MAX_RETRY_WAIT_SECS: u64 = 30;
 
 /// Sends one Graph request, retrying on throttling (429) and transient 503/504 responses with
 /// the server's `Retry-After` (bounded), as Microsoft asks clients to do.
+enum ReplyError {
+    /// The reply draft could not be created (original deleted/moved): nothing was sent.
+    NoDraft(CoreError),
+    /// The draft existed but sending failed.
+    Failed(CoreError),
+}
+
 fn graph_request(
     method: &str,
     url: &str,
@@ -1058,6 +1115,9 @@ fn graph_request(
             req = req.set("Prefer", "outlook.timezone=\"UTC\"");
         }
         let resp = match body {
+            // Actions without a body (`/send`) still need `Content-Length: 0` or Graph
+            // answers 411.
+            Some(serde_json::Value::Null) => req.send_string(""),
             Some(b) => req.set("Content-Type", "application/json").send_json(b),
             None => req.call(),
         };

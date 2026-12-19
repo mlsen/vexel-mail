@@ -607,10 +607,16 @@ fn run_worker_loop(
                             "Sende via Exchange 365 ({})...",
                             acc.email
                         )));
+                        let reply_to = draft
+                            .in_reply_to
+                            .as_deref()
+                            .and_then(|id| store.get_message(id).ok().flatten())
+                            .filter(|m| m.account_id == acc.id && !is_local_only_uid(&m.remote_uid))
+                            .map(|m| m.remote_uid);
                         (
-                            // Graph stores the copy itself (saveToSentItems).
+                            // Graph stores the copy itself (saveToSentItems / reply send).
                             GraphBackend::from_config(&acc, &secrets)
-                                .and_then(|b| b.send_mail(&draft))
+                                .and_then(|b| b.send_mail(&draft, reply_to.as_deref()))
                                 .map(|()| true),
                             "M365-Versandfehler",
                         )
