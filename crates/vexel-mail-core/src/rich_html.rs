@@ -4,7 +4,7 @@
 //! into clean, lightweight `RichBlock` elements while stripping `<style>`, `<script>`,
 //! hidden preheader spam (`display:none`), and zero-width padding characters.
 
-use crate::i18n::{format_date, format_time, t};
+use crate::i18n::{format_time, t};
 use crate::mime::{decode_numeric_entity, find_entity_end};
 use crate::model::{EventResponseStatus, MeetingInvite};
 
@@ -1695,8 +1695,8 @@ fn parse_ics_datetime(
 type IcsWhen = Option<(chrono::NaiveDate, Option<chrono::NaiveTime>)>;
 
 fn format_ics_when(start: IcsWhen, end: IcsWhen) -> String {
-    use chrono::{Datelike, Timelike};
-    let d = |date: chrono::NaiveDate| format_date(date.year(), date.month(), date.day());
+    use chrono::Timelike;
+    let d = crate::model::format_display_date;
     let tm = |time: chrono::NaiveTime| format_time(time.hour(), time.minute());
     match (start, end) {
         (Some((d1, Some(t1))), Some((d2, Some(t2)))) if d1 == d2 => {

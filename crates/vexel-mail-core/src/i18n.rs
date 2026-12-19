@@ -192,6 +192,9 @@ mod tests {
             assert!(missing.is_empty(), "{code} lacks {missing:?}");
             assert!(extra.is_empty(), "{code} has keys English lacks: {extra:?}");
             for (key, text) in cat {
+                if key.contains(".date.pattern.") {
+                    continue; // a date pattern picks the parts its language writes
+                }
                 assert_eq!(
                     placeholders(text),
                     placeholders(&en[key]),

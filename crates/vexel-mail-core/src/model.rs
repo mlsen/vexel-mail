@@ -1,7 +1,7 @@
 use chrono::{DateTime, Datelike, Local, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::i18n::{current_locale, format_date, format_time, t, tf, weekday_short};
+use crate::i18n::{current_locale, format_time, t, tf};
 
 /// `t` for the few APIs that hand out `&'static str`: each text is allocated once per
 /// language and kept for the rest of the run (a handful of short labels).
@@ -38,6 +38,35 @@ pub(crate) fn format_day_month_short_year(date: chrono::NaiveDate) -> String {
             ("year", &format!("{:02}", date.year().rem_euclid(100))),
         ],
     )
+}
+
+/// A full date as the language shows it in text: `19.12.2026`, `Dec 19, 2026`. (Text fields
+/// that are read back use `i18n::format_date`, which the parsers understand.)
+pub(crate) fn format_display_date(date: chrono::NaiveDate) -> String {
+    tf(
+        "mail.core.date.pattern.display",
+        &[
+            ("dd", &format!("{:02}", date.day())),
+            ("mm", &format!("{:02}", date.month())),
+            ("d", &date.day().to_string()),
+            ("yyyy", &date.year().to_string()),
+            ("mon", &crate::i18n::month_short(date.month())),
+        ],
+    )
+}
+
+/// Weekday as written in front of a date: `Sa` / `Sat` (the desktop's short names are two
+/// letters, made for calendar grids).
+pub(crate) fn weekday_abbr(date: chrono::NaiveDate) -> String {
+    t(match date.weekday() {
+        chrono::Weekday::Mon => "mail.core.date.weekday.mon",
+        chrono::Weekday::Tue => "mail.core.date.weekday.tue",
+        chrono::Weekday::Wed => "mail.core.date.weekday.wed",
+        chrono::Weekday::Thu => "mail.core.date.weekday.thu",
+        chrono::Weekday::Fri => "mail.core.date.weekday.fri",
+        chrono::Weekday::Sat => "mail.core.date.weekday.sat",
+        chrono::Weekday::Sun => "mail.core.date.weekday.sun",
+    })
 }
 
 /// Time of day of `dt` in the language's clock.
@@ -507,8 +536,7 @@ impl Message {
         } else if today.signed_duration_since(d).num_days() == 1 {
             tf("mail.core.date.yesterday_at", &[("time", &time)])
         } else if d.year() == today.year() {
-            let wd = weekday_short(d.weekday().num_days_from_monday());
-            format!("{wd} {} {time}", format_day_month(d))
+            format!("{} {} {time}", weekday_abbr(d), format_day_month(d))
         } else {
             format!("{} {time}", format_day_month_short_year(d))
         }
@@ -517,7 +545,7 @@ impl Message {
     /// Full local date and time, e.g. "18.12.2026 um 09:41" for "Am … schrieb …".
     pub fn formatted_datetime(&self) -> String {
         let local = self.received_at.with_timezone(&Local);
-        let date = format_date(local.year(), local.month(), local.day());
+        let date = format_display_date(local.date_naive());
         tf(
             "mail.core.date.date_at_time",
             &[("date", &date), ("time", &format_clock(&local))],
@@ -843,8 +871,8 @@ impl CalendarEvent {
         let today = Local::now().date_naive();
         let d = local.date_naive();
         let diff = d.signed_duration_since(today).num_days();
-        let wday = weekday_short(d.weekday().num_days_from_monday());
-        let date_s = format_date(d.year(), d.month(), d.day());
+        let wday = weekday_abbr(d);
+        let date_s = format_display_date(d);
         let args = [("weekday", wday.as_str()), ("date", date_s.as_str())];
         match diff {
             0 => tf("mail.core.date.today_header", &args),

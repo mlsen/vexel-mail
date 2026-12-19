@@ -27,6 +27,20 @@ day_header = "{weekday}, {date}"
 all_day = "Ganztägig"
 all_day_until = "Ganztägig bis {date}"
 
+# Wie ein volles Datum im Text steht. Teile: {dd} {mm} (zweistellig), {d}, {yyyy}, {mon} (kurzer Monatsname).
+[mail.core.date.pattern]
+display = "{dd}.{mm}.{yyyy}"
+
+# Wochentag vor einem Datum.
+[mail.core.date.weekday]
+mon = "Mo"
+tue = "Di"
+wed = "Mi"
+thu = "Do"
+fri = "Fr"
+sat = "Sa"
+sun = "So"
+
 # Prefixes we put in front of the subject of a reply or forward.
 [mail.core.subject]
 reply_prefix = "Re:"
