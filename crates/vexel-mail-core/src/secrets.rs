@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{write_atomic, AppConfig};
 use crate::error::{CoreError, Result};
+use crate::i18n::tf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretStorageKind {
@@ -101,8 +102,9 @@ impl CredentialStore {
             }
         }
 
-        Err(CoreError::Backend(format!(
-            "Kein Passwort für Konto '{account_id}' gefunden (setze {env_key}, password_cmd, secret-tool oder speichere es via `vexel-mail account add`)"
+        Err(CoreError::Backend(tf(
+            "mail.core.secrets.no_password",
+            &[("account", account_id), ("env", &env_key)],
         )))
     }
 
@@ -120,9 +122,12 @@ impl CredentialStore {
             let raw = fs::read_to_string(&self.fallback_path)?;
             // A corrupt file must not be treated as empty: that would wipe all other secrets.
             toml::from_str(&raw).map_err(|e| {
-                CoreError::Backend(format!(
-                    "{} ist beschädigt ({e}) und wird nicht überschrieben",
-                    self.fallback_path.display()
+                CoreError::Backend(tf(
+                    "mail.core.secrets.file_corrupt",
+                    &[
+                        ("path", &self.fallback_path.display().to_string()),
+                        ("err", &e.to_string()),
+                    ],
                 ))
             })?
         } else {

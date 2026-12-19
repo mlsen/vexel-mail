@@ -372,7 +372,7 @@ impl MailStore {
         }
 
         let core = crate::model::conversation_subject(&msg.subject);
-        if core.chars().count() >= 4 && core != "(kein betreff)" {
+        if core.chars().count() >= 4 && !crate::model::is_no_subject_label(&core) {
             let from = (msg.received_at - chrono::Duration::days(90)).to_rfc3339();
             let to = (msg.received_at + chrono::Duration::days(90)).to_rfc3339();
             let mut stmt = self.conn.prepare(
@@ -1881,7 +1881,7 @@ impl MailStore {
                 phone: String::new(),
                 company: String::new(),
                 job_title: String::new(),
-                notes: "Automatisch aus E-Mails erkannt".into(),
+                notes: crate::i18n::t("mail.core.contact_harvested_note"),
                 source: ContactSource::Harvested,
             })?;
             added += 1;
@@ -1938,8 +1938,8 @@ impl MailStore {
                         filename: p
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .unwrap_or("anhang")
-                            .to_string(),
+                            .map(String::from)
+                            .unwrap_or_else(|| crate::i18n::t("mail.core.attachment_name")),
                         mime_type: "application/octet-stream".into(),
                         size_bytes: fs::metadata(p).map(|m| m.len()).unwrap_or(0),
                         local_path: Some(path.clone()),
@@ -1970,7 +1970,7 @@ impl MailStore {
             sender_email: account.email,
             recipients: draft.to.clone(),
             subject: if draft.subject.trim().is_empty() {
-                "(Kein Betreff)".into()
+                crate::model::no_subject_label()
             } else {
                 draft.subject.trim().to_string()
             },

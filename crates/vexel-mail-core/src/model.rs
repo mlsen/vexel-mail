@@ -1,7 +1,63 @@
 use chrono::{DateTime, Datelike, Local, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::i18n::{t, tf};
+use crate::i18n::{current_locale, format_date, format_time, t, tf, weekday_short};
+
+/// `t` for the few APIs that hand out `&'static str`: each text is allocated once per
+/// language and kept for the rest of the run (a handful of short labels).
+pub(crate) fn t_static(key: &'static str) -> &'static str {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    type Cache = BTreeMap<(String, &'static str), &'static str>;
+    static CACHE: Mutex<Cache> = Mutex::new(BTreeMap::new());
+    let locale = current_locale();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry((locale, key))
+        .or_insert_with(|| Box::leak(t(key).into_boxed_str()))
+}
+
+/// `dd.mm.` as the language writes a day of the year (`12/17` in English).
+pub(crate) fn format_day_month(date: chrono::NaiveDate) -> String {
+    tf(
+        "mail.core.date.day_month",
+        &[
+            ("day", &format!("{:02}", date.day())),
+            ("month", &format!("{:02}", date.month())),
+        ],
+    )
+}
+
+/// `dd.mm.yy`: a date with a two-digit year, where room is short (`12/17/25` in English).
+pub(crate) fn format_day_month_short_year(date: chrono::NaiveDate) -> String {
+    tf(
+        "mail.core.date.day_month_short_year",
+        &[
+            ("day", &format!("{:02}", date.day())),
+            ("month", &format!("{:02}", date.month())),
+            ("year", &format!("{:02}", date.year().rem_euclid(100))),
+        ],
+    )
+}
+
+/// Time of day of `dt` in the language's clock.
+pub(crate) fn format_clock<T: chrono::Timelike>(dt: &T) -> String {
+    format_time(dt.hour(), dt.minute())
+}
+
+/// Placeholder subject for a mail without one, e.g. "(Kein Betreff)".
+pub fn no_subject_label() -> String {
+    t("mail.core.no_subject")
+}
+
+/// Whether `subject` is the placeholder of a mail without subject, in any language the app
+/// has written it in (it is stored with the mail).
+pub fn is_no_subject_label(subject: &str) -> bool {
+    let s = subject.trim();
+    s.eq_ignore_ascii_case("(Kein Betreff)")
+        || s.eq_ignore_ascii_case("(No subject)")
+        || s.to_lowercase() == no_subject_label().to_lowercase()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,14 +242,21 @@ impl EventResponseStatus {
         }
     }
 
+    /// The response as the calendar shows it, in the user's language.
+    pub fn label(self) -> String {
+        self.label_de().to_string()
+    }
+
+    /// Like [`Self::label`] (kept for existing callers; despite the name in the user's
+    /// language).
     pub fn label_de(self) -> &'static str {
-        match self {
-            Self::None => "Offen",
-            Self::Accepted => "Zugesagt",
-            Self::Tentative => "Vorbehalt",
-            Self::Declined => "Abgelehnt",
-            Self::Organizer => "Organisator",
-        }
+        t_static(match self {
+            Self::None => "mail.core.response.none",
+            Self::Accepted => "mail.core.response.accepted",
+            Self::Tentative => "mail.core.response.tentative",
+            Self::Declined => "mail.core.response.declined",
+            Self::Organizer => "mail.core.response.organizer",
+        })
     }
 }
 
@@ -293,18 +356,27 @@ pub struct CryptoInfo {
 }
 
 impl CryptoInfo {
-    /// One-line German summary for the reader, e.g. "🔒 Verschlüsselt · ✔ Signiert von …".
+    /// One-line summary for the reader in the user's language, e.g.
+    /// "🔒 Verschlüsselt · ✔ Signiert von …".
+    pub fn summary(&self, sender_email: &str) -> String {
+        self.summary_de(sender_email)
+    }
+
+    /// Like [`Self::summary`] (kept for existing callers; despite the name in the user's
+    /// language).
     pub fn summary_de(&self, sender_email: &str) -> String {
+        let kind = self.kind.label();
         let mut parts = Vec::new();
         if self.encrypted {
-            parts.push(format!("🔒 Verschlüsselt ({})", self.kind.label()));
+            parts.push(tf("mail.core.crypto.encrypted", &[("kind", kind)]));
         }
         if let Some(sig) = &self.signature {
             let who = if sig.signer.trim().is_empty() {
                 String::new()
             } else {
-                format!(" von {}", sig.signer.trim())
+                tf("mail.core.crypto.by", &[("signer", sig.signer.trim())])
             };
+            let who = who.as_str();
             let mismatch = !sender_email.is_empty()
                 && !sig.signer.is_empty()
                 && !sig
@@ -312,27 +384,26 @@ impl CryptoInfo {
                     .to_ascii_lowercase()
                     .contains(&sender_email.to_ascii_lowercase());
             parts.push(match sig.status {
-                SignatureStatus::Valid if !mismatch => format!("✔ Signiert{who}"),
+                SignatureStatus::Valid if !mismatch => {
+                    tf("mail.core.crypto.signed", &[("who", who)])
+                }
                 SignatureStatus::Valid | SignatureStatus::ValidUntrusted if mismatch => {
-                    format!("⚠ Signiert{who} – nicht vom Absender")
+                    tf("mail.core.crypto.signed_not_sender", &[("who", who)])
                 }
                 SignatureStatus::Valid | SignatureStatus::ValidUntrusted => {
-                    format!("✔ Signiert{who} (Schlüssel nicht beglaubigt)")
+                    tf("mail.core.crypto.signed_untrusted", &[("who", who)])
                 }
-                SignatureStatus::Invalid => "✖ Signatur ungültig – Inhalt verändert".into(),
+                SignatureStatus::Invalid => t("mail.core.crypto.signature_invalid"),
                 SignatureStatus::UnknownKey => {
-                    format!("Signiert ({}), Schlüssel unbekannt", self.kind.label())
+                    tf("mail.core.crypto.signed_unknown_key", &[("kind", kind)])
                 }
                 SignatureStatus::Unchecked => {
-                    format!("Signiert ({}), nicht geprüft", self.kind.label())
+                    tf("mail.core.crypto.signed_unchecked", &[("kind", kind)])
                 }
             });
         }
         if parts.is_empty() && self.wrapped {
-            parts.push(format!(
-                "Signiert ({}), Inhalt eingepackt",
-                self.kind.label()
-            ));
+            parts.push(tf("mail.core.crypto.signed_wrapped", &[("kind", kind)]));
         }
         parts.join(" · ")
     }
@@ -375,8 +446,11 @@ impl Message {
             _ => first,
         };
         match self.recipients.len() {
-            1 => format!("An: {first}"),
-            n => format!("An: {first} +{}", n - 1),
+            1 => tf("mail.core.list.to", &[("name", first)]),
+            n => tf(
+                "mail.core.list.to_more",
+                &[("name", first), ("more", &(n - 1).to_string())],
+            ),
         }
     }
 
@@ -410,14 +484,14 @@ impl Message {
         let today = Local::now().date_naive();
         let d = local.date_naive();
         if d == today {
-            local.format("%H:%M").to_string()
+            format_clock(&local)
         } else if today.signed_duration_since(d).num_days() == 1 {
-            "Gestern".to_string()
+            t("mail.core.date.yesterday")
         } else if d.year() == today.year() {
-            local.format("%d.%m.").to_string()
+            format_day_month(d)
         } else {
             // "03.01." for a mail from last January would read as this January.
-            local.format("%d.%m.%y").to_string()
+            format_day_month_short_year(d)
         }
     }
 
@@ -427,26 +501,27 @@ impl Message {
         let local = self.received_at.with_timezone(&Local);
         let today = Local::now().date_naive();
         let d = local.date_naive();
-        let time = local.format("%H:%M");
+        let time = format_clock(&local);
         if d == today {
-            format!("Heute {time}")
+            tf("mail.core.date.today_at", &[("time", &time)])
         } else if today.signed_duration_since(d).num_days() == 1 {
-            format!("Gestern {time}")
+            tf("mail.core.date.yesterday_at", &[("time", &time)])
         } else if d.year() == today.year() {
-            const DAYS: [&str; 7] = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
-            let wd = DAYS[d.weekday().num_days_from_monday() as usize];
-            format!("{wd} {} {time}", local.format("%d.%m."))
+            let wd = weekday_short(d.weekday().num_days_from_monday());
+            format!("{wd} {} {time}", format_day_month(d))
         } else {
-            format!("{} {time}", local.format("%d.%m.%y"))
+            format!("{} {time}", format_day_month_short_year(d))
         }
     }
 
-    /// Full local date and time, e.g. for "Am 18.12.2026 um 09:41 schrieb …".
+    /// Full local date and time, e.g. "18.12.2026 um 09:41" for "Am … schrieb …".
     pub fn formatted_datetime(&self) -> String {
-        self.received_at
-            .with_timezone(&Local)
-            .format("%d.%m.%Y um %H:%M")
-            .to_string()
+        let local = self.received_at.with_timezone(&Local);
+        let date = format_date(local.year(), local.month(), local.day());
+        tf(
+            "mail.core.date.date_at_time",
+            &[("date", &date), ("time", &format_clock(&local))],
+        )
     }
 
     /// "Name <mail>" or just the address if there is no display name.
@@ -521,20 +596,24 @@ pub fn is_plausible_recipient(raw: &str) -> bool {
 }
 
 /// Subject for a reply: no "Re: AW: Re:" chains; German/Nordic clients use AW:/SV:.
+/// A new prefix is the language's (`Re:` in German and English alike).
 pub fn reply_subject(subject: &str) -> String {
-    if has_prefix_ci(subject, &["re:", "aw:", "antw:", "sv:"]) {
+    let own = t("mail.core.subject.reply_prefix");
+    if has_prefix_ci(subject, &["re:", "aw:", "antw:", "sv:", own.as_str()]) {
         subject.trim().to_string()
     } else {
-        format!("Re: {}", subject.trim())
+        format!("{own} {}", subject.trim())
     }
 }
 
-/// Subject for a forward (Outlook-DE uses "WG:", others "Fw:"/"Fwd:").
+/// Subject for a forward (Outlook-DE uses "WG:", others "Fw:"/"Fwd:"); a new prefix is the
+/// language's (`Fwd:` in German and English alike).
 pub fn forward_subject(subject: &str) -> String {
-    if has_prefix_ci(subject, &["fwd:", "fw:", "wg:"]) {
+    let own = t("mail.core.subject.forward_prefix");
+    if has_prefix_ci(subject, &["fwd:", "fw:", "wg:", own.as_str()]) {
         subject.trim().to_string()
     } else {
-        format!("Fwd: {}", subject.trim())
+        format!("{own} {}", subject.trim())
     }
 }
 
@@ -592,11 +671,11 @@ impl ExternalAudience {
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "Extern: niemand",
-            Self::ContactsOnly => "Extern: nur Kontakte",
-            Self::All => "Extern: alle Absender",
-        }
+        t_static(match self {
+            Self::None => "mail.core.auto_reply.external_none",
+            Self::ContactsOnly => "mail.core.auto_reply.external_contacts",
+            Self::All => "mail.core.auto_reply.external_all",
+        })
     }
 
     pub fn next(self) -> Self {
@@ -650,6 +729,7 @@ pub fn is_transient_send_error(error: &str) -> bool {
     if e.contains("permanent")
         || e.contains("authentication")
         || e.contains("ungültig")
+        || e.contains("invalid")
         || e.contains("gnupg")
     {
         return false;
@@ -763,21 +843,14 @@ impl CalendarEvent {
         let today = Local::now().date_naive();
         let d = local.date_naive();
         let diff = d.signed_duration_since(today).num_days();
-        let wday = match local.format("%u").to_string().as_str() {
-            "1" => "Mo",
-            "2" => "Di",
-            "3" => "Mi",
-            "4" => "Do",
-            "5" => "Fr",
-            "6" => "Sa",
-            _ => "So",
-        };
-        let date_s = local.format("%d.%m.%Y");
+        let wday = weekday_short(d.weekday().num_days_from_monday());
+        let date_s = format_date(d.year(), d.month(), d.day());
+        let args = [("weekday", wday.as_str()), ("date", date_s.as_str())];
         match diff {
-            0 => format!("Heute · {wday}, {date_s}"),
-            1 => format!("Morgen · {wday}, {date_s}"),
-            -1 => format!("Gestern · {wday}, {date_s}"),
-            _ => format!("{wday}, {date_s}"),
+            0 => tf("mail.core.date.today_header", &args),
+            1 => tf("mail.core.date.tomorrow_header", &args),
+            -1 => tf("mail.core.date.yesterday_header", &args),
+            _ => tf("mail.core.date.day_header", &args),
         }
     }
 
@@ -811,18 +884,26 @@ impl CalendarEvent {
         let (first, last) = self.day_span();
         if self.is_all_day {
             return if first == last {
-                "Ganztägig".into()
+                t("mail.core.date.all_day")
             } else {
-                format!("Ganztägig bis {}", last.format("%d.%m."))
+                tf(
+                    "mail.core.date.all_day_until",
+                    &[("date", &format_day_month(last))],
+                )
             };
         }
         let s = self.start_at.with_timezone(&Local);
         let e = self.end_at.with_timezone(&Local);
         if first == last {
-            format!("{} – {}", s.format("%H:%M"), e.format("%H:%M"))
+            format!("{} – {}", format_clock(&s), format_clock(&e))
         } else {
             // "09:00 – 11:00" for a three-day event hid the end date.
-            format!("{} – {}", s.format("%H:%M"), e.format("%d.%m. %H:%M"))
+            format!(
+                "{} – {} {}",
+                format_clock(&s),
+                format_day_month(e.date_naive()),
+                format_clock(&e)
+            )
         }
     }
 }
@@ -871,7 +952,7 @@ impl ContactSource {
     pub fn badge_label(self) -> &'static str {
         match self {
             Self::Graph => "M365",
-            Self::Local => "Lokal",
+            Self::Local => t_static("mail.core.contact_source.local"),
             Self::Harvested => "Mail",
             Self::CardDav => "CardDAV",
         }
@@ -1092,9 +1173,18 @@ mod subject_tests {
             role,
             unread_count: 0,
         };
-        assert_eq!(folder("INBOX", FolderRole::Inbox).display_name(), "Posteingang");
-        assert_eq!(folder("Sent Items", FolderRole::Sent).display_name(), "Gesendet");
-        assert_eq!(folder("Rechnungen", FolderRole::Custom).display_name(), "Rechnungen");
+        assert_eq!(
+            folder("INBOX", FolderRole::Inbox).display_name(),
+            "Posteingang"
+        );
+        assert_eq!(
+            folder("Sent Items", FolderRole::Sent).display_name(),
+            "Gesendet"
+        );
+        assert_eq!(
+            folder("Rechnungen", FolderRole::Custom).display_name(),
+            "Rechnungen"
+        );
     }
 
     #[test]

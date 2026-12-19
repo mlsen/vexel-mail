@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::error::{CoreError, Result};
+use crate::i18n::tf;
 use crate::mime::html_to_reader_text;
 use crate::model::OutgoingDraft;
 use crate::rich_html::{
@@ -47,19 +48,26 @@ pub struct HtmlSignature {
 pub fn load_html_signature(path: &str) -> Result<HtmlSignature> {
     let path = expand_home(path.trim());
     let meta = fs::metadata(&path).map_err(|e| {
-        CoreError::Backend(format!(
-            "HTML-Signatur {} nicht lesbar: {e}",
-            path.display()
+        CoreError::Backend(tf(
+            "mail.core.signature.unreadable_path",
+            &[
+                ("path", &path.display().to_string()),
+                ("err", &e.to_string()),
+            ],
         ))
     })?;
     if meta.len() > MAX_SIGNATURE_BYTES {
-        return Err(CoreError::Backend(format!(
-            "HTML-Signatur {} ist zu groß (max. 512 KB; Bilder als eigene Dateien verlinken)",
-            path.display()
+        return Err(CoreError::Backend(tf(
+            "mail.core.signature.too_large",
+            &[("path", &path.display().to_string())],
         )));
     }
-    let raw = fs::read(&path)
-        .map_err(|e| CoreError::Backend(format!("HTML-Signatur nicht lesbar: {e}")))?;
+    let raw = fs::read(&path).map_err(|e| {
+        CoreError::Backend(tf(
+            "mail.core.signature.unreadable",
+            &[("err", &e.to_string())],
+        ))
+    })?;
     let html = String::from_utf8_lossy(&raw);
     let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let fragment = resolve_image_paths(&strip_scripts(body_inner(&html)), &base);
@@ -294,24 +302,40 @@ fn embed_local_images(html: &str, lenient: bool) -> Result<(String, Vec<InlineIm
             }
         };
         let Some(mime) = image_mime(&path) else {
-            return fail(format!(
-                "'{}' ist kein unterstütztes Bild (PNG, JPEG, GIF, WebP, SVG)",
-                path.display()
+            return fail(tf(
+                "mail.core.image.unsupported",
+                &[("path", &path.display().to_string())],
             ));
         };
         match fs::metadata(&path) {
             Ok(m) if m.len() > MAX_INLINE_IMAGE_BYTES => {
-                return fail(format!(
-                    "Bild '{}' ist größer als 10 MB – bitte als Anhang senden",
-                    path.display()
+                return fail(tf(
+                    "mail.core.image.too_large",
+                    &[("path", &path.display().to_string())],
                 ))
             }
             Ok(_) => {}
-            Err(e) => return fail(format!("Bild '{}' nicht lesbar: {e}", path.display())),
+            Err(e) => {
+                return fail(tf(
+                    "mail.core.image.unreadable",
+                    &[
+                        ("path", &path.display().to_string()),
+                        ("err", &e.to_string()),
+                    ],
+                ))
+            }
         }
         let data = match fs::read(&path) {
             Ok(d) => d,
-            Err(e) => return fail(format!("Bild '{}' nicht lesbar: {e}", path.display())),
+            Err(e) => {
+                return fail(tf(
+                    "mail.core.image.unreadable",
+                    &[
+                        ("path", &path.display().to_string()),
+                        ("err", &e.to_string()),
+                    ],
+                ))
+            }
         };
         let filename = path
             .file_name()

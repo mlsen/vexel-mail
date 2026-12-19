@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
+use crate::i18n::{t, tf};
 use crate::secrets::{CredentialStore, SecretStorageKind};
 
 pub const GRAPH_SCOPES: &str =
@@ -24,7 +25,7 @@ pub(crate) fn https_agent() -> Result<&'static ureq::Agent> {
     static AGENT: OnceLock<std::result::Result<ureq::Agent, String>> = OnceLock::new();
     let res = AGENT.get_or_init(|| {
         let connector = native_tls::TlsConnector::new()
-            .map_err(|e| format!("TLS-Initialisierung fehlgeschlagen: {e}"))?;
+            .map_err(|e| tf("mail.core.auth.tls_init_failed", &[("err", &e.to_string())]))?;
         Ok(ureq::AgentBuilder::new()
             .tls_connector(Arc::new(connector))
             .timeout_connect(Duration::from_secs(15))
@@ -147,7 +148,10 @@ where
 {
     let tenant = normalize_tenant(tenant_id);
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
-        CoreError::Backend(format!("Loopback-Port konnte nicht gebunden werden: {e}"))
+        CoreError::Backend(tf(
+            "mail.core.auth.loopback_bind_failed",
+            &[("err", &e.to_string())],
+        ))
     })?;
     listener
         .set_nonblocking(true)
@@ -175,19 +179,22 @@ where
             ("prompt", "select_account"),
         ],
     )
-    .map_err(|e| CoreError::Backend(format!("Ungültige OAuth2-URL: {e}")))?;
+    .map_err(|e| {
+        CoreError::Backend(tf(
+            "mail.core.auth.invalid_oauth_url",
+            &[("err", &e.to_string())],
+        ))
+    })?;
 
     on_auth_url(auth_url.as_str());
 
     let deadline = Instant::now() + Duration::from_secs(180);
     let code = loop {
         if stop.load(Ordering::Relaxed) {
-            return Err(CoreError::Backend("OAuth2-Login abgebrochen.".into()));
+            return Err(CoreError::Backend(t("mail.core.auth.login_cancelled")));
         }
         if Instant::now() >= deadline {
-            return Err(CoreError::Backend(
-                "OAuth2-Login Timeout (keine Browser-Antwort nach 3 Minuten).".into(),
-            ));
+            return Err(CoreError::Backend(t("mail.core.auth.login_timeout")));
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -210,7 +217,11 @@ where
                 }
                 match parse_oauth_callback(path, &state) {
                     Ok(code) => {
-                        let html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>VEXEL Mail</title><style>body{font-family:Inter,system-ui,sans-serif;background:#303446;color:#c6d0f5;display:grid;place-items:center;height:100vh;margin:0}.card{background:#292c3c;border:1px solid #ca9ee6;border-radius:10px;padding:28px 34px;text-align:center}h2{color:#a6d189;margin:0 0 8px}</style></head><body><div class=\"card\"><h2>✓ VEXEL Mail verbunden</h2><p>Exchange 365 Anmeldung erfolgreich. Du kannst diesen Tab schließen.</p></div></body></html>";
+                        let html = format!(
+                            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>VEXEL Mail</title><style>body{{font-family:Inter,system-ui,sans-serif;background:#303446;color:#c6d0f5;display:grid;place-items:center;height:100vh;margin:0}}.card{{background:#292c3c;border:1px solid #ca9ee6;border-radius:10px;padding:28px 34px;text-align:center}}h2{{color:#a6d189;margin:0 0 8px}}</style></head><body><div class=\"card\"><h2>{}</h2><p>{}</p></div></body></html>",
+                            t("mail.core.auth.browser_connected_title"),
+                            t("mail.core.auth.browser_connected_text"),
+                        );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             html.len(),
@@ -228,7 +239,8 @@ where
                             .replace('>', "&gt;")
                             .replace('"', "&quot;");
                         let html = format!(
-                            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>VEXEL Mail</title></head><body style=\"font-family:sans-serif;background:#303446;color:#f28f91;padding:40px\"><h2>Anmeldung fehlgeschlagen</h2><p>{msg}</p></body></html>"
+                            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>VEXEL Mail</title></head><body style=\"font-family:sans-serif;background:#303446;color:#f28f91;padding:40px\"><h2>{title}</h2><p>{msg}</p></body></html>",
+                            title = t("mail.core.auth.browser_failed_title"),
                         );
                         let resp = format!(
                             "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -283,9 +295,12 @@ pub fn start_device_code(tenant_id: &str, client_id: &str) -> Result<DeviceCodeP
         .send_form(&[("client_id", client_id.trim()), ("scope", GRAPH_SCOPES)]);
     match resp {
         Ok(ok) => {
-            let parsed: DeviceCodeResponse = ok
-                .into_json()
-                .map_err(|e| CoreError::Backend(format!("Device-Code Antwort ungültig: {e}")))?;
+            let parsed: DeviceCodeResponse = ok.into_json().map_err(|e| {
+                CoreError::Backend(tf(
+                    "mail.core.auth.device_code_invalid_response",
+                    &[("err", &e.to_string())],
+                ))
+            })?;
             Ok(DeviceCodePrompt {
                 user_code: parsed.user_code,
                 verification_uri: parsed.verification_uri,
@@ -298,13 +313,14 @@ pub fn start_device_code(tenant_id: &str, client_id: &str) -> Result<DeviceCodeP
         Err(ureq::Error::Status(code, r)) => {
             let body = r.into_string().unwrap_or_default();
             Err(CoreError::Backend(format_oauth_error(
-                "Device-Code fehlgeschlagen",
+                &t("mail.core.auth.device_code_failed"),
                 code,
                 &body,
             )))
         }
-        Err(err) => Err(CoreError::Backend(format!(
-            "Device-Code Netzwerkfehler: {err}"
+        Err(err) => Err(CoreError::Backend(tf(
+            "mail.core.auth.device_code_network_error",
+            &[("err", &err.to_string())],
         ))),
     }
 }
@@ -323,11 +339,15 @@ pub fn poll_device_code(
 
     while Instant::now() < deadline {
         if stop.load(Ordering::Relaxed) {
-            return Err(CoreError::Backend("Device-Code Login abgebrochen.".into()));
+            return Err(CoreError::Backend(t(
+                "mail.core.auth.device_code_cancelled",
+            )));
         }
         sleep_interruptible(stop, interval);
         if stop.load(Ordering::Relaxed) {
-            return Err(CoreError::Backend("Device-Code Login abgebrochen.".into()));
+            return Err(CoreError::Backend(t(
+                "mail.core.auth.device_code_cancelled",
+            )));
         }
 
         let resp = https_agent()?.post(&url).send_form(&[
@@ -349,33 +369,32 @@ pub fn poll_device_code(
                             continue;
                         }
                         "expired_token" => {
-                            return Err(CoreError::Backend(
-                                "Device-Code abgelaufen. Bitte erneut versuchen.".into(),
-                            ));
+                            return Err(CoreError::Backend(t(
+                                "mail.core.auth.device_code_expired",
+                            )));
                         }
                         "access_denied" => {
-                            return Err(CoreError::Backend(
-                                "Anmeldung vom Benutzer abgelehnt.".into(),
-                            ));
+                            return Err(CoreError::Backend(t("mail.core.auth.login_denied")));
                         }
                         _ => {}
                     }
                 }
                 return Err(CoreError::Backend(format_oauth_error(
-                    "Token-Abruf fehlgeschlagen",
+                    &t("mail.core.auth.token_fetch_failed"),
                     code,
                     &body,
                 )));
             }
             Err(err) => {
-                return Err(CoreError::Backend(format!("OAuth2 Netzwerkfehler: {err}")));
+                return Err(CoreError::Backend(tf(
+                    "mail.core.auth.network_error",
+                    &[("err", &err.to_string())],
+                )));
             }
         }
     }
 
-    Err(CoreError::Backend(
-        "Device-Code Zeitlimit überschritten.".into(),
-    ))
+    Err(CoreError::Backend(t("mail.core.auth.device_code_timeout")))
 }
 
 /// Ensures a valid, non-expired access token for an Exchange 365 account, transparently
@@ -387,10 +406,7 @@ pub fn ensure_valid_access_token(cfg: &AccountConfig, secrets: &CredentialStore)
     }
 
     let refresh_tok = bundle.refresh_token.as_deref().ok_or_else(|| {
-        CoreError::Backend(format!(
-            "Access-Token für '{}' abgelaufen und kein Refresh-Token vorhanden — bitte neu anmelden.",
-            cfg.email
-        ))
+        CoreError::Backend(tf("mail.core.auth.token_expired", &[("email", &cfg.email)]))
     })?;
 
     let client_id = cfg
@@ -398,7 +414,9 @@ pub fn ensure_valid_access_token(cfg: &AccountConfig, secrets: &CredentialStore)
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| CoreError::Backend(format!("Keine Client-ID für '{}'", cfg.id)))?;
+        .ok_or_else(|| {
+            CoreError::Backend(tf("mail.core.auth.no_client_id", &[("account", &cfg.id)]))
+        })?;
     let tenant = normalize_tenant(cfg.effective_tenant_id());
 
     debug!(account = %cfg.id, "refreshing Microsoft Graph OAuth2 token");
@@ -423,9 +441,12 @@ fn parse_token_response(
 ) -> Result<OAuthTokenBundle> {
     match resp {
         Ok(ok) => {
-            let tok: TokenEndpointResponse = ok
-                .into_json()
-                .map_err(|e| CoreError::Backend(format!("Token-Antwort ungültig: {e}")))?;
+            let tok: TokenEndpointResponse = ok.into_json().map_err(|e| {
+                CoreError::Backend(tf(
+                    "mail.core.auth.token_invalid_response",
+                    &[("err", &e.to_string())],
+                ))
+            })?;
             Ok(OAuthTokenBundle {
                 access_token: tok.access_token,
                 refresh_token: tok.refresh_token,
@@ -435,12 +456,15 @@ fn parse_token_response(
         Err(ureq::Error::Status(code, r)) => {
             let body = r.into_string().unwrap_or_default();
             Err(CoreError::Backend(format_oauth_error(
-                "OAuth2 Token-Fehler",
+                &t("mail.core.auth.token_error"),
                 code,
                 &body,
             )))
         }
-        Err(err) => Err(CoreError::Backend(format!("OAuth2 Netzwerkfehler: {err}"))),
+        Err(err) => Err(CoreError::Backend(tf(
+            "mail.core.auth.network_error",
+            &[("err", &err.to_string())],
+        ))),
     }
 }
 
@@ -454,8 +478,12 @@ fn callback_matches_state(request_target: &str, expected_state: &str) -> bool {
 
 pub fn parse_oauth_callback(request_target: &str, expected_state: &str) -> Result<String> {
     let full = format!("http://localhost{request_target}");
-    let parsed = Url::parse(&full)
-        .map_err(|e| CoreError::Backend(format!("Ungültige Callback-URL: {e}")))?;
+    let parsed = Url::parse(&full).map_err(|e| {
+        CoreError::Backend(tf(
+            "mail.core.auth.invalid_callback_url",
+            &[("err", &e.to_string())],
+        ))
+    })?;
     let mut code: Option<String> = None;
     let mut state: Option<String> = None;
     let mut err_name: Option<String> = None;
@@ -473,17 +501,16 @@ pub fn parse_oauth_callback(request_target: &str, expected_state: &str) -> Resul
 
     if let Some(err) = err_name {
         let desc = err_desc.unwrap_or_default();
-        return Err(CoreError::Backend(format!(
-            "Microsoft OAuth2 Fehler ({err}): {desc}"
+        return Err(CoreError::Backend(tf(
+            "mail.core.auth.microsoft_error",
+            &[("code", &err), ("desc", &desc)],
         )));
     }
     if state.as_deref() != Some(expected_state) {
-        return Err(CoreError::Backend(
-            "OAuth2 State stimmt nicht überein (CSRF-Schutz).".into(),
-        ));
+        return Err(CoreError::Backend(t("mail.core.auth.state_mismatch")));
     }
     code.filter(|c| !c.is_empty())
-        .ok_or_else(|| CoreError::Backend("Kein Authorization Code im Callback erhalten.".into()))
+        .ok_or_else(|| CoreError::Backend(t("mail.core.auth.no_auth_code")))
 }
 
 fn format_oauth_error(prefix: &str, status: u16, body: &str) -> String {

@@ -4,6 +4,7 @@
 //! into clean, lightweight `RichBlock` elements while stripping `<style>`, `<script>`,
 //! hidden preheader spam (`display:none`), and zero-width padding characters.
 
+use crate::i18n::{format_date, format_time, t};
 use crate::mime::{decode_numeric_entity, find_entity_end};
 use crate::model::{EventResponseStatus, MeetingInvite};
 
@@ -711,8 +712,7 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
 
     if raw_html.len() > MAX_HTML_INPUT_BYTES || out.len() >= MAX_BLOCKS {
         out.push(RichBlock::Paragraph {
-            text: "— Nachricht gekürzt · Klicke oben auf „Browser“ für die vollständige HTML-Ansicht —"
-                .into(),
+            text: t("mail.core.reader.truncated"),
             bold: false,
         });
     }
@@ -1582,13 +1582,13 @@ pub fn parse_ics_invite(ics: &str) -> Option<MeetingInvite> {
     );
     Some(MeetingInvite {
         title: if summary.is_empty() {
-            "Termineinladung".into()
+            t("mail.core.invite.untitled")
         } else {
             summary
         },
         when_label,
         location: if location.is_empty() {
-            "Online / kein Ort".into()
+            t("mail.core.invite.no_location")
         } else {
             location
         },
@@ -1695,22 +1695,28 @@ fn parse_ics_datetime(
 type IcsWhen = Option<(chrono::NaiveDate, Option<chrono::NaiveTime>)>;
 
 fn format_ics_when(start: IcsWhen, end: IcsWhen) -> String {
-    let d = |date: chrono::NaiveDate| date.format("%d.%m.%Y").to_string();
-    let t = |time: chrono::NaiveTime| time.format("%H:%M").to_string();
+    use chrono::{Datelike, Timelike};
+    let d = |date: chrono::NaiveDate| format_date(date.year(), date.month(), date.day());
+    let tm = |time: chrono::NaiveTime| format_time(time.hour(), time.minute());
     match (start, end) {
         (Some((d1, Some(t1))), Some((d2, Some(t2)))) if d1 == d2 => {
-            format!("{} · {} – {}", d(d1), t(t1), t(t2))
+            format!("{} · {} – {}", d(d1), tm(t1), tm(t2))
         }
         (Some((d1, Some(t1))), Some((d2, Some(t2)))) => {
-            format!("{} {} – {} {}", d(d1), t(t1), d(d2), t(t2))
+            format!("{} {} – {} {}", d(d1), tm(t1), d(d2), tm(t2))
         }
-        (Some((d1, Some(t1))), _) => format!("{} · {}", d(d1), t(t1)),
+        (Some((d1, Some(t1))), _) => format!("{} · {}", d(d1), tm(t1)),
         // All-day: DTEND is exclusive.
         (Some((d1, None)), Some((d2, None))) if d2.pred_opt().is_some_and(|last| last > d1) => {
-            format!("{} – {} · Ganztägig", d(d1), d(d2.pred_opt().unwrap_or(d2)))
+            format!(
+                "{} – {} · {}",
+                d(d1),
+                d(d2.pred_opt().unwrap_or(d2)),
+                t("mail.core.date.all_day")
+            )
         }
-        (Some((d1, None)), _) => format!("{} · Ganztägig", d(d1)),
-        _ => "Termin".into(),
+        (Some((d1, None)), _) => format!("{} · {}", d(d1), t("mail.core.date.all_day")),
+        _ => t("mail.core.invite.event"),
     }
 }
 

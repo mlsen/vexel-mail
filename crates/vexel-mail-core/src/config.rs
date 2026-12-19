@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::i18n::tf;
 use crate::model::{Account, ProtocolKind};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,10 +410,15 @@ impl AppConfig {
         let path = Self::default_config_path();
         match Self::load_from(&path) {
             Ok(cfg) => Ok(cfg),
-            Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(CoreError::Backend(format!(
-                "{} konnte nicht gelesen werden ({err}) – bitte Datei prüfen, sie wird nicht überschrieben",
-                path.display()
+            Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Self::default())
+            }
+            Err(err) => Err(CoreError::Backend(tf(
+                "mail.core.config.unreadable",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("err", &err.to_string()),
+                ],
             ))),
         }
     }

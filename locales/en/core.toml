@@ -1,1 +1,184 @@
+# Texts of the core: placeholders stored with mails, file names, errors shown verbatim.
 [mail.core]
+no_subject = "(No subject)"
+unknown_sender = "Unknown"
+unreadable_message = "(Unreadable message)"
+untitled = "(Untitled)"
+no_recipient = "No recipient given"
+folder_name_missing = "Folder name missing"
+attachment_unreadable = "Could not read attachment '{path}': {err}"
+attachment_name = "attachment"
+attachment_fallback_name = "attachment.bin"
+attachment_numbered_name = "attachment-{n}.bin"
+contact_harvested_note = "Found automatically in emails"
+
+# Dates and times in the mail list, reader and calendar.
+[mail.core.date]
+yesterday = "Yesterday"
+today_at = "Today {time}"
+yesterday_at = "Yesterday {time}"
+day_month = "{month}/{day}"
+day_month_short_year = "{month}/{day}/{year}"
+date_at_time = "{date} at {time}"
+today_header = "Today · {weekday}, {date}"
+tomorrow_header = "Tomorrow · {weekday}, {date}"
+yesterday_header = "Yesterday · {weekday}, {date}"
+day_header = "{weekday}, {date}"
+all_day = "All day"
+all_day_until = "All day until {date}"
+
+# Prefixes we put in front of the subject of a reply or forward.
+[mail.core.subject]
+reply_prefix = "Re:"
+forward_prefix = "Fwd:"
+
+# Name column of the mail list for our own mails.
+[mail.core.list]
+to = "To: {name}"
+to_more = "To: {name} +{more}"
+
+# Response to an event.
+[mail.core.response]
+none = "Pending"
+accepted = "Accepted"
+tentative = "Tentative"
+declined = "Declined"
+organizer = "Organizer"
+
+# Who outside the organisation gets the automatic reply.
+[mail.core.auto_reply]
+external_none = "External: nobody"
+external_contacts = "External: contacts only"
+external_all = "External: all senders"
+
+# Badge of a contact's source.
+[mail.core.contact_source]
+local = "Local"
+
+# Event invitations in a mail.
+[mail.core.invite]
+untitled = "Event invitation"
+no_location = "Online / no location"
+event = "Event"
+
+# Reader.
+[mail.core.reader]
+truncated = "— Message shortened · Click “Browser” above for the full HTML view —"
+
+# OpenPGP / S/MIME: the reader's summary line and GnuPG errors.
+[mail.core.crypto]
+encrypted = "🔒 Encrypted ({kind})"
+by = " by {signer}"
+signed = "✔ Signed{who}"
+signed_not_sender = "⚠ Signed{who} – not by the sender"
+signed_untrusted = "✔ Signed{who} (key not certified)"
+signature_invalid = "✖ Invalid signature – content was changed"
+signed_unknown_key = "Signed ({kind}), unknown key"
+signed_unchecked = "Signed ({kind}), not checked"
+signed_wrapped = "Signed ({kind}), content wrapped"
+gpg_missing = "{bin} is not installed (GnuPG)"
+gpg_no_answer = "{bin} (GnuPG): no answer – did the passphrase dialog time out?"
+encrypted_part_missing = "The encrypted part is not available locally"
+smime_part_missing = "The encrypted part (smime.p7m) is not available locally"
+decrypt_no_key = "Cannot decrypt: the matching secret key is missing"
+decrypt_cancelled = "Decryption cancelled"
+decrypt_failed = "Decryption failed"
+decrypt_failed_err = "Decryption failed: {err}"
+sign_failed = "Signing failed ({kind}, GnuPG): {err}"
+no_secret_key = "no secret key for “{key}”"
+encrypt_failed = "Encryption failed ({kind}, GnuPG): {err}"
+no_pgp_key_for = "No OpenPGP key for: {who} – import the key or send without encryption (GnuPG)"
+no_smime_cert_for = "No S/MIME certificate for: {who} – import the certificate or send without encryption (GnuPG)"
+
+# Config file.
+[mail.core.config]
+unreadable = "Could not read {path} ({err}) – please check the file, it will not be overwritten"
+
+# Passwords.
+[mail.core.secrets]
+no_password = "No password found for account '{account}' (set {env}, password_cmd, secret-tool or store it with `vexel-mail account add`)"
+file_corrupt = "{path} is damaged ({err}) and will not be overwritten"
+
+# Hints of the account setup for known providers.
+[mail.core.discover]
+gmail_app_password = "Gmail needs an app password: Google Account › Security › App passwords."
+icloud_app_password = "iCloud needs an app-specific password: account.apple.com › Sign-In and Security."
+
+# IMAP / SMTP accounts.
+[mail.core.imap]
+not_imap_account = "Account '{account}' is not an IMAP account"
+no_imap_host = "No IMAP host for '{account}'"
+no_smtp_host = "No SMTP host for '{account}'"
+connected.one = "Connected to {host}:{port} ({count} folder)"
+connected.other = "Connected to {host}:{port} ({count} folders)"
+smtp_failed = "SMTP sending failed: {err}"
+invalid_sender = "Invalid sender address: {err}"
+invalid_to = "Invalid recipient address '{rcpt}': {err}"
+invalid_cc = "Invalid CC address '{rcpt}': {err}"
+invalid_bcc = "Invalid BCC address '{rcpt}': {err}"
+invalid_reply_to = "Invalid reply-to address '{rcpt}': {err}"
+build_failed = "Could not build the email: {err}"
+no_crypto_setup = "No OpenPGP/S/MIME is set up for this account (Accounts → Manage)"
+folder_name_has_delimiter = "Folder name must not contain “{delim}”"
+folder_name_invalid_chars = "Folder name contains invalid characters"
+
+# Exchange 365 (Microsoft Graph).
+[mail.core.graph]
+profile_without_email = "The Microsoft Graph profile has no email address."
+not_m365_account = "Account '{account}' is not an Exchange 365 account"
+connected.one = "Connected to Exchange 365 as {email} ({count} folder)"
+connected.other = "Connected to Exchange 365 as {email} ({count} folders)"
+auto_reply_needs_range = "For a time range, please give a start and an end"
+network_error = "Graph network error: {err}"
+json_error = "Graph JSON error: {err}"
+mailbox_settings_permission = "{err} – please sign in to the account again to grant the “MailboxSettings.ReadWrite” permission"
+
+# Microsoft sign-in (OAuth2), incl. the page the browser shows afterwards.
+[mail.core.auth]
+tls_init_failed = "TLS initialisation failed: {err}"
+loopback_bind_failed = "Could not bind the loopback port: {err}"
+invalid_oauth_url = "Invalid OAuth2 URL: {err}"
+login_cancelled = "OAuth2 sign-in cancelled."
+login_timeout = "OAuth2 sign-in timed out (no answer from the browser after 3 minutes)."
+browser_connected_title = "✓ VEXEL Mail connected"
+browser_connected_text = "Exchange 365 sign-in successful. You can close this tab."
+browser_failed_title = "Sign-in failed"
+device_code_invalid_response = "Invalid device code response: {err}"
+device_code_failed = "Device code failed"
+device_code_network_error = "Device code network error: {err}"
+device_code_cancelled = "Device code sign-in cancelled."
+device_code_expired = "Device code expired. Please try again."
+device_code_timeout = "Device code time limit exceeded."
+login_denied = "Sign-in declined by the user."
+token_fetch_failed = "Fetching the token failed"
+token_error = "OAuth2 token error"
+token_invalid_response = "Invalid token response: {err}"
+network_error = "OAuth2 network error: {err}"
+token_expired = "Access token for '{email}' expired and no refresh token available — please sign in again."
+no_client_id = "No client ID for '{account}'"
+invalid_callback_url = "Invalid callback URL: {err}"
+microsoft_error = "Microsoft OAuth2 error ({code}): {desc}"
+state_mismatch = "OAuth2 state does not match (CSRF protection)."
+no_auth_code = "No authorization code received in the callback."
+
+# CalDAV / CardDAV.
+[mail.core.dav]
+needs_https = "DAV address must start with https://: {url}"
+unreadable_response = "Unreadable DAV response: {err}"
+login_rejected = "DAV sign-in rejected (check user name/password or app password)"
+network_error = "DAV network error: {err}"
+no_calendar = "No calendar found at {url}"
+no_address_book = "No address book found at {url}"
+invalid_address = "Invalid DAV address {href}: {err}"
+
+# HTML signature of an account.
+[mail.core.signature]
+unreadable_path = "Cannot read HTML signature {path}: {err}"
+too_large = "HTML signature {path} is too large (max. 512 KB; link images as separate files)"
+unreadable = "Cannot read HTML signature: {err}"
+
+# Images embedded in an outgoing mail.
+[mail.core.image]
+unsupported = "'{path}' is not a supported image (PNG, JPEG, GIF, WebP, SVG)"
+too_large = "Image '{path}' is larger than 10 MB – please send it as an attachment"
+unreadable = "Cannot read image '{path}': {err}"

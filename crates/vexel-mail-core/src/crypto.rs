@@ -17,6 +17,7 @@ use base64::Engine;
 
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
+use crate::i18n::{t, tf};
 use crate::mime::{parse_rfc822, sanitize_filename};
 use crate::model::{Attachment, CryptoInfo, CryptoKind, Message, SignatureCheck, SignatureStatus};
 
@@ -65,7 +66,7 @@ fn run_gpg(bin: &str, args: &[&str], input: &[u8], timeout: Duration) -> Result<
         .spawn()
         .map_err(|e| {
             CoreError::Backend(if e.kind() == std::io::ErrorKind::NotFound {
-                format!("{bin} ist nicht installiert (GnuPG)")
+                tf("mail.core.crypto.gpg_missing", &[("bin", bin)])
             } else {
                 format!("{bin}: {e}")
             })
@@ -110,8 +111,9 @@ fn run_gpg(bin: &str, args: &[&str], input: &[u8], timeout: Duration) -> Result<
     let stdout = out_reader.join().unwrap_or_default();
     let stderr_raw = err_reader.join().unwrap_or_default();
     let Some(status) = status else {
-        return Err(CoreError::Backend(format!(
-            "{bin} (GnuPG): keine Antwort – Passphrase-Dialog abgelaufen?"
+        return Err(CoreError::Backend(tf(
+            "mail.core.crypto.gpg_no_answer",
+            &[("bin", bin)],
         )));
     };
     let stderr_text = String::from_utf8_lossy(&stderr_raw);
@@ -567,9 +569,9 @@ pub fn open_wrapped(msg: &Message) -> Result<OpenedMail> {
         (CryptoKind::Pgp, None) => {
             // Inline PGP in the text.
             let text = &msg.body_text;
-            let start = text.find("-----BEGIN PGP MESSAGE-----").ok_or_else(|| {
-                CoreError::Backend("Verschlüsselter Teil ist nicht lokal verfügbar".into())
-            })?;
+            let start = text
+                .find("-----BEGIN PGP MESSAGE-----")
+                .ok_or_else(|| CoreError::Backend(t("mail.core.crypto.encrypted_part_missing")))?;
             let end = text[start..]
                 .find("-----END PGP MESSAGE-----")
                 .map(|e| start + e + "-----END PGP MESSAGE-----".len())
@@ -585,9 +587,7 @@ pub fn open_wrapped(msg: &Message) -> Result<OpenedMail> {
             return Ok(OpenedMail { message: m, crypto });
         }
         (CryptoKind::Smime, None) => {
-            return Err(CoreError::Backend(
-                "Verschlüsselter Teil (smime.p7m) ist nicht lokal verfügbar".into(),
-            ))
+            return Err(CoreError::Backend(t("mail.core.crypto.smime_part_missing")))
         }
     };
     // Sign-then-encrypt: the decrypted entity may itself be multipart/signed.
@@ -624,11 +624,10 @@ pub fn open_wrapped(msg: &Message) -> Result<OpenedMail> {
     m.body_html = parsed.body_html;
     // Protected subject (RFC 9788 / "Memory Hole"): placeholder outside, real one inside.
     let outer = m.subject.trim();
-    if matches!(
-        outer,
-        "..." | "…" | "" | "Encrypted Message" | "(Kein Betreff)"
-    ) && !parsed.subject.trim().is_empty()
-        && parsed.subject != "(Kein Betreff)"
+    if (matches!(outer, "..." | "…" | "" | "Encrypted Message")
+        || crate::model::is_no_subject_label(outer))
+        && !parsed.subject.trim().is_empty()
+        && !crate::model::is_no_subject_label(&parsed.subject)
     {
         m.subject = parsed.subject;
     }
@@ -721,18 +720,21 @@ fn smime_open(der: &[u8]) -> Result<(Vec<u8>, CryptoInfo)> {
 
 fn decrypt_error(out: &GpgOutput) -> String {
     if out.status.iter().any(|l| l.starts_with("NO_SECKEY")) {
-        "Entschlüsseln nicht möglich: Der passende geheime Schlüssel fehlt".into()
+        t("mail.core.crypto.decrypt_no_key")
     } else if out
         .status
         .iter()
         .any(|l| l.starts_with("PINENTRY_LAUNCHED") || l.contains("Operation cancelled"))
         && !out.ok
     {
-        "Entschlüsseln abgebrochen".into()
+        t("mail.core.crypto.decrypt_cancelled")
     } else if out.stderr.is_empty() {
-        "Entschlüsseln fehlgeschlagen".into()
+        t("mail.core.crypto.decrypt_failed")
     } else {
-        format!("Entschlüsseln fehlgeschlagen: {}", out.stderr)
+        tf(
+            "mail.core.crypto.decrypt_failed_err",
+            &[("err", &out.stderr)],
+        )
     }
 }
 
@@ -755,14 +757,14 @@ pub fn sign_detached(kind: CryptoKind, key: &str, entity: &[u8]) -> Result<Vec<u
     };
     let out = run_gpg(kind_bin(kind), &args, entity, GPG_INTERACTIVE_TIMEOUT)?;
     if !out.ok || out.stdout.is_empty() {
-        return Err(CoreError::Backend(format!(
-            "Signieren fehlgeschlagen ({}, GnuPG): {}",
-            kind.label(),
-            if out.status.iter().any(|l| l.starts_with("INV_SGNR")) {
-                format!("kein geheimer Schlüssel für „{key}“")
-            } else {
-                out.stderr
-            }
+        let err = if out.status.iter().any(|l| l.starts_with("INV_SGNR")) {
+            tf("mail.core.crypto.no_secret_key", &[("key", key)])
+        } else {
+            out.stderr
+        };
+        return Err(CoreError::Backend(tf(
+            "mail.core.crypto.sign_failed",
+            &[("kind", kind.label()), ("err", &err)],
         )));
     }
     Ok(out.stdout)
@@ -814,20 +816,16 @@ pub fn encrypt(
             .filter_map(|l| l.split_once(' ').map(|(_, who)| who.to_string()))
             .collect();
         return Err(CoreError::Backend(if missing.is_empty() {
-            format!(
-                "Verschlüsseln fehlgeschlagen ({}, GnuPG): {}",
-                kind.label(),
-                out.stderr
+            tf(
+                "mail.core.crypto.encrypt_failed",
+                &[("kind", kind.label()), ("err", &out.stderr)],
             )
         } else {
-            format!(
-                "Kein {} für: {} – Schlüssel importieren oder ohne Verschlüsselung senden (GnuPG)",
-                match kind {
-                    CryptoKind::Pgp => "OpenPGP-Schlüssel",
-                    CryptoKind::Smime => "S/MIME-Zertifikat",
-                },
-                missing.join(", ")
-            )
+            let who = missing.join(", ");
+            match kind {
+                CryptoKind::Pgp => tf("mail.core.crypto.no_pgp_key_for", &[("who", &who)]),
+                CryptoKind::Smime => tf("mail.core.crypto.no_smime_cert_for", &[("who", &who)]),
+            }
         }));
     }
     Ok(out.stdout)

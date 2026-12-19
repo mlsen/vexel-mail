@@ -12,6 +12,7 @@ use crate::backend::{sync_limit_for_role, SyncSummary};
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
 use crate::graph_auth::{ensure_valid_access_token, https_agent};
+use crate::i18n::{t, tf, tnf};
 use crate::mime::{html_to_reader_text, sanitize_filename};
 use crate::model::{
     Attachment, AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, ContactSource,
@@ -155,9 +156,7 @@ pub fn fetch_profile(access_token: &str) -> Result<GraphProfile> {
         .filter(|s| !s.trim().is_empty())
         .or(me.user_principal_name)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            CoreError::Backend("Microsoft Graph Profil enthält keine E-Mail-Adresse.".into())
-        })?;
+        .ok_or_else(|| CoreError::Backend(t("mail.core.graph.profile_without_email")))?;
     let display_name = me
         .display_name
         .filter(|s| !s.trim().is_empty())
@@ -176,9 +175,9 @@ pub struct GraphBackend {
 impl GraphBackend {
     pub fn from_config(cfg: &AccountConfig, secrets: &CredentialStore) -> Result<Self> {
         if cfg.protocol != ProtocolKind::Exchange365 {
-            return Err(CoreError::Backend(format!(
-                "Konto '{}' ist kein Exchange-365-Konto",
-                cfg.id
+            return Err(CoreError::Backend(tf(
+                "mail.core.graph.not_m365_account",
+                &[("account", &cfg.id)],
             )));
         }
         let access_token = ensure_valid_access_token(cfg, secrets)?;
@@ -198,10 +197,10 @@ impl GraphBackend {
             &format!("{GRAPH_BASE}/me/mailFolders?$top=50&$select=id,displayName"),
             &self.access_token,
         )?;
-        Ok(format!(
-            "Exchange 365 verbunden als {} ({} Ordner)",
-            profile.email,
-            folders.value.len()
+        Ok(tnf(
+            "mail.core.graph.connected",
+            folders.value.len(),
+            &[("email", &profile.email)],
         ))
     }
 
@@ -241,9 +240,9 @@ impl GraphBackend {
         });
         if settings.status == AutoReplyStatus::Scheduled {
             let (Some(start), Some(end)) = (settings.start, settings.end) else {
-                return Err(CoreError::Backend(
-                    "Für einen Zeitraum bitte Beginn und Ende angeben".into(),
-                ));
+                return Err(CoreError::Backend(t(
+                    "mail.core.graph.auto_reply_needs_range",
+                )));
             };
             let fmt = |d: DateTime<Utc>| json!({ "dateTime": d.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" });
             inner["scheduledStartDateTime"] = fmt(start);
@@ -261,7 +260,7 @@ impl GraphBackend {
     pub fn create_folder(&self, name: &str) -> Result<Folder> {
         let name = name.trim();
         if name.is_empty() {
-            return Err(CoreError::Backend("Ordnername fehlt".into()));
+            return Err(CoreError::Backend(t("mail.core.folder_name_missing")));
         }
         let created: GraphFolder = graph_post_json_returning(
             &format!("{GRAPH_BASE}/me/mailFolders"),
@@ -281,7 +280,7 @@ impl GraphBackend {
     pub fn rename_folder(&self, remote_id: &str, new_name: &str) -> Result<()> {
         let new_name = new_name.trim();
         if new_name.is_empty() {
-            return Err(CoreError::Backend("Ordnername fehlt".into()));
+            return Err(CoreError::Backend(t("mail.core.folder_name_missing")));
         }
         graph_patch_json(
             &format!("{GRAPH_BASE}/me/mailFolders/{remote_id}"),
@@ -629,7 +628,7 @@ impl GraphBackend {
                     .unwrap_or_else(|| addr.clone());
                 (name, addr)
             })
-            .unwrap_or_else(|| ("Unbekannt".into(), "unknown@invalid".into()));
+            .unwrap_or_else(|| (t("mail.core.unknown_sender"), "unknown@invalid".into()));
 
         let reply_to: Vec<String> = gm
             .reply_to
@@ -647,7 +646,7 @@ impl GraphBackend {
         let subject = gm
             .subject
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "(Kein Betreff)".into());
+            .unwrap_or_else(crate::model::no_subject_label);
 
         let (body_text, body_html) = match gm.body {
             Some(b) if b.content_type.eq_ignore_ascii_case("html") => {
@@ -751,7 +750,12 @@ impl GraphBackend {
                 .as_deref()
                 .map(sanitize_filename)
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("anhang-{}.bin", idx + 1));
+                .unwrap_or_else(|| {
+                    tf(
+                        "mail.core.attachment_numbered_name",
+                        &[("n", &(idx + 1).to_string())],
+                    )
+                });
             let mime_type = ga
                 .content_type
                 .unwrap_or_else(|| "application/octet-stream".into());
@@ -832,7 +836,7 @@ impl GraphBackend {
     /// conversation together; if the original is gone, it falls back to a plain `sendMail`.
     pub fn send_mail(&self, draft: &OutgoingDraft, reply_to_remote: Option<&str>) -> Result<()> {
         if draft.to.is_empty() {
-            return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
+            return Err(CoreError::Backend(t("mail.core.no_recipient")));
         }
         if draft.sign || draft.encrypt {
             // Graph can't sign/encrypt; it sends a ready-made MIME message as is.
@@ -885,7 +889,10 @@ impl GraphBackend {
                 "Microsoft Graph POST HTTP {code}: {}",
                 extract_graph_error(&r.into_string().unwrap_or_default())
             ))),
-            Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
+            Err(err) => Err(CoreError::Backend(tf(
+                "mail.core.graph.network_error",
+                &[("err", &err.to_string())],
+            ))),
         }
     }
 
@@ -1026,7 +1033,7 @@ impl GraphBackend {
                 title: ge
                     .subject
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "(Ohne Titel)".into()),
+                    .unwrap_or_else(|| t("mail.core.untitled")),
                 start_at,
                 end_at,
                 location: ge.location.and_then(|l| l.display_name).unwrap_or_default(),
@@ -1290,15 +1297,16 @@ fn draft_payload(
     for path_str in &draft.attachments {
         let p = Path::new(path_str);
         let bytes = fs::read(p).map_err(|e| {
-            CoreError::Backend(format!(
-                "Anhang '{path_str}' konnte nicht gelesen werden: {e}"
+            CoreError::Backend(tf(
+                "mail.core.attachment_unreadable",
+                &[("path", path_str), ("err", &e.to_string())],
             ))
         })?;
         let fname = p
             .file_name()
             .and_then(|n| n.to_str())
             .map(sanitize_filename)
-            .unwrap_or_else(|| "anhang.bin".into());
+            .unwrap_or_else(|| t("mail.core.attachment_fallback_name"));
         graph_attachments.push(json!({
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": fname,
@@ -1375,9 +1383,9 @@ fn text_to_reply_html(text: &str) -> String {
 fn mailbox_settings_hint(err: CoreError) -> CoreError {
     let msg = err.to_string();
     if msg.contains("HTTP 403") || msg.contains("AccessDenied") {
-        CoreError::Backend(format!(
-            "{msg} – bitte das Konto neu anmelden, damit die Berechtigung \
-             „MailboxSettings.ReadWrite“ erteilt wird"
+        CoreError::Backend(tf(
+            "mail.core.graph.mailbox_settings_permission",
+            &[("err", &msg)],
         ))
     } else {
         err
@@ -1506,7 +1514,10 @@ fn graph_request(
             Err(err) => {
                 return Err(GraphError {
                     status: None,
-                    message: format!("Graph Netzwerkfehler: {err}"),
+                    message: tf(
+                        "mail.core.graph.network_error",
+                        &[("err", &err.to_string())],
+                    ),
                 })
             }
         }
@@ -1514,8 +1525,9 @@ fn graph_request(
 }
 
 fn parse_graph_json<T: for<'de> Deserialize<'de>>(resp: ureq::Response) -> Result<T> {
-    resp.into_json()
-        .map_err(|e| CoreError::Backend(format!("Graph JSON-Fehler: {e}")))
+    resp.into_json().map_err(|e| {
+        CoreError::Backend(tf("mail.core.graph.json_error", &[("err", &e.to_string())]))
+    })
 }
 
 fn graph_post_json_returning<T: for<'de> Deserialize<'de>>(
@@ -1538,7 +1550,7 @@ fn graph_get_json_status<T: for<'de> Deserialize<'de>>(
     let resp = graph_request("GET", url, token, None, false)?;
     resp.into_json().map_err(|e| GraphError {
         status: None,
-        message: format!("Graph JSON-Fehler: {e}"),
+        message: tf("mail.core.graph.json_error", &[("err", &e.to_string())]),
     })
 }
 
@@ -1625,7 +1637,6 @@ pub fn classify_graph_folder(display_name: &str) -> FolderRole {
         _ => FolderRole::Custom,
     }
 }
-
 
 #[cfg(test)]
 mod auto_reply_tests {

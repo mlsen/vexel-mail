@@ -14,6 +14,7 @@ use tracing::{debug, info};
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
 use crate::graph_auth::https_agent;
+use crate::i18n::{t, tf};
 use crate::model::{CalendarEvent, Contact, ContactSource, EventResponseStatus, NewEventDraft};
 use crate::rich_html::parse_ics_events;
 use crate::secrets::CredentialStore;
@@ -46,8 +47,9 @@ impl DavClient {
 
     fn request(&self, method: &str, url: &str, depth: Option<&str>, body: &str) -> Result<String> {
         if !url.starts_with("https://") && !url.starts_with("http://localhost") {
-            return Err(CoreError::Backend(format!(
-                "DAV-Adresse muss mit https:// beginnen: {url}"
+            return Err(CoreError::Backend(tf(
+                "mail.core.dav.needs_https",
+                &[("url", url)],
             )));
         }
         let mut req = https_agent()?
@@ -58,16 +60,22 @@ impl DavClient {
             req = req.set("Depth", d);
         }
         match req.send_string(body) {
-            Ok(resp) => resp
-                .into_string()
-                .map_err(|e| CoreError::Backend(format!("DAV-Antwort unlesbar: {e}"))),
-            Err(ureq::Error::Status(401, _)) => Err(CoreError::Backend(
-                "DAV-Anmeldung abgelehnt (Benutzername/Passwort bzw. App-Passwort prüfen)".into(),
-            )),
+            Ok(resp) => resp.into_string().map_err(|e| {
+                CoreError::Backend(tf(
+                    "mail.core.dav.unreadable_response",
+                    &[("err", &e.to_string())],
+                ))
+            }),
+            Err(ureq::Error::Status(401, _)) => {
+                Err(CoreError::Backend(t("mail.core.dav.login_rejected")))
+            }
             Err(ureq::Error::Status(code, _)) => Err(CoreError::Backend(format!(
                 "DAV {method} {url}: HTTP {code}"
             ))),
-            Err(err) => Err(CoreError::Backend(format!("DAV Netzwerkfehler: {err}"))),
+            Err(err) => Err(CoreError::Backend(tf(
+                "mail.core.dav.network_error",
+                &[("err", &err.to_string())],
+            ))),
         }
     }
 
@@ -168,8 +176,9 @@ impl DavClient {
         let to = from + Duration::days(60 + 366);
         let calendars = self.find_collections(url, Collection::Calendar)?;
         if calendars.is_empty() {
-            return Err(CoreError::Backend(format!(
-                "Unter {url} wurde kein Kalender gefunden"
+            return Err(CoreError::Backend(tf(
+                "mail.core.dav.no_calendar",
+                &[("url", url)],
             )));
         }
         let mut seen = HashSet::new();
@@ -199,7 +208,7 @@ impl DavClient {
                         account_id: self.account_id.clone(),
                         remote_id: key,
                         title: if ev.summary.trim().is_empty() {
-                            "(Ohne Titel)".into()
+                            t("mail.core.untitled")
                         } else {
                             ev.summary.trim().to_string()
                         },
@@ -230,8 +239,9 @@ impl DavClient {
     pub fn sync_contacts(&self, store: &MailStore, url: &str) -> Result<usize> {
         let books = self.find_collections(url, Collection::AddressBook)?;
         if books.is_empty() {
-            return Err(CoreError::Backend(format!(
-                "Unter {url} wurde kein Adressbuch gefunden"
+            return Err(CoreError::Backend(tf(
+                "mail.core.dav.no_address_book",
+                &[("url", url)],
             )));
         }
         let mut seen = HashSet::new();
@@ -292,9 +302,7 @@ impl DavClient {
             .find_collections(url, Collection::Calendar)?
             .into_iter()
             .next()
-            .ok_or_else(|| {
-                CoreError::Backend(format!("Unter {url} wurde kein Kalender gefunden"))
-            })?;
+            .ok_or_else(|| CoreError::Backend(tf("mail.core.dav.no_calendar", &[("url", url)])))?;
         let uid = format!("{}@vexel-mail", uuid::Uuid::new_v4());
         let ics = event_ics(&uid, draft, organizer);
         let target = resolve(
@@ -312,7 +320,12 @@ impl DavClient {
             Err(ureq::Error::Status(code, _)) => {
                 return Err(CoreError::Backend(format!("CalDAV PUT: HTTP {code}")))
             }
-            Err(err) => return Err(CoreError::Backend(format!("DAV Netzwerkfehler: {err}"))),
+            Err(err) => {
+                return Err(CoreError::Backend(tf(
+                    "mail.core.dav.network_error",
+                    &[("err", &err.to_string())],
+                )))
+            }
         }
         let href = url::Url::parse(&target)
             .map(|u| u.path().to_string())
@@ -390,7 +403,12 @@ fn resolve(base: &str, href: &str) -> Result<String> {
     url::Url::parse(base)
         .and_then(|b| b.join(href))
         .map(|u| u.to_string())
-        .map_err(|e| CoreError::Backend(format!("Ungültige DAV-Adresse {href}: {e}")))
+        .map_err(|e| {
+            CoreError::Backend(tf(
+                "mail.core.dav.invalid_address",
+                &[("href", href), ("err", &e.to_string())],
+            ))
+        })
 }
 
 /// `(href, data)` of every response of a multistatus that carries `data_name`.

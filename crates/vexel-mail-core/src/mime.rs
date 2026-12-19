@@ -1,6 +1,7 @@
 use chrono::{DateTime, TimeZone, Utc};
 use mail_parser::{MessageParser, MimeHeaders};
 
+use crate::i18n::{t, tf};
 use crate::model::MeetingInvite;
 use crate::rich_html::parse_ics_invite;
 
@@ -35,10 +36,10 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
     let Some(parsed) = MessageParser::default().parse(raw) else {
         let fallback = String::from_utf8_lossy(raw).into_owned();
         return ParsedMail {
-            sender_name: "Unbekannt".into(),
+            sender_name: t("mail.core.unknown_sender"),
             sender_email: "unknown@invalid".into(),
             recipients: vec![],
-            subject: "(Unlesbare Nachricht)".into(),
+            subject: t("mail.core.unreadable_message"),
             snippet: make_snippet(&fallback),
             body_text: fallback,
             body_html: None,
@@ -64,7 +65,7 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
                 .unwrap_or_else(|| email.clone());
             (name, email)
         })
-        .unwrap_or_else(|| ("Unbekannt".into(), "unknown@invalid".into()));
+        .unwrap_or_else(|| (t("mail.core.unknown_sender"), "unknown@invalid".into()));
 
     // To + Cc: "Allen antworten" needs both.
     let recipients: Vec<String> = parsed
@@ -86,8 +87,8 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         .subject()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("(Kein Betreff)")
-        .to_string();
+        .map(String::from)
+        .unwrap_or_else(crate::model::no_subject_label);
 
     let received_at = parsed
         .date()
@@ -129,7 +130,12 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
             .attachment_name()
             .map(sanitize_filename)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("anhang-{}.bin", idx + 1));
+            .unwrap_or_else(|| {
+                tf(
+                    "mail.core.attachment_numbered_name",
+                    &[("n", &(idx + 1).to_string())],
+                )
+            });
         let mime_type = part
             .content_type()
             .map(|ct| match &ct.c_subtype {
@@ -228,7 +234,7 @@ pub fn sanitize_filename(name: &str) -> String {
         cleaned.to_string()
     };
     if cleaned.is_empty() {
-        "anhang.bin".into()
+        t("mail.core.attachment_fallback_name")
     } else {
         cleaned
     }

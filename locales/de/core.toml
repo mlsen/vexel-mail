@@ -1,1 +1,184 @@
+# Texts of the core: placeholders stored with mails, file names, errors shown verbatim.
 [mail.core]
+no_subject = "(Kein Betreff)"
+unknown_sender = "Unbekannt"
+unreadable_message = "(Unlesbare Nachricht)"
+untitled = "(Ohne Titel)"
+no_recipient = "Kein Empfänger angegeben"
+folder_name_missing = "Ordnername fehlt"
+attachment_unreadable = "Anhang '{path}' konnte nicht gelesen werden: {err}"
+attachment_name = "anhang"
+attachment_fallback_name = "anhang.bin"
+attachment_numbered_name = "anhang-{n}.bin"
+contact_harvested_note = "Automatisch aus E-Mails erkannt"
+
+# Dates and times in the mail list, reader and calendar.
+[mail.core.date]
+yesterday = "Gestern"
+today_at = "Heute {time}"
+yesterday_at = "Gestern {time}"
+day_month = "{day}.{month}."
+day_month_short_year = "{day}.{month}.{year}"
+date_at_time = "{date} um {time}"
+today_header = "Heute · {weekday}, {date}"
+tomorrow_header = "Morgen · {weekday}, {date}"
+yesterday_header = "Gestern · {weekday}, {date}"
+day_header = "{weekday}, {date}"
+all_day = "Ganztägig"
+all_day_until = "Ganztägig bis {date}"
+
+# Prefixes we put in front of the subject of a reply or forward.
+[mail.core.subject]
+reply_prefix = "Re:"
+forward_prefix = "Fwd:"
+
+# Name column of the mail list for our own mails.
+[mail.core.list]
+to = "An: {name}"
+to_more = "An: {name} +{more}"
+
+# Response to an event.
+[mail.core.response]
+none = "Offen"
+accepted = "Zugesagt"
+tentative = "Vorbehalt"
+declined = "Abgelehnt"
+organizer = "Organisator"
+
+# Who outside the organisation gets the automatic reply.
+[mail.core.auto_reply]
+external_none = "Extern: niemand"
+external_contacts = "Extern: nur Kontakte"
+external_all = "Extern: alle Absender"
+
+# Badge of a contact's source.
+[mail.core.contact_source]
+local = "Lokal"
+
+# Event invitations in a mail.
+[mail.core.invite]
+untitled = "Termineinladung"
+no_location = "Online / kein Ort"
+event = "Termin"
+
+# Reader.
+[mail.core.reader]
+truncated = "— Nachricht gekürzt · Klicke oben auf „Browser“ für die vollständige HTML-Ansicht —"
+
+# OpenPGP / S/MIME: the reader's summary line and GnuPG errors.
+[mail.core.crypto]
+encrypted = "🔒 Verschlüsselt ({kind})"
+by = " von {signer}"
+signed = "✔ Signiert{who}"
+signed_not_sender = "⚠ Signiert{who} – nicht vom Absender"
+signed_untrusted = "✔ Signiert{who} (Schlüssel nicht beglaubigt)"
+signature_invalid = "✖ Signatur ungültig – Inhalt verändert"
+signed_unknown_key = "Signiert ({kind}), Schlüssel unbekannt"
+signed_unchecked = "Signiert ({kind}), nicht geprüft"
+signed_wrapped = "Signiert ({kind}), Inhalt eingepackt"
+gpg_missing = "{bin} ist nicht installiert (GnuPG)"
+gpg_no_answer = "{bin} (GnuPG): keine Antwort – Passphrase-Dialog abgelaufen?"
+encrypted_part_missing = "Verschlüsselter Teil ist nicht lokal verfügbar"
+smime_part_missing = "Verschlüsselter Teil (smime.p7m) ist nicht lokal verfügbar"
+decrypt_no_key = "Entschlüsseln nicht möglich: Der passende geheime Schlüssel fehlt"
+decrypt_cancelled = "Entschlüsseln abgebrochen"
+decrypt_failed = "Entschlüsseln fehlgeschlagen"
+decrypt_failed_err = "Entschlüsseln fehlgeschlagen: {err}"
+sign_failed = "Signieren fehlgeschlagen ({kind}, GnuPG): {err}"
+no_secret_key = "kein geheimer Schlüssel für „{key}“"
+encrypt_failed = "Verschlüsseln fehlgeschlagen ({kind}, GnuPG): {err}"
+no_pgp_key_for = "Kein OpenPGP-Schlüssel für: {who} – Schlüssel importieren oder ohne Verschlüsselung senden (GnuPG)"
+no_smime_cert_for = "Kein S/MIME-Zertifikat für: {who} – Schlüssel importieren oder ohne Verschlüsselung senden (GnuPG)"
+
+# Config file.
+[mail.core.config]
+unreadable = "{path} konnte nicht gelesen werden ({err}) – bitte Datei prüfen, sie wird nicht überschrieben"
+
+# Passwords.
+[mail.core.secrets]
+no_password = "Kein Passwort für Konto '{account}' gefunden (setze {env}, password_cmd, secret-tool oder speichere es via `vexel-mail account add`)"
+file_corrupt = "{path} ist beschädigt ({err}) und wird nicht überschrieben"
+
+# Hints of the account setup for known providers.
+[mail.core.discover]
+gmail_app_password = "Gmail braucht ein App-Passwort: Google-Konto › Sicherheit › App-Passwörter."
+icloud_app_password = "iCloud braucht ein app-spezifisches Passwort: account.apple.com › Anmelden und Sicherheit."
+
+# IMAP / SMTP accounts.
+[mail.core.imap]
+not_imap_account = "Konto '{account}' ist kein IMAP-Konto"
+no_imap_host = "Kein IMAP-Host für '{account}'"
+no_smtp_host = "Kein SMTP-Host für '{account}'"
+connected.one = "Verbindung zu {host}:{port} erfolgreich ({count} Ordner)"
+connected.other = "Verbindung zu {host}:{port} erfolgreich ({count} Ordner)"
+smtp_failed = "SMTP Versand fehlgeschlagen: {err}"
+invalid_sender = "Ungültige Absenderadresse: {err}"
+invalid_to = "Ungültige Empfänger-Adresse '{rcpt}': {err}"
+invalid_cc = "Ungültige CC-Adresse '{rcpt}': {err}"
+invalid_bcc = "Ungültige BCC-Adresse '{rcpt}': {err}"
+invalid_reply_to = "Ungültige Antwort-an-Adresse '{rcpt}': {err}"
+build_failed = "E-Mail konnte nicht erstellt werden: {err}"
+no_crypto_setup = "Für dieses Konto ist kein OpenPGP/S/MIME eingerichtet (Konten → Verwalten)"
+folder_name_has_delimiter = "Ordnername darf kein „{delim}“ enthalten"
+folder_name_invalid_chars = "Ordnername enthält ungültige Zeichen"
+
+# Exchange 365 (Microsoft Graph).
+[mail.core.graph]
+profile_without_email = "Microsoft Graph Profil enthält keine E-Mail-Adresse."
+not_m365_account = "Konto '{account}' ist kein Exchange-365-Konto"
+connected.one = "Exchange 365 verbunden als {email} ({count} Ordner)"
+connected.other = "Exchange 365 verbunden als {email} ({count} Ordner)"
+auto_reply_needs_range = "Für einen Zeitraum bitte Beginn und Ende angeben"
+network_error = "Graph Netzwerkfehler: {err}"
+json_error = "Graph JSON-Fehler: {err}"
+mailbox_settings_permission = "{err} – bitte das Konto neu anmelden, damit die Berechtigung „MailboxSettings.ReadWrite“ erteilt wird"
+
+# Microsoft sign-in (OAuth2), incl. the page the browser shows afterwards.
+[mail.core.auth]
+tls_init_failed = "TLS-Initialisierung fehlgeschlagen: {err}"
+loopback_bind_failed = "Loopback-Port konnte nicht gebunden werden: {err}"
+invalid_oauth_url = "Ungültige OAuth2-URL: {err}"
+login_cancelled = "OAuth2-Login abgebrochen."
+login_timeout = "OAuth2-Login Timeout (keine Browser-Antwort nach 3 Minuten)."
+browser_connected_title = "✓ VEXEL Mail verbunden"
+browser_connected_text = "Exchange 365 Anmeldung erfolgreich. Du kannst diesen Tab schließen."
+browser_failed_title = "Anmeldung fehlgeschlagen"
+device_code_invalid_response = "Device-Code Antwort ungültig: {err}"
+device_code_failed = "Device-Code fehlgeschlagen"
+device_code_network_error = "Device-Code Netzwerkfehler: {err}"
+device_code_cancelled = "Device-Code Login abgebrochen."
+device_code_expired = "Device-Code abgelaufen. Bitte erneut versuchen."
+device_code_timeout = "Device-Code Zeitlimit überschritten."
+login_denied = "Anmeldung vom Benutzer abgelehnt."
+token_fetch_failed = "Token-Abruf fehlgeschlagen"
+token_error = "OAuth2 Token-Fehler"
+token_invalid_response = "Token-Antwort ungültig: {err}"
+network_error = "OAuth2 Netzwerkfehler: {err}"
+token_expired = "Access-Token für '{email}' abgelaufen und kein Refresh-Token vorhanden — bitte neu anmelden."
+no_client_id = "Keine Client-ID für '{account}'"
+invalid_callback_url = "Ungültige Callback-URL: {err}"
+microsoft_error = "Microsoft OAuth2 Fehler ({code}): {desc}"
+state_mismatch = "OAuth2 State stimmt nicht überein (CSRF-Schutz)."
+no_auth_code = "Kein Authorization Code im Callback erhalten."
+
+# CalDAV / CardDAV.
+[mail.core.dav]
+needs_https = "DAV-Adresse muss mit https:// beginnen: {url}"
+unreadable_response = "DAV-Antwort unlesbar: {err}"
+login_rejected = "DAV-Anmeldung abgelehnt (Benutzername/Passwort bzw. App-Passwort prüfen)"
+network_error = "DAV Netzwerkfehler: {err}"
+no_calendar = "Unter {url} wurde kein Kalender gefunden"
+no_address_book = "Unter {url} wurde kein Adressbuch gefunden"
+invalid_address = "Ungültige DAV-Adresse {href}: {err}"
+
+# HTML signature of an account.
+[mail.core.signature]
+unreadable_path = "HTML-Signatur {path} nicht lesbar: {err}"
+too_large = "HTML-Signatur {path} ist zu groß (max. 512 KB; Bilder als eigene Dateien verlinken)"
+unreadable = "HTML-Signatur nicht lesbar: {err}"
+
+# Images embedded in an outgoing mail.
+[mail.core.image]
+unsupported = "'{path}' ist kein unterstütztes Bild (PNG, JPEG, GIF, WebP, SVG)"
+too_large = "Bild '{path}' ist größer als 10 MB – bitte als Anhang senden"
+unreadable = "Bild '{path}' nicht lesbar: {err}"

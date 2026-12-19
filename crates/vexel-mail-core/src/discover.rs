@@ -26,10 +26,13 @@ pub struct Discovery {
     pub confident: bool,
 }
 
-const GMAIL_HINT: &str =
-    "Gmail braucht ein App-Passwort: Google-Konto › Sicherheit › App-Passwörter.";
-const ICLOUD_HINT: &str =
-    "iCloud braucht ein app-spezifisches Passwort: account.apple.com › Anmelden und Sicherheit.";
+fn gmail_hint() -> &'static str {
+    crate::model::t_static("mail.core.discover.gmail_app_password")
+}
+
+fn icloud_hint() -> &'static str {
+    crate::model::t_static("mail.core.discover.icloud_app_password")
+}
 
 fn domain_of(email: &str) -> String {
     email
@@ -80,7 +83,7 @@ pub fn discover_known(email: &str) -> Option<Discovery> {
             Some("Gmail"),
             ("imap.gmail.com", 993),
             ("smtp.gmail.com", 587),
-            Some(GMAIL_HINT),
+            Some(gmail_hint()),
         ),
         "outlook.com" | "outlook.de" | "hotmail.com" | "hotmail.de" | "live.com" | "live.de"
         | "msn.com" => microsoft("Outlook.com"),
@@ -116,7 +119,7 @@ pub fn discover_known(email: &str) -> Option<Discovery> {
             Some("iCloud"),
             ("imap.mail.me.com", 993),
             ("smtp.mail.me.com", 587),
-            Some(ICLOUD_HINT),
+            Some(icloud_hint()),
         ),
         "t-online.de" => imap(
             Some("Telekom"),
@@ -139,7 +142,7 @@ pub fn classify_mx(hosts: &[String]) -> Option<Discovery> {
             Some("Google Workspace"),
             ("imap.gmail.com", 993),
             ("smtp.gmail.com", 587),
-            Some(GMAIL_HINT),
+            Some(gmail_hint()),
         ));
     }
     if any("mailbox.org") {

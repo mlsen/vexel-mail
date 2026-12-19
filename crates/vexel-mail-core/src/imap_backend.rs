@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::backend::{sync_limit_for_role, SyncSummary};
 use crate::config::{AccountConfig, TlsMode};
 use crate::error::{CoreError, Result};
+use crate::i18n::{t, tf, tnf};
 use crate::mime::{parse_rfc822, sanitize_filename};
 use crate::model::CryptoKind;
 use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, ProtocolKind};
@@ -36,9 +37,9 @@ pub struct ImapBackend {
 impl ImapBackend {
     pub fn from_config(cfg: &AccountConfig, secrets: &CredentialStore) -> Result<Self> {
         if cfg.protocol != ProtocolKind::Imap {
-            return Err(CoreError::Backend(format!(
-                "Konto '{}' ist kein IMAP-Konto",
-                cfg.id
+            return Err(CoreError::Backend(tf(
+                "mail.core.imap.not_imap_account",
+                &[("account", &cfg.id)],
             )));
         }
         let password = secrets.resolve_password(&cfg.id, cfg.password_cmd.as_deref())?;
@@ -58,7 +59,12 @@ impl ImapBackend {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| CoreError::Backend(format!("Kein IMAP-Host für '{}'", self.cfg.id)))
+            .ok_or_else(|| {
+                CoreError::Backend(tf(
+                    "mail.core.imap.no_imap_host",
+                    &[("account", &self.cfg.id)],
+                ))
+            })
     }
 
     fn smtp_host(&self) -> Result<&str> {
@@ -67,7 +73,12 @@ impl ImapBackend {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| CoreError::Backend(format!("Kein SMTP-Host für '{}'", self.cfg.id)))
+            .ok_or_else(|| {
+                CoreError::Backend(tf(
+                    "mail.core.imap.no_smtp_host",
+                    &[("account", &self.cfg.id)],
+                ))
+            })
     }
 
     fn connect(&self) -> Result<ImapSession> {
@@ -115,10 +126,13 @@ impl ImapBackend {
             .map_err(|e| CoreError::Backend(format!("IMAP LIST failed: {e}")))?;
         let count = names.len();
         let _ = session.logout();
-        Ok(format!(
-            "Verbindung zu {}:{} erfolgreich ({count} Ordner)",
-            self.imap_host()?,
-            self.cfg.effective_imap_port()
+        Ok(tnf(
+            "mail.core.imap.connected",
+            count,
+            &[
+                ("host", self.imap_host()?),
+                ("port", &self.cfg.effective_imap_port().to_string()),
+            ],
         ))
     }
 
@@ -818,9 +832,9 @@ impl ImapBackend {
                 .build(),
         };
 
-        let resp = transport
-            .send(&email)
-            .map_err(|e| CoreError::Backend(format!("SMTP Versand fehlgeschlagen: {e}")))?;
+        let resp = transport.send(&email).map_err(|e| {
+            CoreError::Backend(tf("mail.core.imap.smtp_failed", &[("err", &e.to_string())]))
+        })?;
         let smtp_reply: String = resp.message().collect::<Vec<_>>().join(" ");
         info!(
             account = %self.cfg.id,
@@ -984,11 +998,12 @@ pub(crate) fn build_mime_message(
     thread: Option<(&str, &str)>,
     for_draft: bool,
 ) -> Result<LettreMessage> {
-    let from_addr = cfg
-        .email
-        .trim()
-        .parse()
-        .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
+    let from_addr = cfg.email.trim().parse::<lettre::Address>().map_err(|e| {
+        CoreError::Backend(tf(
+            "mail.core.imap.invalid_sender",
+            &[("err", &e.to_string())],
+        ))
+    })?;
     // Mailbox::new quotes/encodes the display name, so names with `,`, `"` or umlauts work.
     let display = cfg.sender_display_name();
     let from_mb = Mailbox::new(
@@ -1025,23 +1040,22 @@ pub(crate) fn build_mime_message(
     }
 
     if draft.to.is_empty() && !for_draft {
-        return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
+        return Err(CoreError::Backend(t("mail.core.no_recipient")));
     }
     let mut any_rcpt = false;
-    for (kind, list) in [
-        ("Empfänger", &draft.to),
-        ("CC", &draft.cc),
-        ("BCC", &draft.bcc),
-    ] {
+    for (kind, list) in [("To", &draft.to), ("CC", &draft.cc), ("BCC", &draft.bcc)] {
         for rcpt in list {
             let mb: Mailbox = match rcpt.parse() {
                 Ok(mb) => mb,
                 // A draft may hold a half-typed address; it is not sent anywhere.
                 Err(_) if for_draft => continue,
                 Err(e) => {
-                    return Err(CoreError::Backend(format!(
-                        "Ungültige {kind}-Adresse '{rcpt}': {e}"
-                    )))
+                    let args = [("rcpt", rcpt.as_str()), ("err", &e.to_string())];
+                    return Err(CoreError::Backend(match kind {
+                        "CC" => tf("mail.core.imap.invalid_cc", &args),
+                        "BCC" => tf("mail.core.imap.invalid_bcc", &args),
+                        _ => tf("mail.core.imap.invalid_to", &args),
+                    }));
                 }
             };
             any_rcpt = true;
@@ -1058,9 +1072,12 @@ pub(crate) fn build_mime_message(
         .map(str::trim)
         .filter(|r| !r.is_empty())
     {
-        let mb: Mailbox = rt
-            .parse()
-            .map_err(|e| CoreError::Backend(format!("Ungültige Antwort-an-Adresse '{rt}': {e}")))?;
+        let mb: Mailbox = rt.parse::<Mailbox>().map_err(|e| {
+            CoreError::Backend(tf(
+                "mail.core.imap.invalid_reply_to",
+                &[("rcpt", rt), ("err", &e.to_string())],
+            ))
+        })?;
         builder = builder.reply_to(mb);
     }
     if for_draft {
@@ -1070,11 +1087,12 @@ pub(crate) fn build_mime_message(
     if !any_rcpt {
         // lettre derives the SMTP envelope from the recipients and refuses an empty one;
         // a draft without recipients gets an explicit (never used) envelope instead.
-        let me: lettre::Address = cfg
-            .email
-            .trim()
-            .parse()
-            .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
+        let me: lettre::Address = cfg.email.trim().parse::<lettre::Address>().map_err(|e| {
+            CoreError::Backend(tf(
+                "mail.core.imap.invalid_sender",
+                &[("err", &e.to_string())],
+            ))
+        })?;
         let env = lettre::address::Envelope::new(Some(me.clone()), vec![me])
             .map_err(|e| CoreError::Backend(format!("Envelope: {e}")))?;
         builder = builder.envelope(env);
@@ -1095,15 +1113,16 @@ pub(crate) fn build_mime_message(
         for path_str in &draft.attachments {
             let p = Path::new(path_str);
             let data = fs::read(p).map_err(|e| {
-                CoreError::Backend(format!(
-                    "Anhang '{path_str}' konnte nicht gelesen werden: {e}"
+                CoreError::Backend(tf(
+                    "mail.core.attachment_unreadable",
+                    &[("path", path_str), ("err", &e.to_string())],
                 ))
             })?;
             let fname = p
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(sanitize_filename)
-                .unwrap_or_else(|| "anhang.bin".into());
+                .unwrap_or_else(|| t("mail.core.attachment_fallback_name"));
             let ct_str = guess_mime_from_filename(&fname);
             let ct = ContentType::parse(ct_str)
                 .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
@@ -1121,7 +1140,12 @@ pub(crate) fn build_mime_message(
         Content::Single(part) => builder.singlepart(part),
         Content::Multi(mp) => builder.multipart(mp),
     }
-    .map_err(|e| CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}")))?;
+    .map_err(|e| {
+        CoreError::Backend(tf(
+            "mail.core.imap.build_failed",
+            &[("err", &e.to_string())],
+        ))
+    })?;
 
     Ok(email)
 }
@@ -1149,9 +1173,7 @@ fn protect_content(
     content: Content,
 ) -> Result<Content> {
     let Some((kind, key)) = crate::crypto::account_crypto(cfg) else {
-        return Err(CoreError::Backend(
-            "Für dieses Konto ist kein OpenPGP/S/MIME eingerichtet (Konten → Verwalten)".into(),
-        ));
+        return Err(CoreError::Backend(t("mail.core.imap.no_crypto_setup")));
     };
     let ct = |v: &str| ContentType::parse(v).map_err(|e| CoreError::Backend(e.to_string()));
     let addr = |s: &String| -> String {
@@ -1497,17 +1519,18 @@ pub fn decode_modified_utf7(name: &str) -> String {
 pub fn validate_folder_name(name: &str, delim: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err(CoreError::Backend("Ordnername fehlt".into()));
+        return Err(CoreError::Backend(t("mail.core.folder_name_missing")));
     }
     if !delim.is_empty() && name.contains(delim) {
-        return Err(CoreError::Backend(format!(
-            "Ordnername darf kein „{delim}“ enthalten"
+        return Err(CoreError::Backend(tf(
+            "mail.core.imap.folder_name_has_delimiter",
+            &[("delim", delim)],
         )));
     }
     if name.chars().any(|c| c.is_control() || c == '*' || c == '%') {
-        return Err(CoreError::Backend(
-            "Ordnername enthält ungültige Zeichen".into(),
-        ));
+        return Err(CoreError::Backend(t(
+            "mail.core.imap.folder_name_invalid_chars",
+        )));
     }
     Ok(name.to_string())
 }
