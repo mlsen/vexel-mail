@@ -71,6 +71,9 @@ fn main() {
         Some(CliCommand::Desktop { action }) => {
             std::process::exit(run_desktop_cli(action));
         }
+        Some(CliCommand::Daemon) => {
+            std::process::exit(run_background_daemon());
+        }
         None => {}
     }
 
@@ -420,6 +423,111 @@ fn main() {
     } else {
         app.worker.shutdown();
     }
+}
+
+/// Lightweight headless background sync daemon (`vexel-mail daemon`): keeps IMAP IDLE,
+/// scheduled outbox sends, calendar reminders, and clickable new-mail desktop notifications
+/// running with minimal RAM even while the Wayland window is closed.
+fn run_background_daemon() -> i32 {
+    let cfg = AppConfig::load_or_default();
+    if cfg.accounts.is_empty() {
+        info!("no accounts configured; daemon exiting");
+        return 0;
+    }
+    let db_path = cfg.resolved_db_path();
+    let store = match MailStore::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            error!(error = %err, "daemon failed to open SQLite cache");
+            return 1;
+        }
+    };
+    let attachments_dir = cfg.attachments_dir();
+    let worker = SyncWorker::spawn(
+        db_path,
+        attachments_dir,
+        cfg.accounts.clone(),
+        cfg.sync_limit,
+        None,
+    );
+    worker.send(WorkerCmd::SyncAll);
+    info!(
+        accounts = cfg.accounts.len(),
+        "vexel-mail background daemon started"
+    );
+
+    let mut next_outbox = Instant::now() + OUTBOX_RETRY_INTERVAL;
+    let mut next_periodic_sync = Instant::now() + Duration::from_secs(300);
+
+    loop {
+        for ev in worker.poll_events() {
+            if let crate::worker::WorkerEvent::SyncFinished { fetched, summary } = ev {
+                if fetched > 0 && cfg.notify_new_mail {
+                    send_clickable_mail_notification(&summary);
+                }
+            }
+        }
+        let now_utc = chrono::Utc::now();
+        if let Ok(events) = store.list_events("") {
+            for ev in events {
+                let Some(fire_at) = ev.reminder_at(cfg.reminder_minutes) else {
+                    continue;
+                };
+                if now_utc >= fire_at
+                    && now_utc <= ev.start_at + chrono::Duration::minutes(5)
+                    && !store.reminder_fired(&ev.id, ev.start_at).unwrap_or(true)
+                {
+                    let (summary, body) = crate::app::reminder_text(&ev, now_utc);
+                    vexel_ui::send_desktop_notification("VEXEL Mail", &summary, &body);
+                    let _ = store.mark_reminder_fired(&ev.id, ev.start_at);
+                }
+            }
+        }
+        if Instant::now() >= next_outbox {
+            next_outbox = Instant::now() + OUTBOX_RETRY_INTERVAL;
+            worker.send(WorkerCmd::FlushOutbox {
+                force: false,
+                report: false,
+            });
+        }
+        if Instant::now() >= next_periodic_sync {
+            next_periodic_sync = Instant::now() + Duration::from_secs(300);
+            worker.send(WorkerCmd::SyncAll);
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// Sends a desktop notification with a clickable "Open" action that launches `vexel-mail`
+/// when `notify-send` supports `--action`, falling back to a standard notification otherwise.
+fn send_clickable_mail_notification(body: &str) {
+    let summary = t("mail.app.notify.new_mail_title");
+    let open_lbl = t("mail.app.notify.open");
+    let body = body.to_string();
+    std::thread::spawn(move || {
+        let out = std::process::Command::new("notify-send")
+            .args([
+                "-a",
+                "VEXEL Mail",
+                "-i",
+                "vexel-mail",
+                "--action",
+                &format!("open={open_lbl}"),
+                &summary,
+                &body,
+            ])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                if String::from_utf8_lossy(&o.stdout).trim() == "open" {
+                    if let Ok(exe) = std::env::current_exe() {
+                        crate::worker::spawn_detached(&mut std::process::Command::new(exe));
+                    }
+                }
+            }
+            _ => vexel_ui::send_desktop_notification("VEXEL Mail", &summary, &body),
+        }
+    });
 }
 
 #[cfg(test)]

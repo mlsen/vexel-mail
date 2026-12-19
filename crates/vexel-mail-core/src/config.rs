@@ -15,6 +15,15 @@ pub enum TlsMode {
     StartTls,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImapAuthMode {
+    #[default]
+    Password,
+    /// OAuth2 bearer token (`XOAUTH2` SASL mechanism for Gmail, Outlook.com, etc.).
+    Xoauth2,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountConfig {
     pub id: String,
@@ -31,6 +40,8 @@ pub struct AccountConfig {
     pub imap_port: Option<u16>,
     #[serde(default)]
     pub imap_tls: Option<TlsMode>,
+    #[serde(default)]
+    pub imap_auth: Option<ImapAuthMode>,
     #[serde(default)]
     pub smtp_host: Option<String>,
     #[serde(default)]
@@ -101,6 +112,7 @@ impl AccountConfig {
             imap_host: Some(imap_host.into()),
             imap_port: Some(imap_port),
             imap_tls: Some(imap_tls),
+            imap_auth: None,
             smtp_host: Some(smtp_host.into()),
             smtp_port: Some(smtp_port),
             smtp_tls: Some(smtp_tls),
@@ -136,6 +148,7 @@ impl AccountConfig {
             imap_host: None,
             imap_port: None,
             imap_tls: None,
+            imap_auth: None,
             smtp_host: None,
             smtp_port: None,
             smtp_tls: None,
@@ -192,6 +205,10 @@ impl AccountConfig {
                 TlsMode::ImplicitTls
             }
         })
+    }
+
+    pub fn effective_imap_auth(&self) -> ImapAuthMode {
+        self.imap_auth.unwrap_or(ImapAuthMode::Password)
     }
 
     pub fn effective_smtp_port(&self) -> u16 {

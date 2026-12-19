@@ -52,6 +52,8 @@ pub(crate) enum CliCommand {
         #[command(subcommand)]
         action: DesktopCommand,
     },
+    /// Run headless background sync daemon (IMAP IDLE, scheduled sends, reminders & notifications)
+    Daemon,
 }
 
 #[derive(Debug, Subcommand)]

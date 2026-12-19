@@ -16,7 +16,9 @@ pub mod secrets;
 pub mod store;
 
 pub use backend::{seed_demo_data_if_empty, SyncSummary};
-pub use config::{guess_imap_smtp_hosts, AccountConfig, AppConfig, MailRule, TlsMode};
+pub use config::{
+    guess_imap_smtp_hosts, AccountConfig, AppConfig, ImapAuthMode, MailRule, TlsMode,
+};
 pub use dav::{contact_to_vcard, contacts_to_vcards, parse_vcards, DavClient};
 pub use error::{CoreError, Result};
 pub use graph_auth::{

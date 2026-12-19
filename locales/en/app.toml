@@ -154,6 +154,7 @@ dav_https = "DAV addresses must start with https://."
 # Desktop notifications: new mail and event reminders.
 [mail.app.notify]
 new_mail_title = "New messages"
+open = "Open"
 new_mail.one = "{count} new email received"
 new_mail.other = "{count} new emails received"
 reminder_now = "Now: {title}"

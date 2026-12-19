@@ -1,23 +1,23 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use imap::extensions::idle::WaitOutcome;
 use imap::types::{Flag, NameAttribute};
 use lettre::message::header::{ContentDisposition, ContentTransferEncoding, ContentType};
 use lettre::message::{Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{Message as LettreMessage, SmtpTransport, Transport};
 use native_tls::{TlsConnector, TlsStream};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::backend::{sync_limit_for_role, SyncSummary};
-use crate::config::{AccountConfig, TlsMode};
+use crate::config::{AccountConfig, ImapAuthMode, TlsMode};
 use crate::error::{CoreError, Result};
 use crate::i18n::{t, tf, tnf};
 use crate::mime::{parse_rfc822, sanitize_filename};
@@ -28,6 +28,42 @@ use crate::secrets::CredentialStore;
 use crate::store::MailStore;
 
 type ImapSession = imap::Session<TlsStream<TcpStream>>;
+
+/// Idle timeout after which a cached IMAP session is discarded instead of reused.
+const SESSION_POOL_TTL: Duration = Duration::from_secs(45);
+
+struct PooledSession {
+    session: ImapSession,
+    returned_at: Instant,
+}
+
+fn session_pool() -> &'static Mutex<HashMap<String, PooledSession>> {
+    static POOL: OnceLock<Mutex<HashMap<String, PooledSession>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// SASL `XOAUTH2` authenticator (RFC 7628 / Google / Microsoft IMAP).
+struct XOAuth2Auth {
+    user: String,
+    access_token: String,
+}
+
+impl XOAuth2Auth {
+    fn response_string(&self) -> String {
+        format!(
+            "user={}\x01auth=Bearer {}\x01\x01",
+            self.user, self.access_token
+        )
+    }
+}
+
+impl imap::Authenticator for XOAuth2Auth {
+    type Response = String;
+
+    fn process(&self, _data: &[u8]) -> Self::Response {
+        self.response_string()
+    }
+}
 
 pub struct ImapBackend {
     cfg: AccountConfig,
@@ -112,10 +148,61 @@ impl ImapBackend {
         }
         .map_err(|e| CoreError::Backend(format!("IMAP connect {host}:{port} failed: {e}")))?;
 
-        let session = client
-            .login(self.cfg.effective_username(), &self.password)
-            .map_err(|(e, _)| CoreError::Backend(format!("IMAP login failed: {e}")))?;
+        let session = match self.cfg.effective_imap_auth() {
+            ImapAuthMode::Password => client
+                .login(self.cfg.effective_username(), &self.password)
+                .map_err(|(e, _)| CoreError::Backend(format!("IMAP login failed: {e}")))?,
+            ImapAuthMode::Xoauth2 => {
+                let auth = XOAuth2Auth {
+                    user: self.cfg.effective_username().to_string(),
+                    access_token: self.password.clone(),
+                };
+                client
+                    .authenticate("XOAUTH2", &auth)
+                    .map_err(|(e, _)| CoreError::Backend(format!("IMAP XOAUTH2 failed: {e}")))?
+            }
+        };
         Ok(session)
+    }
+
+    /// Reuses a recently cached authenticated IMAP session for this account (verified with
+    /// `NOOP`), or opens a fresh one. Healthy sessions are returned to the short-lived pool
+    /// so sequential flag/move/header actions avoid redundant TLS handshakes.
+    fn with_session<T, F>(&self, op: F) -> Result<T>
+    where
+        F: FnOnce(&mut ImapSession) -> Result<T>,
+    {
+        let cached = session_pool()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&self.cfg.id));
+        let mut session = match cached {
+            Some(mut p) if p.returned_at.elapsed() <= SESSION_POOL_TTL => {
+                if p.session.noop().is_ok() {
+                    p.session
+                } else {
+                    self.connect()?
+                }
+            }
+            Some(mut p) => {
+                let _ = p.session.logout();
+                self.connect()?
+            }
+            None => self.connect()?,
+        };
+        let res = op(&mut session);
+        if res.is_ok() {
+            if let Ok(mut map) = session_pool().lock() {
+                map.insert(
+                    self.cfg.id.clone(),
+                    PooledSession {
+                        session,
+                        returned_at: Instant::now(),
+                    },
+                );
+            }
+        }
+        res
     }
 
     /// Tests IMAP authentication and returns a short human-readable summary.
@@ -557,20 +644,20 @@ impl ImapBackend {
     }
 
     pub fn set_read_remote(&self, folder_remote: &str, remote_uid: &str, read: bool) -> Result<()> {
-        let mut session = self.connect()?;
-        session
-            .select(folder_remote)
-            .map_err(|e| CoreError::Backend(format!("IMAP SELECT {folder_remote}: {e}")))?;
-        let op = if read {
-            "+FLAGS.SILENT (\\Seen)"
-        } else {
-            "-FLAGS.SILENT (\\Seen)"
-        };
-        session
-            .uid_store(remote_uid, op)
-            .map_err(|e| CoreError::Backend(format!("IMAP UID STORE failed: {e}")))?;
-        let _ = session.logout();
-        Ok(())
+        self.with_session(|session| {
+            session
+                .select(folder_remote)
+                .map_err(|e| CoreError::Backend(format!("IMAP SELECT {folder_remote}: {e}")))?;
+            let op = if read {
+                "+FLAGS.SILENT (\\Seen)"
+            } else {
+                "-FLAGS.SILENT (\\Seen)"
+            };
+            session
+                .uid_store(remote_uid, op)
+                .map_err(|e| CoreError::Backend(format!("IMAP UID STORE failed: {e}")))?;
+            Ok(())
+        })
     }
 
     /// Fetches Message-ID/References of one mail (header block only, without setting \\Seen).
@@ -579,18 +666,18 @@ impl ImapBackend {
         folder_remote: &str,
         remote_uid: &str,
     ) -> Result<Option<(String, String)>> {
-        let mut session = self.connect()?;
-        session
-            .examine(folder_remote)
-            .map_err(|e| CoreError::Backend(format!("IMAP EXAMINE {folder_remote}: {e}")))?;
-        let fetches = session
-            .uid_fetch(remote_uid, "(UID BODY.PEEK[HEADER])")
-            .map_err(|e| CoreError::Backend(format!("IMAP UID FETCH failed: {e}")))?;
-        let ids = fetches
-            .iter()
-            .find_map(|f| f.header().and_then(crate::mime::parse_thread_headers));
-        let _ = session.logout();
-        Ok(ids)
+        self.with_session(|session| {
+            session
+                .examine(folder_remote)
+                .map_err(|e| CoreError::Backend(format!("IMAP EXAMINE {folder_remote}: {e}")))?;
+            let fetches = session
+                .uid_fetch(remote_uid, "(UID BODY.PEEK[HEADER])")
+                .map_err(|e| CoreError::Backend(format!("IMAP UID FETCH failed: {e}")))?;
+            let ids = fetches
+                .iter()
+                .find_map(|f| f.header().and_then(crate::mime::parse_thread_headers));
+            Ok(ids)
+        })
     }
 
     pub fn set_flagged_remote(
@@ -599,64 +686,63 @@ impl ImapBackend {
         remote_uid: &str,
         flagged: bool,
     ) -> Result<()> {
-        let mut session = self.connect()?;
-        session
-            .select(folder_remote)
-            .map_err(|e| CoreError::Backend(format!("IMAP SELECT {folder_remote}: {e}")))?;
-        let op = if flagged {
-            "+FLAGS.SILENT (\\Flagged)"
-        } else {
-            "-FLAGS.SILENT (\\Flagged)"
-        };
-        session
-            .uid_store(remote_uid, op)
-            .map_err(|e| CoreError::Backend(format!("IMAP UID STORE failed: {e}")))?;
-        let _ = session.logout();
-        Ok(())
+        self.with_session(|session| {
+            session
+                .select(folder_remote)
+                .map_err(|e| CoreError::Backend(format!("IMAP SELECT {folder_remote}: {e}")))?;
+            let op = if flagged {
+                "+FLAGS.SILENT (\\Flagged)"
+            } else {
+                "-FLAGS.SILENT (\\Flagged)"
+            };
+            session
+                .uid_store(remote_uid, op)
+                .map_err(|e| CoreError::Backend(format!("IMAP UID STORE failed: {e}")))?;
+            Ok(())
+        })
     }
 
     pub fn move_remote(&self, from_folder: &str, to_folder: &str, remote_uid: &str) -> Result<()> {
-        let mut session = self.connect()?;
-        session
-            .select(from_folder)
-            .map_err(|e| CoreError::Backend(format!("IMAP SELECT {from_folder}: {e}")))?;
-
-        let (has_move, has_uidplus) = session
-            .capabilities()
-            .map(|c| (c.has_str("MOVE"), c.has_str("UIDPLUS")))
-            .unwrap_or((false, false));
-
-        let res = if has_move {
+        self.with_session(|session| {
             session
-                .uid_mv(remote_uid, to_folder)
-                .map_err(|e| CoreError::Backend(format!("IMAP UID MOVE failed: {e}")))
-        } else {
-            // Fallback without MOVE: COPY + \Deleted. Only expunge this one UID (UIDPLUS);
-            // a plain EXPUNGE would also purge mails other clients flagged \Deleted on purpose.
-            // Without UIDPLUS the original stays flagged and is hidden by our sync.
-            session
-                .uid_copy(remote_uid, to_folder)
-                .map_err(|e| CoreError::Backend(format!("IMAP UID COPY failed: {e}")))
-                .and_then(|_| {
-                    session
-                        .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
-                        .map(|_| ())
-                        .map_err(|e| {
-                            CoreError::Backend(format!("IMAP UID STORE Deleted failed: {e}"))
-                        })
-                })
-                .and_then(|_| {
-                    if has_uidplus {
-                        session.uid_expunge(remote_uid).map(|_| ()).map_err(|e| {
-                            CoreError::Backend(format!("IMAP UID EXPUNGE failed: {e}"))
-                        })
-                    } else {
-                        Ok(())
-                    }
-                })
-        };
-        let _ = session.logout();
-        res
+                .select(from_folder)
+                .map_err(|e| CoreError::Backend(format!("IMAP SELECT {from_folder}: {e}")))?;
+
+            let (has_move, has_uidplus) = session
+                .capabilities()
+                .map(|c| (c.has_str("MOVE"), c.has_str("UIDPLUS")))
+                .unwrap_or((false, false));
+
+            if has_move {
+                session
+                    .uid_mv(remote_uid, to_folder)
+                    .map_err(|e| CoreError::Backend(format!("IMAP UID MOVE failed: {e}")))
+            } else {
+                // Fallback without MOVE: COPY + \Deleted. Only expunge this one UID (UIDPLUS);
+                // a plain EXPUNGE would also purge mails other clients flagged \Deleted on purpose.
+                // Without UIDPLUS the original stays flagged and is hidden by our sync.
+                session
+                    .uid_copy(remote_uid, to_folder)
+                    .map_err(|e| CoreError::Backend(format!("IMAP UID COPY failed: {e}")))
+                    .and_then(|_| {
+                        session
+                            .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
+                            .map(|_| ())
+                            .map_err(|e| {
+                                CoreError::Backend(format!("IMAP UID STORE Deleted failed: {e}"))
+                            })
+                    })
+                    .and_then(|_| {
+                        if has_uidplus {
+                            session.uid_expunge(remote_uid).map(|_| ()).map_err(|e| {
+                                CoreError::Backend(format!("IMAP UID EXPUNGE failed: {e}"))
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    })
+            }
+        })
     }
 
     /// Hierarchy delimiter and the prefix new top-level folders need (`INBOX.` on servers
@@ -821,18 +907,20 @@ impl ImapBackend {
             self.password.clone(),
         );
 
-        let transport = match self.cfg.effective_smtp_tls() {
+        let mut builder = match self.cfg.effective_smtp_tls() {
             TlsMode::ImplicitTls => SmtpTransport::relay(smtp_host)
                 .map_err(|e| CoreError::Backend(format!("SMTP relay init failed: {e}")))?
                 .port(smtp_port)
-                .credentials(creds)
-                .build(),
+                .credentials(creds),
             TlsMode::StartTls => SmtpTransport::starttls_relay(smtp_host)
                 .map_err(|e| CoreError::Backend(format!("SMTP STARTTLS init failed: {e}")))?
                 .port(smtp_port)
-                .credentials(creds)
-                .build(),
+                .credentials(creds),
         };
+        if self.cfg.effective_imap_auth() == ImapAuthMode::Xoauth2 {
+            builder = builder.authentication(vec![Mechanism::Xoauth2]);
+        }
+        let transport = builder.build();
 
         let resp = transport.send(&email).map_err(|e| {
             CoreError::Backend(tf("mail.core.imap.smtp_failed", &[("err", &e.to_string())]))
@@ -1664,6 +1752,18 @@ mod tests {
         assert_eq!(
             classify_imap_folder(&decode_modified_utf7("INBOX.Entw&APw-rfe"), &[]),
             FolderRole::Drafts
+        );
+    }
+
+    #[test]
+    fn xoauth2_sasl_payload_matches_rfc7628() {
+        let auth = XOAuth2Auth {
+            user: "alice@gmail.com".into(),
+            access_token: "ya29.test-token".into(),
+        };
+        assert_eq!(
+            auth.response_string(),
+            "user=alice@gmail.com\x01auth=Bearer ya29.test-token\x01\x01"
         );
     }
 }
