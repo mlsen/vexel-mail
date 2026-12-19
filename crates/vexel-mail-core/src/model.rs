@@ -327,6 +327,87 @@ pub fn forward_subject(subject: &str) -> String {
     }
 }
 
+/// Out-of-office state (Exchange "automatische Antworten").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AutoReplyStatus {
+    #[default]
+    Disabled,
+    AlwaysEnabled,
+    Scheduled,
+}
+
+impl AutoReplyStatus {
+    pub fn as_graph_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::AlwaysEnabled => "alwaysEnabled",
+            Self::Scheduled => "scheduled",
+        }
+    }
+
+    pub fn from_graph_str(s: &str) -> Self {
+        match s {
+            "alwaysEnabled" => Self::AlwaysEnabled,
+            "scheduled" => Self::Scheduled,
+            _ => Self::Disabled,
+        }
+    }
+}
+
+/// Who outside the organisation gets the external reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExternalAudience {
+    None,
+    ContactsOnly,
+    #[default]
+    All,
+}
+
+impl ExternalAudience {
+    pub fn as_graph_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ContactsOnly => "contactsOnly",
+            Self::All => "all",
+        }
+    }
+
+    pub fn from_graph_str(s: &str) -> Self {
+        match s {
+            "none" => Self::None,
+            "contactsOnly" => Self::ContactsOnly,
+            _ => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Extern: niemand",
+            Self::ContactsOnly => "Extern: nur Kontakte",
+            Self::All => "Extern: alle Absender",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::None => Self::ContactsOnly,
+            Self::ContactsOnly => Self::All,
+            Self::All => Self::None,
+        }
+    }
+}
+
+/// Automatic replies (out of office) of an account; messages as plain text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AutoReplySettings {
+    pub status: AutoReplyStatus,
+    pub internal_message: String,
+    pub external_message: String,
+    pub external_audience: ExternalAudience,
+    pub start: Option<DateTime<Utc>>,
+    pub end: Option<DateTime<Utc>>,
+}
+
 /// A mail waiting in the outbox because it could not be sent (no connection).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxItem {

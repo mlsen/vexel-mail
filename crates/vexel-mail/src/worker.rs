@@ -12,9 +12,9 @@ use tracing::{info, warn};
 use vexel_mail_core::{
     delete_token_bundle, fetch_profile, is_transient_send_error, login_pkce_loopback,
     poll_device_code, save_token_bundle, start_device_code, AccountConfig, AppConfig,
-    CalendarEvent, Contact, CredentialStore, EventResponseStatus, Folder, FolderRole, GraphBackend,
-    ImapBackend, MailStore, NewEventDraft, OAuthTokenBundle, OutgoingDraft, ProtocolKind,
-    SecretStorageKind,
+    AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, CredentialStore,
+    EventResponseStatus, Folder, FolderRole, GraphBackend, ImapBackend, MailStore, NewEventDraft,
+    OAuthTokenBundle, OutgoingDraft, ProtocolKind, SecretStorageKind,
 };
 
 use crate::waker::Waker;
@@ -72,6 +72,14 @@ pub enum WorkerCmd {
         account_id: String,
         name: String,
     },
+    /// Read the out-of-office settings (Microsoft 365) → `AutoReplyLoaded`.
+    LoadAutoReply {
+        account_id: String,
+    },
+    SaveAutoReply {
+        account_id: String,
+        settings: AutoReplySettings,
+    },
     RenameFolder {
         folder_id: String,
         new_name: String,
@@ -126,6 +134,10 @@ pub enum WorkerEvent {
         fetched: usize,
     },
     MailSent(String),
+    AutoReplyLoaded {
+        account_id: String,
+        settings: AutoReplySettings,
+    },
     /// Sending failed: the draft comes back so the UI can reopen it instead of losing it.
     SendFailed {
         draft: Box<OutgoingDraft>,
@@ -873,6 +885,57 @@ fn run_worker_loop(
                     if let Err(err) = res {
                         warn!(account = %acc.id, error = %err, "remote set_flagged failed");
                     }
+                }
+            }
+
+            WorkerCmd::LoadAutoReply { account_id } => {
+                let res = accounts
+                    .iter()
+                    .find(|a| a.id == account_id && a.protocol == ProtocolKind::Exchange365)
+                    .ok_or_else(|| {
+                        vexel_mail_core::CoreError::Backend(
+                            "Abwesenheitsnotizen gibt es nur für Microsoft-365-Konten".into(),
+                        )
+                    })
+                    .and_then(|acc| GraphBackend::from_config(acc, &secrets))
+                    .and_then(|b| b.get_auto_reply());
+                match res {
+                    Ok(settings) => emit(WorkerEvent::AutoReplyLoaded {
+                        account_id,
+                        settings,
+                    }),
+                    Err(err) => emit(WorkerEvent::Error(format!(
+                        "Abwesenheitsnotiz laden fehlgeschlagen: {err}"
+                    ))),
+                }
+            }
+
+            WorkerCmd::SaveAutoReply {
+                account_id,
+                settings,
+            } => {
+                let res = accounts
+                    .iter()
+                    .find(|a| a.id == account_id && a.protocol == ProtocolKind::Exchange365)
+                    .ok_or_else(|| {
+                        vexel_mail_core::CoreError::Backend("Konto nicht gefunden".into())
+                    })
+                    .and_then(|acc| GraphBackend::from_config(acc, &secrets))
+                    .and_then(|b| b.set_auto_reply(&settings));
+                match res {
+                    Ok(()) => emit(WorkerEvent::Info(
+                        match settings.status {
+                            AutoReplyStatus::Disabled => "Abwesenheitsnotiz ausgeschaltet",
+                            AutoReplyStatus::AlwaysEnabled => "Abwesenheitsnotiz eingeschaltet",
+                            AutoReplyStatus::Scheduled => {
+                                "Abwesenheitsnotiz für den Zeitraum geplant"
+                            }
+                        }
+                        .into(),
+                    )),
+                    Err(err) => emit(WorkerEvent::Error(format!(
+                        "Abwesenheitsnotiz speichern fehlgeschlagen: {err}"
+                    ))),
                 }
             }
 

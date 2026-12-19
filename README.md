@@ -32,6 +32,7 @@ Da `vexel-mail` keine fest einprogrammierten App-Secrets enthält, registrierst 
    - `Mail.Send`
    - `Calendars.ReadWrite` *(für Kalender & RSVP)*
    - `Contacts.Read` *(für M365-Kontakte)*
+   - `MailboxSettings.ReadWrite` *(für die Abwesenheitsnotiz; bestehende Konten einmal neu anmelden)*
 5. **Client-ID** und optional **Tenant-ID** in `vexel-mail` unter **`Konten` → `Exchange 365`** oder per CLI eingeben.
 
 ## Entwicklung, Packaging & Desktop-Integration

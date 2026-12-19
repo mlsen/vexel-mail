@@ -28,6 +28,7 @@ pub use model::{
     EventResponseStatus, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,
     MailtoIntent, MeetingInvite, Message, NewEventDraft, OutboxItem, OutgoingDraft, ProtocolKind,
 };
+pub use model::{AutoReplySettings, AutoReplyStatus, ExternalAudience};
 pub use rich_html::{
     count_external_images, has_markdown_formatting, link_label_mismatch, markdown_to_email_html,
     parse_html_blocks, parse_ics_invite, parse_message_blocks, parse_plain_blocks,

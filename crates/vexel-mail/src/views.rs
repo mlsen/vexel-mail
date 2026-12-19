@@ -1,7 +1,7 @@
 use chrono::{Datelike, Local, NaiveDate};
 use vexel_mail_core::{
-    Account, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder, FolderRole,
-    OutboxItem,
+    Account, AutoReplyStatus, CalendarEvent, Contact, ContactSource, EventResponseStatus,
+    ExternalAudience, Folder, FolderRole, OutboxItem, ProtocolKind,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
@@ -38,6 +38,43 @@ impl MoveFolderModalState {
             open: false,
             message_ids: Vec::new(),
             account_id: String::new(),
+        }
+    }
+}
+
+/// Out-of-office editor of a Microsoft 365 account (opened from Konten → Verwalten).
+pub struct AutoReplyModalState {
+    pub open: bool,
+    pub account_id: String,
+    /// Waiting for the current settings from the server.
+    pub loading: bool,
+    pub status: AutoReplyStatus,
+    pub audience: ExternalAudience,
+    pub start: TextInput,
+    pub end: TextInput,
+    pub internal: TextInput,
+    pub external: TextInput,
+    pub error_msg: Option<String>,
+}
+
+impl AutoReplyModalState {
+    pub fn new() -> Self {
+        let input = || {
+            let mut t = TextInput::new();
+            t.focused = false;
+            t
+        };
+        Self {
+            open: false,
+            account_id: String::new(),
+            loading: false,
+            status: AutoReplyStatus::Disabled,
+            audience: ExternalAudience::All,
+            start: input(),
+            end: input(),
+            internal: input(),
+            external: input(),
+            error_msg: None,
         }
     }
 }
@@ -2287,6 +2324,28 @@ pub fn render_account_manage_tab(
         s,
         hits,
     );
+    if accounts
+        .iter()
+        .any(|a| Some(a.id.as_str()) == selected_id && a.protocol == ProtocolKind::Exchange365)
+    {
+        let r = UiRect::new(fx, fy, 170.0 * s, 26.0 * s);
+        draw_subtle_button(
+            canvas,
+            text,
+            r,
+            "Abwesenheitsnotiz…",
+            r.contains(mx, my),
+            pal.bg,
+            pal.hover,
+            pal.border_soft,
+            pal.accent,
+            pal.ui_font,
+            11.4 * s,
+            s,
+        );
+        hits.push((r, UiHit::AutoReplyOpen));
+        fy += 26.0 * s + 7.0 * s;
+    }
     fy - 1.0 * s
 }
 
@@ -2561,6 +2620,257 @@ pub fn render_folder_modal(
             ..TextStyle::default()
         },
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_auto_reply_modal(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    pal: &ViewPalette<'_>,
+    modal: &mut AutoReplyModalState,
+    account_name: &str,
+    focus: FocusTarget,
+    pointer: (f32, f32),
+    w: f32,
+    h: f32,
+    s: f32,
+    hits: &mut Vec<(UiRect, UiHit)>,
+) {
+    let (mx, my) = pointer;
+    let head_h = 34.0 * s;
+    let fh = 28.0 * s;
+    let row = fh + 7.0 * s;
+    let scheduled = modal.status == AutoReplyStatus::Scheduled;
+    let mw = (560.0 * s).min(w - 32.0 * s);
+    let mh = head_h
+        + 54.0 * s
+        + if scheduled { 2.0 * row } else { 0.0 }
+        + 2.0 * row
+        + 34.0 * s
+        + 58.0 * s;
+    let mx0 = ((w - mw) * 0.5).max(16.0 * s);
+    let my0 = ((h - mh) * 0.5).max(16.0 * s);
+
+    canvas.fill_rect(0.0, 0.0, w, h, Color::rgba(10, 12, 20, 130));
+    canvas.fill_rounded_rect(mx0, my0, mw, mh, 8.0 * s, pal.titlebar);
+    canvas.stroke_rounded_rect(mx0, my0, mw, mh, 8.0 * s, 1.0, pal.accent_border);
+    canvas.fill_rounded_rect_corners(
+        mx0 + 1.0,
+        my0 + 1.0,
+        mw - 2.0,
+        head_h,
+        7.0 * s,
+        7.0 * s,
+        0.0,
+        0.0,
+        pal.surface,
+    );
+    text.draw_text_ellipsized(
+        canvas,
+        &format!("Abwesenheitsnotiz · {account_name}"),
+        (mx0 + 12.0 * s) as i32,
+        my0 as i32,
+        (mw - 48.0 * s) as i32,
+        head_h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 12.4 * s,
+            bold: true,
+            color: pal.text,
+            ..TextStyle::default()
+        },
+    );
+    let close_r = UiRect::new(mx0 + mw - 28.0 * s, my0 + 5.0 * s, 22.0 * s, 22.0 * s);
+    text.draw_text(
+        canvas,
+        "✕",
+        close_r.x as i32,
+        close_r.y as i32,
+        close_r.w as i32,
+        close_r.h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 12.0 * s,
+            color: pal.text_sec,
+            align: TextAlign::Center,
+            ..TextStyle::default()
+        },
+    );
+    hits.push((close_r, UiHit::AutoReplyClose));
+
+    let mut fy = my0 + head_h + 12.0 * s;
+    if modal.loading {
+        text.draw_text(
+            canvas,
+            "Lade Einstellungen vom Server…",
+            (mx0 + 14.0 * s) as i32,
+            fy as i32,
+            (mw - 28.0 * s) as i32,
+            fh as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 12.0 * s,
+                color: pal.text_muted,
+                ..TextStyle::default()
+            },
+        );
+        return;
+    }
+
+    // Aus / An / Zeitraum
+    let seg_w = 110.0 * s;
+    for (i, (label, st)) in [
+        ("Aus", AutoReplyStatus::Disabled),
+        ("An", AutoReplyStatus::AlwaysEnabled),
+        ("Zeitraum", AutoReplyStatus::Scheduled),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = UiRect::new(mx0 + 14.0 * s + i as f32 * (seg_w + 6.0 * s), fy, seg_w, fh);
+        let active = modal.status == st;
+        canvas.fill_rounded_rect(
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            5.0 * s,
+            if active {
+                pal.accent
+            } else if r.contains(mx, my) {
+                pal.hover
+            } else {
+                pal.bg
+            },
+        );
+        text.draw_text(
+            canvas,
+            label,
+            r.x as i32,
+            r.y as i32,
+            r.w as i32,
+            r.h as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 12.0 * s,
+                bold: active,
+                color: if active { pal.accent_text } else { pal.text },
+                align: TextAlign::Center,
+                ..TextStyle::default()
+            },
+        );
+        hits.push((r, UiHit::AutoReplySetStatus(st)));
+    }
+    fy += fh + 14.0 * s;
+
+    let lbl_w = 70.0 * s;
+    let lx = mx0 + 14.0 * s;
+    let fx = lx + lbl_w;
+    let fw = mw - 28.0 * s - lbl_w;
+    let rows: Vec<(&str, FocusTarget, &str)> = if scheduled {
+        vec![
+            ("Von", FocusTarget::AutoReplyStart, "TT.MM.JJJJ HH:MM"),
+            ("Bis", FocusTarget::AutoReplyEnd, "TT.MM.JJJJ HH:MM"),
+        ]
+    } else {
+        Vec::new()
+    };
+    for (label, ft, placeholder) in rows.into_iter().chain([
+        (
+            "Intern",
+            FocusTarget::AutoReplyInternal,
+            "Antwort an Kollegen (\\n für Umbruch)",
+        ),
+        (
+            "Extern",
+            FocusTarget::AutoReplyExternal,
+            "Antwort an Externe (leer = wie intern)",
+        ),
+    ]) {
+        let input = match ft {
+            FocusTarget::AutoReplyStart => &mut modal.start,
+            FocusTarget::AutoReplyEnd => &mut modal.end,
+            FocusTarget::AutoReplyInternal => &mut modal.internal,
+            _ => &mut modal.external,
+        };
+        draw_modal_row_input(
+            canvas,
+            text,
+            pal,
+            label,
+            input,
+            ft,
+            focus,
+            placeholder,
+            UiHit::AutoReplyField(ft),
+            lx,
+            lbl_w,
+            fx,
+            fw,
+            fh,
+            &mut fy,
+            s,
+            hits,
+        );
+    }
+    let aud_r = UiRect::new(fx, fy, 190.0 * s, 26.0 * s);
+    draw_subtle_button(
+        canvas,
+        text,
+        aud_r,
+        modal.audience.label(),
+        aud_r.contains(mx, my),
+        pal.bg,
+        pal.hover,
+        pal.border_soft,
+        pal.text,
+        pal.ui_font,
+        11.4 * s,
+        s,
+    );
+    hits.push((aud_r, UiHit::AutoReplyCycleAudience));
+
+    let save_w = 120.0 * s;
+    let save_r = UiRect::new(
+        mx0 + mw - 14.0 * s - save_w,
+        my0 + mh - 42.0 * s,
+        save_w,
+        fh,
+    );
+    canvas.fill_rounded_rect(save_r.x, save_r.y, save_r.w, save_r.h, 5.0 * s, pal.accent);
+    text.draw_text(
+        canvas,
+        "Speichern",
+        save_r.x as i32,
+        save_r.y as i32,
+        save_r.w as i32,
+        save_r.h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 12.0 * s,
+            bold: true,
+            color: pal.accent_text,
+            align: TextAlign::Center,
+            ..TextStyle::default()
+        },
+    );
+    hits.push((save_r, UiHit::AutoReplySave));
+    if let Some(err) = &modal.error_msg {
+        text.draw_text_ellipsized(
+            canvas,
+            err,
+            (mx0 + 14.0 * s) as i32,
+            save_r.y as i32,
+            (save_r.x - mx0 - 24.0 * s) as i32,
+            save_r.h as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 11.0 * s,
+                color: pal.err,
+                ..TextStyle::default()
+            },
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

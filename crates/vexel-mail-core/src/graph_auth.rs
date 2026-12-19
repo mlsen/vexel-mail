@@ -17,7 +17,7 @@ use crate::error::{CoreError, Result};
 use crate::secrets::{CredentialStore, SecretStorageKind};
 
 pub const GRAPH_SCOPES: &str =
-    "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.Read";
+    "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.Read MailboxSettings.ReadWrite";
 
 /// Shared HTTPS-capable `ureq::Agent` backed by `native-tls` (system CA store + connection pooling).
 pub(crate) fn https_agent() -> Result<&'static ureq::Agent> {

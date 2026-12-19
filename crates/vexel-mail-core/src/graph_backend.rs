@@ -3,7 +3,7 @@ use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::{debug, info, warn};
@@ -14,8 +14,9 @@ use crate::error::{CoreError, Result};
 use crate::graph_auth::{ensure_valid_access_token, https_agent};
 use crate::mime::{html_to_reader_text, sanitize_filename};
 use crate::model::{
-    Attachment, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder, FolderRole,
-    MeetingInvite, Message, NewEventDraft, OutgoingDraft, ProtocolKind,
+    Attachment, AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, ContactSource,
+    EventResponseStatus, ExternalAudience, Folder, FolderRole, MeetingInvite, Message,
+    NewEventDraft, OutgoingDraft, ProtocolKind,
 };
 use crate::rich_html::{has_markdown_formatting, markdown_to_email_html, parse_ics_invite};
 use crate::secrets::CredentialStore;
@@ -201,6 +202,58 @@ impl GraphBackend {
             profile.email,
             folders.value.len()
         ))
+    }
+
+    /// Reads the out-of-office settings (needs `MailboxSettings.ReadWrite`).
+    pub fn get_auto_reply(&self) -> Result<AutoReplySettings> {
+        let raw: GraphAutoReply = graph_get_json(
+            &format!("{GRAPH_BASE}/me/mailboxSettings/automaticRepliesSetting"),
+            &self.access_token,
+        )
+        .map_err(mailbox_settings_hint)?;
+        Ok(AutoReplySettings {
+            status: AutoReplyStatus::from_graph_str(&raw.status),
+            internal_message: html_to_reader_text(&raw.internal_reply_message)
+                .trim()
+                .to_string(),
+            external_message: html_to_reader_text(&raw.external_reply_message)
+                .trim()
+                .to_string(),
+            external_audience: ExternalAudience::from_graph_str(&raw.external_audience),
+            start: raw
+                .scheduled_start_date_time
+                .as_ref()
+                .and_then(graph_zoned_time),
+            end: raw
+                .scheduled_end_date_time
+                .as_ref()
+                .and_then(graph_zoned_time),
+        })
+    }
+
+    pub fn set_auto_reply(&self, settings: &AutoReplySettings) -> Result<()> {
+        let mut inner = json!({
+            "status": settings.status.as_graph_str(),
+            "externalAudience": settings.external_audience.as_graph_str(),
+            "internalReplyMessage": text_to_reply_html(&settings.internal_message),
+            "externalReplyMessage": text_to_reply_html(&settings.external_message),
+        });
+        if settings.status == AutoReplyStatus::Scheduled {
+            let (Some(start), Some(end)) = (settings.start, settings.end) else {
+                return Err(CoreError::Backend(
+                    "Für einen Zeitraum bitte Beginn und Ende angeben".into(),
+                ));
+            };
+            let fmt = |d: DateTime<Utc>| json!({ "dateTime": d.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" });
+            inner["scheduledStartDateTime"] = fmt(start);
+            inner["scheduledEndDateTime"] = fmt(end);
+        }
+        graph_patch_json(
+            &format!("{GRAPH_BASE}/me/mailboxSettings"),
+            &self.access_token,
+            &json!({ "automaticRepliesSetting": inner }),
+        )
+        .map_err(mailbox_settings_hint)
     }
 
     /// Creates a top-level mail folder; returns it for the local cache.
@@ -1222,6 +1275,70 @@ fn draft_payload(draft: &OutgoingDraft) -> Result<(serde_json::Value, Vec<serde_
     Ok((msg_obj, graph_attachments))
 }
 
+#[derive(Debug, Deserialize)]
+struct GraphAutoReply {
+    #[serde(default)]
+    status: String,
+    #[serde(rename = "externalAudience", default)]
+    external_audience: String,
+    #[serde(rename = "internalReplyMessage", default)]
+    internal_reply_message: String,
+    #[serde(rename = "externalReplyMessage", default)]
+    external_reply_message: String,
+    #[serde(rename = "scheduledStartDateTime", default)]
+    scheduled_start_date_time: Option<GraphZonedTime>,
+    #[serde(rename = "scheduledEndDateTime", default)]
+    scheduled_end_date_time: Option<GraphZonedTime>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphZonedTime {
+    #[serde(rename = "dateTime", default)]
+    date_time: String,
+    #[serde(rename = "timeZone", default)]
+    time_zone: String,
+}
+
+/// Graph answers in the mailbox's time zone (often "W. Europe Standard Time"): UTC as is,
+/// anything else is taken as this machine's local time.
+fn graph_zoned_time(t: &GraphZonedTime) -> Option<DateTime<Utc>> {
+    if t.time_zone.is_empty() || t.time_zone.eq_ignore_ascii_case("UTC") {
+        return parse_graph_datetime(&t.date_time);
+    }
+    let clean = t.date_time.split('.').next().unwrap_or(&t.date_time);
+    let naive = NaiveDateTime::parse_from_str(clean, "%Y-%m-%dT%H:%M:%S").ok()?;
+    chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+/// Plain text → the small HTML Outlook shows for automatic replies.
+fn text_to_reply_html(text: &str) -> String {
+    let escaped = text
+        .trim()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<html><body>{}</body></html>",
+        escaped.replace('\n', "<br>")
+    )
+}
+
+/// A 403 on mailbox settings means the login predates the `MailboxSettings` permission.
+fn mailbox_settings_hint(err: CoreError) -> CoreError {
+    let msg = err.to_string();
+    if msg.contains("HTTP 403") || msg.contains("AccessDenied") {
+        CoreError::Backend(format!(
+            "{msg} – bitte das Konto neu anmelden, damit die Berechtigung \
+             „MailboxSettings.ReadWrite“ erteilt wird"
+        ))
+    } else {
+        err
+    }
+}
+
 fn parse_graph_datetime(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         return Some(dt.with_timezone(&Utc));
@@ -1473,6 +1590,40 @@ fn display_name_for_graph_folder(display_name: &str, role: FolderRole) -> String
         FolderRole::Trash => "Papierkorb".into(),
         FolderRole::Spam => "Spam".into(),
         FolderRole::Custom => display_name.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod auto_reply_tests {
+    use super::*;
+
+    #[test]
+    fn auto_reply_text_and_times() {
+        assert_eq!(
+            text_to_reply_html("Bin weg <bis Montag>\nGruß"),
+            "<html><body>Bin weg &lt;bis Montag&gt;<br>Gruß</body></html>"
+        );
+        let utc = GraphZonedTime {
+            date_time: "2026-12-24T08:00:00.0000000".into(),
+            time_zone: "UTC".into(),
+        };
+        assert_eq!(
+            graph_zoned_time(&utc).unwrap().to_rfc3339(),
+            "2026-12-24T08:00:00+00:00"
+        );
+        let raw: GraphAutoReply = serde_json::from_str(
+            r#"{"status":"scheduled","externalAudience":"contactsOnly",
+                "internalReplyMessage":"<p>Hallo</p>","externalReplyMessage":""}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AutoReplyStatus::from_graph_str(&raw.status),
+            AutoReplyStatus::Scheduled
+        );
+        assert_eq!(
+            ExternalAudience::from_graph_str(&raw.external_audience),
+            ExternalAudience::ContactsOnly
+        );
     }
 }
 

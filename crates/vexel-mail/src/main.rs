@@ -42,10 +42,11 @@ use vexel_mail_core::store::DEFAULT_LIST_LIMIT;
 use vexel_mail_core::{
     delete_token_bundle, fetch_profile, guess_imap_smtp_hosts, login_pkce_loopback,
     parse_mailto_uri, poll_device_code, sanitize_html_for_browser, save_token_bundle,
-    seed_demo_data_if_empty, start_device_code, Account, AccountConfig, AppConfig, CalendarEvent,
-    Contact, ContactSource, CredentialStore, Folder, FolderRole, FolderSelection, GraphBackend,
-    ImapBackend, ListFilter, MailStore, MailboxCounts, Message, NewEventDraft, OutboxItem,
-    OutgoingDraft, ProtocolKind, SecretStorageKind,
+    seed_demo_data_if_empty, start_device_code, Account, AccountConfig, AppConfig,
+    AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, ContactSource, CredentialStore,
+    Folder, FolderRole, FolderSelection, GraphBackend, ImapBackend, ListFilter, MailStore,
+    MailboxCounts, Message, NewEventDraft, OutboxItem, OutgoingDraft, ProtocolKind,
+    SecretStorageKind,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
@@ -867,6 +868,63 @@ impl MailApp {
     }
 
     /// First click on a destructive button arms it ("Wirklich?"), the second one confirms.
+    fn save_auto_reply(&mut self) {
+        let ar = &mut self.account_modal.auto_reply;
+        if ar.loading {
+            return;
+        }
+        let text = |t: &TextInput| t.text().trim().replace("\\n", "\n");
+        let internal = text(&ar.internal);
+        let external = text(&ar.external);
+        let (mut start, mut end) = (None, None);
+        if ar.status == AutoReplyStatus::Scheduled {
+            let parse = |t: &TextInput| parse_local_datetime(t.text()).map(local_to_utc);
+            match (parse(&ar.start), parse(&ar.end)) {
+                (Some(a), Some(b)) if b > a => {
+                    start = Some(a);
+                    end = Some(b);
+                }
+                (Some(_), Some(_)) => {
+                    ar.error_msg = Some("Das Ende muss nach dem Beginn liegen.".into());
+                    self.dirty = true;
+                    return;
+                }
+                _ => {
+                    ar.error_msg =
+                        Some("Beginn und Ende bitte als TT.MM.JJJJ HH:MM angeben.".into());
+                    self.dirty = true;
+                    return;
+                }
+            }
+        }
+        if ar.status != AutoReplyStatus::Disabled && internal.is_empty() {
+            ar.error_msg = Some("Bitte einen Antworttext eingeben.".into());
+            self.focus = FocusTarget::AutoReplyInternal;
+            self.dirty = true;
+            return;
+        }
+        let settings = AutoReplySettings {
+            status: ar.status,
+            external_message: if external.is_empty() {
+                internal.clone()
+            } else {
+                external
+            },
+            internal_message: internal,
+            external_audience: ar.audience,
+            start,
+            end,
+        };
+        let account_id = ar.account_id.clone();
+        ar.open = false;
+        self.focus = FocusTarget::None;
+        self.worker.send(WorkerCmd::SaveAutoReply {
+            account_id,
+            settings,
+        });
+        self.set_status("Abwesenheitsnotiz wird gespeichert…");
+    }
+
     fn open_folder_modal(&mut self) {
         let is_remote = |id: &str, accounts: &[Account]| {
             accounts.iter().any(|a| {
@@ -1192,8 +1250,34 @@ impl MailApp {
                     self.reload_from_store();
                     self.set_status(format!("Konto '{acc_id}' entfernt"));
                 }
+                WorkerEvent::AutoReplyLoaded {
+                    account_id,
+                    settings,
+                } => {
+                    let ar = &mut self.account_modal.auto_reply;
+                    if ar.open && ar.account_id == account_id {
+                        ar.loading = false;
+                        ar.status = settings.status;
+                        ar.audience = settings.external_audience;
+                        let show = |t: &str| t.replace('\n', "\\n");
+                        ar.internal.set_text(show(&settings.internal_message));
+                        ar.external.set_text(show(&settings.external_message));
+                        let fmt = |d: chrono::DateTime<Utc>| {
+                            d.with_timezone(&Local).format("%d.%m.%Y %H:%M").to_string()
+                        };
+                        ar.start
+                            .set_text(settings.start.map(fmt).unwrap_or_default());
+                        ar.end.set_text(settings.end.map(fmt).unwrap_or_default());
+                        self.focus = FocusTarget::AutoReplyInternal;
+                        self.dirty = true;
+                    }
+                }
                 WorkerEvent::Error(err) => {
                     self.syncing = false;
+                    if self.account_modal.auto_reply.open && self.account_modal.auto_reply.loading {
+                        self.account_modal.auto_reply.loading = false;
+                        self.account_modal.auto_reply.error_msg = Some(err.clone());
+                    }
                     if self.account_modal.open {
                         self.account_modal.m365_prompt = None;
                         self.account_modal.error_msg = Some(err.clone());
@@ -2265,6 +2349,57 @@ impl MailApp {
                 }
                 self.select_message_by_id(id);
             }
+            UiHit::AutoReplyOpen => {
+                if let Some(id) = self.account_modal.manage_selected_id.clone() {
+                    let ar = &mut self.account_modal.auto_reply;
+                    ar.open = true;
+                    ar.loading = true;
+                    ar.account_id = id.clone();
+                    ar.error_msg = None;
+                    for input in [
+                        &mut ar.start,
+                        &mut ar.end,
+                        &mut ar.internal,
+                        &mut ar.external,
+                    ] {
+                        input.clear();
+                    }
+                    self.worker
+                        .send(WorkerCmd::LoadAutoReply { account_id: id });
+                    self.focus = FocusTarget::None;
+                    self.dirty = true;
+                }
+            }
+            UiHit::AutoReplyClose => {
+                self.account_modal.auto_reply.open = false;
+                self.focus = FocusTarget::None;
+                self.dirty = true;
+            }
+            UiHit::AutoReplySetStatus(st) => {
+                let ar = &mut self.account_modal.auto_reply;
+                ar.status = st;
+                if st == AutoReplyStatus::Scheduled && ar.start.text().trim().is_empty() {
+                    // Sensible default: from now until tomorrow evening.
+                    let now = Local::now();
+                    ar.start.set_text(now.format("%d.%m.%Y %H:%M").to_string());
+                    let end = (now + chrono::Duration::days(1))
+                        .date_naive()
+                        .and_hms_opt(18, 0, 0)
+                        .unwrap_or(now.naive_local());
+                    ar.end.set_text(end.format("%d.%m.%Y %H:%M").to_string());
+                }
+                self.dirty = true;
+            }
+            UiHit::AutoReplyCycleAudience => {
+                let ar = &mut self.account_modal.auto_reply;
+                ar.audience = ar.audience.next();
+                self.dirty = true;
+            }
+            UiHit::AutoReplyField(ft) => {
+                self.focus = ft;
+                self.dirty = true;
+            }
+            UiHit::AutoReplySave => self.save_auto_reply(),
             UiHit::OpenOutbox => {
                 self.outbox = self.store.outbox_list().unwrap_or_default();
                 self.outbox_open = true;
@@ -3322,6 +3457,52 @@ impl MailApp {
             return;
         }
 
+        if self.account_modal.open && self.account_modal.auto_reply.open {
+            let scheduled = self.account_modal.auto_reply.status == AutoReplyStatus::Scheduled;
+            let mut order = vec![
+                FocusTarget::AutoReplyInternal,
+                FocusTarget::AutoReplyExternal,
+            ];
+            if scheduled {
+                order.insert(0, FocusTarget::AutoReplyEnd);
+                order.insert(0, FocusTarget::AutoReplyStart);
+            }
+            match keysym {
+                Keysym::Escape => {
+                    self.account_modal.auto_reply.open = false;
+                    self.focus = FocusTarget::None;
+                }
+                Keysym::Tab | Keysym::ISO_Left_Tab => {
+                    let back = shift || keysym == Keysym::ISO_Left_Tab;
+                    let idx = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+                    let next = if back {
+                        (idx + order.len() - 1) % order.len()
+                    } else {
+                        (idx + 1) % order.len()
+                    };
+                    self.focus = order[next];
+                }
+                _ => {
+                    let ar = &mut self.account_modal.auto_reply;
+                    let target = match self.focus {
+                        FocusTarget::AutoReplyStart => &mut ar.start,
+                        FocusTarget::AutoReplyEnd => &mut ar.end,
+                        FocusTarget::AutoReplyExternal => &mut ar.external,
+                        FocusTarget::AutoReplyInternal => &mut ar.internal,
+                        _ => return,
+                    };
+                    let key = keysym_to_input_key(keysym, utf8);
+                    if let TextInputEvent::Submitted =
+                        target.handle_key(key, utf8, ctrl, shift, alt)
+                    {
+                        self.save_auto_reply();
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         // Account modal keyboard handling
         if self.account_modal.open {
             if keysym == Keysym::Escape {
@@ -3700,6 +3881,20 @@ fn desktop_exec_quote(path: &str) -> String {
     out.push('"');
     // The string-level escape (`\\` → `\`) is applied before the quoting rules.
     out.replace('\\', "\\\\")
+}
+
+/// "24.12.2026 08:00", "2026-12-24 08:00" or a bare date (midnight).
+fn parse_local_datetime(raw: &str) -> Option<NaiveDateTime> {
+    let raw = raw.trim();
+    for fmt in ["%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M", "%d.%m.%y %H:%M"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(raw, fmt) {
+            return Some(dt);
+        }
+    }
+    ["%d.%m.%Y", "%Y-%m-%d"]
+        .iter()
+        .find_map(|fmt| NaiveDate::parse_from_str(raw, fmt).ok())
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
 }
 
 /// Local wall-clock time → UTC, DST-safe. The old fallback treated times that are ambiguous
@@ -4577,6 +4772,25 @@ fn write_private_preview(html: &str) -> std::io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_datetimes_parse() {
+        use chrono::NaiveDate;
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        assert_eq!(
+            super::parse_local_datetime(" 24.12.2026 08:30 "),
+            d.and_hms_opt(8, 30, 0)
+        );
+        assert_eq!(
+            super::parse_local_datetime("2026-12-24 08:30"),
+            d.and_hms_opt(8, 30, 0)
+        );
+        assert_eq!(
+            super::parse_local_datetime("24.12.2026"),
+            d.and_hms_opt(0, 0, 0)
+        );
+        assert_eq!(super::parse_local_datetime("morgen"), None);
+    }
+
     #[test]
     fn reminder_texts() {
         use vexel_mail_core::{CalendarEvent, EventResponseStatus};

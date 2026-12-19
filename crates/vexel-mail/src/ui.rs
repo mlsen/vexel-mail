@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use vexel_mail_core::{
-    count_external_images, parse_message_blocks, Account, CalendarEvent, Contact,
+    count_external_images, parse_message_blocks, Account, AutoReplyStatus, CalendarEvent, Contact,
     EventResponseStatus, Folder, FolderRole, FolderSelection, ListFilter, MailboxCounts,
     MailtoIntent, Message, OutboxItem, OutgoingDraft, ProtocolKind, RichBlock,
 };
@@ -12,10 +12,10 @@ use vexel_ui::{
 };
 
 use crate::views::{
-    render_account_manage_tab, render_calendar_view, render_contacts_view, render_folder_modal,
-    render_move_folder_modal, render_new_contact_modal, render_new_event_modal,
-    render_outbox_modal, AppMode, ContactFilter, FolderModalState, MoveFolderModalState,
-    NewContactModalState, NewEventModalState, ViewPalette,
+    render_account_manage_tab, render_auto_reply_modal, render_calendar_view, render_contacts_view,
+    render_folder_modal, render_move_folder_modal, render_new_contact_modal,
+    render_new_event_modal, render_outbox_modal, AppMode, AutoReplyModalState, ContactFilter,
+    FolderModalState, MoveFolderModalState, NewContactModalState, NewEventModalState, ViewPalette,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,10 @@ pub enum FocusTarget {
     None,
     Search,
     FolderName,
+    AutoReplyStart,
+    AutoReplyEnd,
+    AutoReplyInternal,
+    AutoReplyExternal,
     QuickReply,
     ComposeTo,
     ComposeCc,
@@ -198,6 +202,12 @@ pub enum UiHit {
     FolderRenameStart(String),
     FolderDelete(String),
     OpenOutbox,
+    AutoReplyOpen,
+    AutoReplyClose,
+    AutoReplySetStatus(AutoReplyStatus),
+    AutoReplyCycleAudience,
+    AutoReplyField(FocusTarget),
+    AutoReplySave,
     /// Open another mail of the conversation shown under the current one.
     OpenConversationMessage(String),
     OutboxClose,
@@ -228,6 +238,8 @@ pub struct AccountModalState {
     pub manage_name: TextInput,
     pub manage_signature: TextInput,
     pub manage_reply_to: TextInput,
+    /// Out-of-office sub-dialog of the selected Microsoft 365 account.
+    pub auto_reply: AutoReplyModalState,
     pub error_msg: Option<String>,
 }
 
@@ -268,6 +280,7 @@ impl AccountModalState {
             manage_name,
             manage_signature,
             manage_reply_to,
+            auto_reply: AutoReplyModalState::new(),
             error_msg: None,
         }
     }
@@ -4321,7 +4334,7 @@ impl MailRenderer {
                 AccountModalTab::Exchange365 => 278.0 * s + prompt_h,
                 // Grows with the account list (it used to show only the first four accounts).
                 AccountModalTab::Manage => {
-                    381.0 * s
+                    414.0 * s
                         + (input.accounts.len().clamp(4, MAX_MANAGED_ACCOUNTS_SHOWN) - 4) as f32
                             * 34.0
                             * s
@@ -5012,6 +5025,29 @@ impl MailRenderer {
         {
             self.hits
                 .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
+        }
+        if account_modal.open && account_modal.auto_reply.open {
+            self.hits
+                .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
+            let name = input
+                .accounts
+                .iter()
+                .find(|a| a.id == account_modal.auto_reply.account_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            render_auto_reply_modal(
+                canvas,
+                text,
+                &pal,
+                &mut account_modal.auto_reply,
+                &name,
+                input.focus,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
         }
         if input.outbox_open {
             render_outbox_modal(
