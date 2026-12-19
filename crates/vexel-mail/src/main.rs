@@ -62,7 +62,7 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::theme::{next_builtin_theme, resolve_initial_theme};
+use crate::theme::{is_last_builtin_theme, next_builtin_theme, resolve_initial_theme};
 use crate::ui::{
     AccountModalState, AccountModalTab, ComposeState, FocusTarget, M365AuthUiPrompt,
     MailRenderInput, MailRenderer, UiHit,
@@ -2996,9 +2996,21 @@ impl MailApp {
                 self.dirty = true;
             }
             UiHit::CycleTheme => {
-                self.follow_wm_theme = false;
-                self.theme = next_builtin_theme(&self.theme.meta.id);
-                self.set_status(format!("Theme: {}", self.theme.meta.name));
+                // Frappé → Macchiato → Mocha → Latte → back to following VEXEL DE (if running
+                // there); once left, the DE theme used to be gone until a restart.
+                let wm_theme = (!self.follow_wm_theme
+                    && is_last_builtin_theme(&self.theme.meta.id))
+                .then(vexel_ui::query_wm_theme)
+                .flatten();
+                if let Some(t) = wm_theme {
+                    self.theme = t;
+                    self.follow_wm_theme = true;
+                    self.set_status(format!("Theme: wie VEXEL DE ({})", self.theme.meta.name));
+                } else {
+                    self.follow_wm_theme = false;
+                    self.theme = next_builtin_theme(&self.theme.meta.id);
+                    self.set_status(format!("Theme: {}", self.theme.meta.name));
+                }
             }
             UiHit::SelectFolder(sel) => {
                 if let FolderSelection::CustomFolder {

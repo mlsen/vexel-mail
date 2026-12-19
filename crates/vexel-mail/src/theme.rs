@@ -47,6 +47,12 @@ pub fn resolve_initial_theme(
     (default_fallback_theme(), false)
 }
 
+/// Whether cycling on from this theme wraps around to the first one.
+pub fn is_last_builtin_theme(current_id: &str) -> bool {
+    let short = current_id.strip_prefix("catppuccin-").unwrap_or(current_id);
+    BUILTIN_THEME_IDS.last() == Some(&short)
+}
+
 pub fn next_builtin_theme(current_id: &str) -> Theme {
     let short = current_id.strip_prefix("catppuccin-").unwrap_or(current_id);
     let idx = BUILTIN_THEME_IDS
@@ -69,6 +75,8 @@ mod tests {
         }
         let next = next_builtin_theme("catppuccin-frappe");
         assert_eq!(next.meta.id, "catppuccin-macchiato");
+        assert!(is_last_builtin_theme("catppuccin-latte"));
+        assert!(!is_last_builtin_theme("catppuccin-frappe"));
         let wrapped = next_builtin_theme("catppuccin-latte");
         assert_eq!(wrapped.meta.id, "catppuccin-frappe");
     }
