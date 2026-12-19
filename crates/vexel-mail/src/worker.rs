@@ -38,6 +38,8 @@ pub enum WorkerCmd {
         query: String,
     },
     SendDraft(OutgoingDraft),
+    /// Store an unfinished mail in the account's Drafts folder (server, else local cache).
+    SaveDraft(OutgoingDraft),
     SetRead {
         account_id: String,
         folder_remote: String,
@@ -619,6 +621,59 @@ fn run_worker_loop(
                 });
             }
 
+            WorkerCmd::SaveDraft(draft) => {
+                let acc = find_account(&mut accounts, &draft.account_id, watchers, self_cmd_tx);
+                let drafts_folder = store
+                    .folder_by_role(&draft.account_id, FolderRole::Drafts)
+                    .ok()
+                    .flatten();
+                let remote = match (&acc, &drafts_folder) {
+                    (Some(acc), Some(folder)) => match acc.protocol {
+                        ProtocolKind::Imap => Some(
+                            ImapBackend::from_config(acc, &secrets)
+                                .and_then(|b| b.save_draft(&draft, &folder.remote_name)),
+                        ),
+                        ProtocolKind::Exchange365 => Some(
+                            GraphBackend::from_config(acc, &secrets)
+                                .and_then(|b| b.save_draft(&draft)),
+                        ),
+                        ProtocolKind::ExchangeOnPrem => None,
+                    },
+                    _ => None,
+                };
+                let saved = match remote {
+                    Some(Ok(())) => {
+                        if let (Some(acc), Some(folder)) = (&acc, drafts_folder) {
+                            let _ = self_cmd_tx.send(WorkerCmd::SyncFolder {
+                                account_id: acc.id.clone(),
+                                folder_id: folder.id,
+                            });
+                        }
+                        Ok("Entwurf gespeichert".to_string())
+                    }
+                    // Server unreachable or no server: never lose the text, keep it locally.
+                    Some(Err(err)) => store
+                        .record_local_draft(&draft)
+                        .map(|_| format!("Entwurf nur lokal gespeichert ({err})"))
+                        .map_err(|e| format!("Entwurf konnte nicht gespeichert werden: {e}")),
+                    None => store
+                        .record_local_draft(&draft)
+                        .map(|_| "Entwurf lokal gespeichert".to_string())
+                        .map_err(|e| format!("Entwurf konnte nicht gespeichert werden: {e}")),
+                };
+                match saved {
+                    Ok(msg) => {
+                        // The new copy replaces the version the compose window was opened from.
+                        if let Some(prev) = draft.draft_id.as_deref() {
+                            delete_message_everywhere(&store, &accounts, &secrets, prev);
+                        }
+                        emit(WorkerEvent::StoreChanged);
+                        emit(WorkerEvent::Info(msg));
+                    }
+                    Err(msg) => emit(WorkerEvent::Error(msg)),
+                }
+            }
+
             WorkerCmd::SendDraft(draft) => {
                 let send_failed = |error: String| {
                     emit(WorkerEvent::SendFailed {
@@ -635,6 +690,9 @@ fn run_worker_loop(
                 else {
                     if vexel_mail_core::store::DEMO_ACCOUNT_IDS.contains(&draft.account_id.as_str())
                     {
+                        if let Some(prev) = draft.draft_id.as_deref() {
+                            let _ = store.delete_message(prev);
+                        }
                         match store.record_sent_draft(&draft) {
                             Ok(_) => emit(WorkerEvent::MailSent(
                                 "Lokal gespeichert (Demo-Konto / Gesendet)".into(),
@@ -726,6 +784,9 @@ fn run_worker_loop(
                             (false, _) => {
                                 let _ = store.record_sent_draft(&draft);
                             }
+                        }
+                        if let Some(prev) = draft.draft_id.as_deref() {
+                            delete_message_everywhere(&store, &accounts, &secrets, prev);
                         }
                         emit(WorkerEvent::MailSent(format!(
                             "Gesendet an {}",
@@ -1284,6 +1345,40 @@ fn finish_m365_login(
 
     watchers.start(&cfg, self_cmd_tx);
     let _ = self_cmd_tx.send(WorkerCmd::SyncAccount(cfg.id));
+}
+
+/// Deletes a mail on its server (if it has a server copy) and from the cache. Best effort:
+/// used for drafts that were sent or replaced, where a leftover copy is only clutter.
+fn delete_message_everywhere(
+    store: &MailStore,
+    accounts: &[AccountConfig],
+    secrets: &CredentialStore,
+    message_id: &str,
+) {
+    let Ok(Some(msg)) = store.get_message(message_id) else {
+        return;
+    };
+    if !is_local_only_uid(&msg.remote_uid) {
+        if let Some(acc) = accounts.iter().find(|a| a.id == msg.account_id) {
+            let res = match acc.protocol {
+                ProtocolKind::Imap => {
+                    let folder = store.folder_by_id(&msg.folder_id).ok().flatten();
+                    match folder {
+                        Some(f) => ImapBackend::from_config(acc, secrets)
+                            .and_then(|b| b.delete_remote(&f.remote_name, &msg.remote_uid)),
+                        None => Ok(()),
+                    }
+                }
+                ProtocolKind::Exchange365 => GraphBackend::from_config(acc, secrets)
+                    .and_then(|b| b.delete_remote(&msg.remote_uid)),
+                ProtocolKind::ExchangeOnPrem => Ok(()),
+            };
+            if let Err(err) = res {
+                warn!(message = %message_id, error = %err, "could not delete old draft on server");
+            }
+        }
+    }
+    let _ = store.delete_message(message_id);
 }
 
 /// Spawns a helper (xdg-open, …) without leaving a zombie: a thread reaps it.

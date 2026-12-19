@@ -8,6 +8,7 @@ license.workspace = true
 chrono.workspace = true
 clap.workspace = true
 libc = "0.2"
+serde_json.workspace = true
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
 toml.workspace = true
 tracing.workspace = true

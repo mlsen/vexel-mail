@@ -116,6 +116,10 @@ pub enum UiHit {
     ComposePickAutocomplete(FocusTarget, String),
     ComposeSend,
     ComposeDiscard,
+    /// Footer "Speichern": keep the mail as a draft and close the window.
+    ComposeSaveDraft,
+    /// "Bearbeiten" on a mail in a Drafts folder.
+    EditDraft,
     AccountClose,
     AccountTabSelect(AccountModalTab),
     AccountFieldName,
@@ -740,6 +744,8 @@ pub struct ComposeState {
     pub attach_path_open: bool,
     pub attach_path_input: TextInput,
     pub in_reply_to: Option<String>,
+    /// The saved draft being continued (replaced on save, deleted on send).
+    pub draft_id: Option<String>,
 }
 
 impl ComposeState {
@@ -766,6 +772,7 @@ impl ComposeState {
             attach_path_open: false,
             attach_path_input,
             in_reply_to: None,
+            draft_id: None,
         }
     }
 
@@ -787,6 +794,7 @@ impl ComposeState {
         self.attach_path_open = false;
         self.attach_path_input.clear();
         self.in_reply_to = None;
+        self.draft_id = None;
         if let Some(sig) = signature.map(str::trim).filter(|s| !s.is_empty()) {
             let expanded = sig.replace("\\n", "\n");
             self.body.insert_str(&format!("\n\n-- \n{expanded}"));
@@ -811,6 +819,7 @@ impl ComposeState {
         self.body.col = 0;
         self.attachments = draft.attachments.clone();
         self.in_reply_to = draft.in_reply_to.clone();
+        self.draft_id = draft.draft_id.clone();
     }
 
     pub fn open_reply(
@@ -2485,7 +2494,11 @@ impl MailRenderer {
                 let gap = 4.0 * s;
                 // (label, width, priority: lower = kept longer, hit, label color, font size)
                 let actions: [(&str, f32, u8, UiHit, Color, f32); 8] = [
-                    ("Antworten", 68.0, 0, UiHit::ReplyBtn, c_text, 10.8),
+                    if msg.folder_role == FolderRole::Drafts {
+                        ("Bearbeiten", 72.0, 0, UiHit::EditDraft, c_accent, 10.8)
+                    } else {
+                        ("Antworten", 68.0, 0, UiHit::ReplyBtn, c_text, 10.8)
+                    },
                     ("Allen", 42.0, 5, UiHit::ReplyAllBtn, c_text_sec, 10.6),
                     ("Weiterl.", 54.0, 4, UiHit::ForwardBtn, c_text_sec, 10.6),
                     (
@@ -3625,20 +3638,42 @@ impl MailRenderer {
 
             let send_w = 88.0 * s;
             let disc_w = 82.0 * s;
+            let save_w = 84.0 * s;
             let b_y = foot_y + (foot_h - 26.0 * s) * 0.5;
             let send_r = UiRect::new(mx0 + mw - 12.0 * s - send_w, b_y, send_w, 26.0 * s);
-            let disc_r = UiRect::new(send_r.x - 8.0 * s - disc_w, b_y, disc_w, 26.0 * s);
+            let save_r = UiRect::new(send_r.x - 8.0 * s - save_w, b_y, save_w, 26.0 * s);
+            let disc_r = UiRect::new(save_r.x - 8.0 * s - disc_w, b_y, disc_w, 26.0 * s);
+            draw_subtle_button(
+                canvas,
+                text,
+                save_r,
+                "Speichern",
+                save_r.contains(mx, my),
+                c_bg,
+                c_hover,
+                c_border_soft,
+                c_text,
+                ui_font,
+                11.8 * s,
+                s,
+            );
+            self.hits.push((save_r, UiHit::ComposeSaveDraft));
+            let discard_armed = input.armed_delete == Some(&UiHit::ComposeDiscard);
 
             draw_subtle_button(
                 canvas,
                 text,
                 disc_r,
-                "Verwerfen",
-                disc_r.contains(mx, my),
+                if discard_armed {
+                    "Wirklich?"
+                } else {
+                    "Verwerfen"
+                },
+                disc_r.contains(mx, my) || discard_armed,
                 c_bg,
-                c_hover,
+                c_err.with_alpha(36),
                 c_border_soft,
-                c_text_sec,
+                if discard_armed { c_err } else { c_text_sec },
                 ui_font,
                 11.8 * s,
                 s,

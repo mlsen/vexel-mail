@@ -286,7 +286,7 @@ pub fn forward_subject(subject: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutgoingDraft {
     pub account_id: String,
     pub to: Vec<String>,
@@ -297,6 +297,21 @@ pub struct OutgoingDraft {
     /// Local filesystem paths of files attached to this outgoing draft.
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// Local message id of the saved draft this mail continues: replaced when the draft is
+    /// saved again, deleted once the mail is sent.
+    #[serde(default)]
+    pub draft_id: Option<String>,
+}
+
+impl OutgoingDraft {
+    /// Whether there is anything worth keeping (an empty compose window is not a draft).
+    pub fn has_content(&self) -> bool {
+        !self.to.is_empty()
+            || !self.cc.is_empty()
+            || !self.subject.trim().is_empty()
+            || !self.body_text.trim().is_empty()
+            || !self.attachments.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

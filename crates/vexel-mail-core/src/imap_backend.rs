@@ -409,7 +409,9 @@ impl ImapBackend {
                     remote_uid: uid.to_string(),
                     sender_name: parsed.sender_name,
                     sender_email: parsed.sender_email,
-                    recipients: if parsed.recipients.is_empty() {
+                    // A draft without recipients must reopen with an empty "An" field.
+                    recipients: if parsed.recipients.is_empty() && folder.role != FolderRole::Drafts
+                    {
                         vec![self.cfg.email.clone()]
                     } else {
                         parsed.recipients
@@ -635,20 +637,14 @@ impl ImapBackend {
         res
     }
 
-    /// Sends an outgoing draft via SMTP (TLS on 465 or STARTTLS on 587) and optionally
-    /// appends a copy to the IMAP `Sent` folder (`sent_remote_name`). Returns whether the
-    /// server now holds a copy in its Sent folder (APPEND succeeded or Gmail saves it itself),
-    /// so the caller knows whether a local copy is needed.
-    /// `thread`: `(Message-ID, References)` of the mail being replied to (ids without brackets),
-    /// so the reply lands in the same thread in the recipient's client.
-    pub fn send_smtp(
+    /// Builds the RFC 5322 message for `draft` (From, Message-ID, threading headers, text or
+    /// Markdown→HTML alternative, attachments).
+    fn build_message(
         &self,
         draft: &OutgoingDraft,
-        sent_remote_name: Option<&str>,
         thread: Option<(&str, &str)>,
-    ) -> Result<bool> {
-        let smtp_host = self.smtp_host()?;
-        let smtp_port = self.cfg.effective_smtp_port();
+        for_draft: bool,
+    ) -> Result<LettreMessage> {
         let from_addr = self
             .cfg
             .email
@@ -691,20 +687,42 @@ impl ImapBackend {
                 .references(refs.join(" "));
         }
 
-        if draft.to.is_empty() {
+        if draft.to.is_empty() && !for_draft {
             return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
         }
-        for rcpt in &draft.to {
-            let mb: Mailbox = rcpt.parse().map_err(|e| {
-                CoreError::Backend(format!("Ungültige Empfängeradresse '{rcpt}': {e}"))
-            })?;
-            builder = builder.to(mb);
+        let mut any_rcpt = false;
+        for (kind, list) in [("Empfänger", &draft.to), ("CC", &draft.cc)] {
+            for rcpt in list {
+                let mb: Mailbox = match rcpt.parse() {
+                    Ok(mb) => mb,
+                    // A draft may hold a half-typed address; it is not sent anywhere.
+                    Err(_) if for_draft => continue,
+                    Err(e) => {
+                        return Err(CoreError::Backend(format!(
+                            "Ungültige {kind}-Adresse '{rcpt}': {e}"
+                        )))
+                    }
+                };
+                any_rcpt = true;
+                builder = if kind == "CC" {
+                    builder.cc(mb)
+                } else {
+                    builder.to(mb)
+                };
+            }
         }
-        for cc in &draft.cc {
-            let mb: Mailbox = cc
+        if !any_rcpt {
+            // lettre derives the SMTP envelope from the recipients and refuses an empty one;
+            // a draft without recipients gets an explicit (never used) envelope instead.
+            let me: lettre::Address = self
+                .cfg
+                .email
+                .trim()
                 .parse()
-                .map_err(|e| CoreError::Backend(format!("Ungültige CC-Adresse '{cc}': {e}")))?;
-            builder = builder.cc(mb);
+                .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
+            let env = lettre::address::Envelope::new(Some(me.clone()), vec![me])
+                .map_err(|e| CoreError::Backend(format!("Envelope: {e}")))?;
+            builder = builder.envelope(env);
         }
 
         let email = if draft.attachments.is_empty() {
@@ -760,6 +778,62 @@ impl ImapBackend {
             })?
         };
 
+        Ok(email)
+    }
+
+    /// Stores `draft` in the server's Drafts folder (`IMAP APPEND` with `\\Draft`), so it can
+    /// be continued here or in any other client.
+    pub fn save_draft(&self, draft: &OutgoingDraft, drafts_remote: &str) -> Result<()> {
+        let email = self.build_message(draft, None, true)?;
+        let raw = email.formatted();
+        let mut sess = self.connect()?;
+        let res = sess
+            .append_with_flags(drafts_remote, &raw, &[Flag::Seen, Flag::Draft])
+            .map_err(|e| CoreError::Backend(format!("IMAP APPEND {drafts_remote}: {e}")));
+        let _ = sess.logout();
+        res
+    }
+
+    /// Permanently removes one mail (`\\Deleted` + `UID EXPUNGE` where supported).
+    pub fn delete_remote(&self, folder_remote: &str, remote_uid: &str) -> Result<()> {
+        let mut session = self.connect()?;
+        let res = (|| {
+            session
+                .select(folder_remote)
+                .map_err(|e| CoreError::Backend(format!("IMAP SELECT {folder_remote}: {e}")))?;
+            let has_uidplus = session
+                .capabilities()
+                .map(|c| c.has_str("UIDPLUS"))
+                .unwrap_or(false);
+            session
+                .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
+                .map_err(|e| CoreError::Backend(format!("IMAP UID STORE Deleted failed: {e}")))?;
+            if has_uidplus {
+                session
+                    .uid_expunge(remote_uid)
+                    .map_err(|e| CoreError::Backend(format!("IMAP UID EXPUNGE failed: {e}")))?;
+            }
+            Ok(())
+        })();
+        let _ = session.logout();
+        res
+    }
+
+    /// Sends an outgoing draft via SMTP (TLS on 465 or STARTTLS on 587) and optionally
+    /// appends a copy to the IMAP `Sent` folder (`sent_remote_name`). Returns whether the
+    /// server now holds a copy in its Sent folder (APPEND succeeded or Gmail saves it itself),
+    /// so the caller knows whether a local copy is needed.
+    /// `thread`: `(Message-ID, References)` of the mail being replied to (ids without brackets),
+    /// so the reply lands in the same thread in the recipient's client.
+    pub fn send_smtp(
+        &self,
+        draft: &OutgoingDraft,
+        sent_remote_name: Option<&str>,
+        thread: Option<(&str, &str)>,
+    ) -> Result<bool> {
+        let smtp_host = self.smtp_host()?;
+        let smtp_port = self.cfg.effective_smtp_port();
+        let email = self.build_message(draft, thread, false)?;
         let raw_rfc822 = email.formatted();
 
         let creds = Credentials::new(

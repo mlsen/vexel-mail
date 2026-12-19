@@ -1566,26 +1566,64 @@ impl MailStore {
     }
 
     pub fn record_sent_draft(&self, draft: &OutgoingDraft) -> Result<Message> {
+        self.record_local_copy(draft, FolderRole::Sent)
+    }
+
+    /// Keeps a draft only in the local cache (demo accounts, or the server was unreachable).
+    /// Its attachments stay as references to the local files so the draft can be reopened.
+    pub fn record_local_draft(&self, draft: &OutgoingDraft) -> Result<Message> {
+        self.record_local_copy(draft, FolderRole::Drafts)
+    }
+
+    fn record_local_copy(&self, draft: &OutgoingDraft, role: FolderRole) -> Result<Message> {
         let account = self
             .list_accounts()?
             .into_iter()
             .find(|a| a.id == draft.account_id)
             .ok_or_else(|| CoreError::NotFound(draft.account_id.clone()))?;
 
-        let sent_folder = match self.folder_by_role(&account.id, FolderRole::Sent)? {
+        let (suffix, name, remote) = match role {
+            FolderRole::Drafts => ("drafts", "Entwürfe", "Drafts"),
+            _ => ("sent", "Gesendet", "Sent"),
+        };
+        let sent_folder = match self.folder_by_role(&account.id, role)? {
             Some(f) => f.id,
             None => {
-                let id = format!("{}-sent", account.id);
+                let id = format!("{}-{suffix}", account.id);
                 self.upsert_folder(&Folder {
                     id: id.clone(),
                     account_id: account.id.clone(),
-                    name: "Gesendet".into(),
-                    remote_name: "Sent".into(),
-                    role: FolderRole::Sent,
+                    name: name.into(),
+                    remote_name: remote.into(),
+                    role,
                     unread_count: 0,
                 })?;
                 id
             }
+        };
+        let msg_uuid = Uuid::new_v4();
+        let attachments = if role == FolderRole::Drafts {
+            draft
+                .attachments
+                .iter()
+                .enumerate()
+                .map(|(idx, path)| {
+                    let p = Path::new(path);
+                    Attachment {
+                        id: format!("msg-{msg_uuid}:att:{idx}"),
+                        filename: p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("anhang")
+                            .to_string(),
+                        mime_type: "application/octet-stream".into(),
+                        size_bytes: fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                        local_path: Some(path.clone()),
+                    }
+                })
+                .collect()
+        } else {
+            vec![]
         };
 
         let snippet: String = draft
@@ -1598,11 +1636,11 @@ impl MailStore {
             .collect();
 
         let msg = Message {
-            id: format!("msg-sent-{}", Uuid::new_v4()),
+            id: format!("msg-{suffix}-{msg_uuid}"),
             account_id: account.id,
             account_protocol: account.protocol,
             folder_id: sent_folder,
-            folder_role: FolderRole::Sent,
+            folder_role: role,
             remote_uid: format!("LOCAL-{}", Uuid::new_v4()),
             sender_name: account.name,
             sender_email: account.email,
@@ -1618,7 +1656,7 @@ impl MailStore {
             received_at: Utc::now(),
             unread: false,
             flagged: false,
-            attachments: vec![],
+            attachments,
             invite: None,
         };
         self.upsert_message(&msg)?;
@@ -1879,11 +1917,30 @@ mod tests {
                 subject: "Re: Architektur-Review".into(),
                 body_text: "Passt, bis Donnerstag!".into(),
                 in_reply_to: Some("msg-1".into()),
-                attachments: vec![],
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(sent.folder_role, FolderRole::Sent);
         assert_eq!(store.counts().unwrap().sent_total, 1);
+
+        let drafts_before = store.counts().unwrap().drafts_total;
+        let draft = store
+            .record_local_draft(&OutgoingDraft {
+                account_id: "acc-m365".into(),
+                subject: "Halbfertig".into(),
+                body_text: "Noch nicht fertig".into(),
+                attachments: vec!["/tmp/vexel-test-anhang.pdf".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(draft.folder_role, FolderRole::Drafts);
+        assert!(draft.remote_uid.starts_with("LOCAL-"));
+        assert_eq!(store.counts().unwrap().drafts_total, drafts_before + 1);
+        let reopened = store.get_message(&draft.id).unwrap().unwrap();
+        assert_eq!(
+            reopened.attachments[0].local_path.as_deref(),
+            Some("/tmp/vexel-test-anhang.pdf")
+        );
 
         // Events & Contacts roundtrip
         let events = store.list_events("").unwrap();

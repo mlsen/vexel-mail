@@ -70,6 +70,7 @@ use crate::waker::Waker;
 use crate::worker::{spawn_detached, SyncWorker, WorkerCmd, WorkerEvent};
 
 const BTN_LEFT: u32 = 0x110;
+const COMPOSE_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -636,8 +637,8 @@ struct MailApp {
     selected_idx: usize,
     /// Drafts whose sending failed, waiting to be reopened in compose.
     failed_drafts: std::collections::VecDeque<Box<OutgoingDraft>>,
-    /// First Esc in a non-empty compose arms discarding, the second one discards.
-    compose_discard_armed: bool,
+    /// Last crash-protection snapshot of the open compose window (time, content hash).
+    compose_autosave: Option<(Instant, u64)>,
     /// Horizontal caret position kept across consecutive Up/Down presses in the compose body.
     compose_goal_x: Option<f32>,
     /// Destructive button waiting for its confirming second click.
@@ -821,8 +822,9 @@ impl MailApp {
 
     fn close_compose(&mut self) {
         self.compose.open = false;
-        self.compose_discard_armed = false;
         self.focus = FocusTarget::None;
+        self.compose_autosave = None;
+        remove_compose_autosave();
         self.dirty = true;
     }
 
@@ -841,17 +843,101 @@ impl MailApp {
     }
 
     fn request_close_compose(&mut self) {
-        let has_content = !self.compose.to.text().trim().is_empty()
-            || !self.compose.cc.text().trim().is_empty()
-            || !self.compose.subject.text().trim().is_empty()
-            || !self.compose.attachments.is_empty()
-            || !self.compose.body.text().trim().is_empty();
-        if has_content && !self.compose_discard_armed {
-            self.compose_discard_armed = true;
-            self.set_status("Entwurf verwerfen? Esc erneut drücken – oder weiterschreiben");
-            return;
+        let draft = self.compose_to_draft();
+        if draft.has_content() && !draft.account_id.is_empty() {
+            self.worker.send(WorkerCmd::SaveDraft(draft));
+            self.set_status("Entwurf wird gespeichert…");
         }
         self.close_compose();
+    }
+
+    /// The compose window's current content as a draft (also used to send it).
+    fn compose_to_draft(&self) -> OutgoingDraft {
+        let split = |raw: &str| -> Vec<String> {
+            raw.split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        OutgoingDraft {
+            account_id: self.compose.account_id.clone(),
+            to: split(self.compose.to.text()),
+            cc: split(self.compose.cc.text()),
+            subject: self.compose.subject.text().to_string(),
+            body_text: self.compose.body.text(),
+            in_reply_to: self.compose.in_reply_to.clone(),
+            attachments: self.compose.attachments.clone(),
+            draft_id: self.compose.draft_id.clone(),
+        }
+    }
+
+    /// Writes the open compose window to disk every few seconds while it changes, so a crash
+    /// or a killed session doesn't lose a long mail; restored on the next start.
+    fn autosave_compose(&mut self) {
+        if !self.compose.open {
+            return;
+        }
+        if self
+            .compose_autosave
+            .is_some_and(|(at, _)| at.elapsed() < COMPOSE_AUTOSAVE_INTERVAL)
+        {
+            return;
+        }
+        let draft = self.compose_to_draft();
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            serde_json::to_string(&draft)
+                .unwrap_or_default()
+                .hash(&mut h);
+            h.finish()
+        };
+        let unchanged = self.compose_autosave.is_some_and(|(_, prev)| prev == hash);
+        self.compose_autosave = Some((Instant::now(), hash));
+        if unchanged || !draft.has_content() {
+            return;
+        }
+        if let Err(err) = write_compose_autosave(&draft) {
+            warn!(error = %err, "compose autosave failed");
+        }
+    }
+
+    /// Opens a saved draft (server or local) in compose to continue it.
+    fn open_compose_edit_draft(&mut self) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let account = self
+            .accounts
+            .iter()
+            .find(|a| a.id == msg.account_id)
+            .cloned();
+        let draft = OutgoingDraft {
+            account_id: msg.account_id.clone(),
+            to: msg.recipients.clone(),
+            cc: vec![],
+            subject: msg.subject.trim().to_string(),
+            body_text: msg.body_text.clone(),
+            in_reply_to: None,
+            attachments: msg
+                .attachments
+                .iter()
+                .filter_map(|a| a.local_path.clone())
+                .filter(|p| std::path::Path::new(p).is_file())
+                .collect(),
+            draft_id: Some(msg.id.clone()),
+        };
+        self.compose.restore_draft(&draft, account.as_ref());
+        if draft.subject == "(Kein Betreff)" {
+            self.compose.subject.clear();
+        }
+        self.focus = if draft.to.is_empty() {
+            FocusTarget::ComposeTo
+        } else {
+            FocusTarget::ComposeBody
+        };
+        self.dirty = true;
     }
 
     fn open_mailto_intent(&mut self, intent: &vexel_mail_core::MailtoIntent) {
@@ -1151,7 +1237,7 @@ impl MailApp {
             subject,
             body_text: body,
             in_reply_to: Some(msg.id.clone()),
-            attachments: vec![],
+            ..Default::default()
         };
         self.quick_reply_input.clear();
         self.focus = FocusTarget::None;
@@ -1165,38 +1251,13 @@ impl MailApp {
             self.set_status("Kein Absenderkonto – bitte zuerst unter „Konten“ eines hinzufügen");
             return;
         }
-        let to_raw = self.compose.to.text().trim().to_string();
-        if to_raw.is_empty() {
+        let draft = self.compose_to_draft();
+        if draft.to.is_empty() {
             self.set_status("Bitte mindestens einen Empfänger angeben");
             self.focus = FocusTarget::ComposeTo;
             return;
         }
-        let recipients: Vec<String> = to_raw
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
-        let cc_recipients: Vec<String> = self
-            .compose
-            .cc
-            .text()
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
-        let draft = OutgoingDraft {
-            account_id: self.compose.account_id.clone(),
-            to: recipients,
-            cc: cc_recipients,
-            subject: self.compose.subject.text().to_string(),
-            body_text: self.compose.body.text().to_string(),
-            in_reply_to: self.compose.in_reply_to.clone(),
-            attachments: self.compose.attachments.clone(),
-        };
-        self.compose.open = false;
-        self.focus = FocusTarget::None;
+        self.close_compose();
         self.syncing = true;
         self.set_status("Sende Nachricht...");
         self.worker.send(WorkerCmd::SendDraft(draft));
@@ -1315,6 +1376,10 @@ impl MailApp {
         let Some(msg) = self.selected_message().cloned() else {
             return;
         };
+        if msg.folder_role == FolderRole::Drafts {
+            self.open_compose_edit_draft();
+            return;
+        }
         let acc = self
             .accounts
             .iter()
@@ -1671,7 +1736,10 @@ impl MailApp {
 
     fn handle_hit(&mut self, hit: UiHit) {
         if self.armed_delete.is_some()
-            && !matches!(hit, UiHit::AccountRemove(_) | UiHit::DeleteContact(_))
+            && !matches!(
+                hit,
+                UiHit::AccountRemove(_) | UiHit::DeleteContact(_) | UiHit::ComposeDiscard
+            )
         {
             self.armed_delete = None;
             self.dirty = true;
@@ -1927,7 +1995,18 @@ impl MailApp {
                 self.dirty = true;
             }
             UiHit::QuickReplySend => self.send_quick_reply(),
-            UiHit::ComposeDiscard => self.close_compose(),
+            UiHit::ComposeDiscard => {
+                // Esc/✕ keep the text as a draft; this button throws it away, so a click on
+                // a non-empty window needs a second one.
+                if !self.compose_to_draft().has_content()
+                    || self.confirm_destructive(UiHit::ComposeDiscard)
+                {
+                    self.close_compose();
+                    self.set_status("Entwurf verworfen");
+                }
+            }
+            UiHit::ComposeSaveDraft => self.request_close_compose(),
+            UiHit::EditDraft => self.open_compose_edit_draft(),
             UiHit::ComposeClose => self.request_close_compose(),
             UiHit::ComposeFieldTo => {
                 self.focus = FocusTarget::ComposeTo;
@@ -2438,6 +2517,9 @@ impl MailApp {
 
     fn poll_timeout_ms(&self) -> i32 {
         let mut timeout = self.appearance.max_sleep_ms().unwrap_or(5_000);
+        if self.compose.open {
+            timeout = timeout.min(COMPOSE_AUTOSAVE_INTERVAL.as_millis() as i32);
+        }
         if let Some(until) = self.status_until {
             let rem = until.saturating_duration_since(Instant::now()).as_millis() as i32;
             timeout = timeout.min(rem.max(16));
@@ -2701,7 +2783,6 @@ impl MailApp {
                 self.request_close_compose();
                 return;
             }
-            self.compose_discard_armed = false;
             if keysym == Keysym::Tab || keysym == Keysym::ISO_Left_Tab {
                 let backwards = shift || keysym == Keysym::ISO_Left_Tab;
                 self.focus = if backwards {
@@ -3474,7 +3555,7 @@ fn main() {
         selected_message: None,
         selected_idx: 0,
         failed_drafts: Default::default(),
-        compose_discard_armed: false,
+        compose_autosave: None,
         compose_goal_x: None,
         armed_delete: None,
         attach_picker: None,
@@ -3516,7 +3597,17 @@ fn main() {
     };
 
     app.reload_from_store();
-    if let Some(intent) = mailto_intent {
+    if let Some(draft) = read_compose_autosave() {
+        // The previous session ended with an open compose window (crash, logout, kill).
+        let account = app
+            .accounts
+            .iter()
+            .find(|a| a.id == draft.account_id)
+            .cloned();
+        app.compose.restore_draft(&draft, account.as_ref());
+        app.focus = FocusTarget::ComposeBody;
+        app.set_status("Ungespeicherte Nachricht aus der letzten Sitzung wiederhergestellt");
+    } else if let Some(intent) = mailto_intent {
         app.open_mailto_intent(&intent);
     }
 
@@ -3547,6 +3638,7 @@ fn main() {
         }
         app.drain_worker_events();
         app.restore_failed_draft();
+        app.autosave_compose();
         app.poll_attachment_picker();
         while let Some(rk) = app.key_repeater.poll() {
             app.handle_key_input(rk.keysym, rk.utf8.as_deref());
@@ -3677,6 +3769,42 @@ fn run_native_file_picker() -> PickerResult {
         };
     }
     PickerResult::Unavailable
+}
+
+fn compose_autosave_path() -> PathBuf {
+    AppConfig::default_data_dir().join("compose-autosave.json")
+}
+
+/// Private (0600), atomically replaced snapshot of the open compose window.
+fn write_compose_autosave(draft: &OutgoingDraft) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = compose_autosave_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_vec(draft).map_err(std::io::Error::other)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(&json)?;
+    f.sync_all()?;
+    std::fs::rename(tmp, path)
+}
+
+fn read_compose_autosave() -> Option<OutgoingDraft> {
+    let raw = std::fs::read(compose_autosave_path()).ok()?;
+    serde_json::from_slice::<OutgoingDraft>(&raw)
+        .ok()
+        .filter(OutgoingDraft::has_content)
+}
+
+fn remove_compose_autosave() {
+    let _ = std::fs::remove_file(compose_autosave_path());
 }
 
 /// Writes the browser preview to a fresh, private (0600) file in `$XDG_RUNTIME_DIR` (a 0700

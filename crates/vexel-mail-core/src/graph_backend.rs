@@ -603,7 +603,8 @@ impl GraphBackend {
             remote_uid: gm.id,
             sender_name,
             sender_email,
-            recipients: if recipients.is_empty() {
+            // A draft without recipients must reopen with an empty "An" field.
+            recipients: if recipients.is_empty() && folder.role != FolderRole::Drafts {
                 vec![self.cfg.email.clone()]
             } else {
                 recipients
@@ -725,52 +726,7 @@ impl GraphBackend {
         if draft.to.is_empty() {
             return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
         }
-        let to_recipients: Vec<serde_json::Value> = draft
-            .to
-            .iter()
-            .map(|addr| json!({ "emailAddress": { "address": addr } }))
-            .collect();
-        let cc_recipients: Vec<serde_json::Value> = draft
-            .cc
-            .iter()
-            .map(|addr| json!({ "emailAddress": { "address": addr } }))
-            .collect();
-
-        let (content_type, content) = if has_markdown_formatting(&draft.body_text) {
-            ("HTML", markdown_to_email_html(&draft.body_text))
-        } else {
-            ("Text", draft.body_text.clone())
-        };
-
-        let mut graph_attachments: Vec<serde_json::Value> = Vec::new();
-        for path_str in &draft.attachments {
-            let p = Path::new(path_str);
-            let bytes = fs::read(p).map_err(|e| {
-                CoreError::Backend(format!(
-                    "Anhang '{path_str}' konnte nicht gelesen werden: {e}"
-                ))
-            })?;
-            let fname = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(sanitize_filename)
-                .unwrap_or_else(|| "anhang.bin".into());
-            graph_attachments.push(json!({
-                "@odata.type": "#microsoft.graph.fileAttachment",
-                "name": fname,
-                "contentBytes": BASE64_STD.encode(&bytes)
-            }));
-        }
-
-        let mut msg_obj = json!({
-            "subject": draft.subject.trim(),
-            "body": {
-                "contentType": content_type,
-                "content": content
-            },
-            "toRecipients": to_recipients,
-            "ccRecipients": cc_recipients
-        });
+        let (mut msg_obj, graph_attachments) = draft_payload(draft)?;
         if let Some(remote_id) = reply_to_remote.filter(|id| !id.is_empty()) {
             match self.send_as_reply(remote_id, &msg_obj, &graph_attachments) {
                 Ok(()) => {
@@ -795,6 +751,38 @@ impl GraphBackend {
         let url = format!("{GRAPH_BASE}/me/sendMail");
         graph_post_json(&url, &self.access_token, &payload)?;
         info!(account = %self.cfg.id, to = ?draft.to, attachments = draft.attachments.len(), "Exchange 365 Graph mail sent");
+        Ok(())
+    }
+
+    /// Creates `draft` in the mailbox's Drafts folder (`POST /me/messages`), attachments
+    /// included, so it can be continued here or in Outlook.
+    pub fn save_draft(&self, draft: &OutgoingDraft) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        let (msg_obj, attachments) = draft_payload(draft)?;
+        let created: Created = graph_post_json_returning(
+            &format!("{GRAPH_BASE}/me/messages"),
+            &self.access_token,
+            &msg_obj,
+        )?;
+        let url = format!("{GRAPH_BASE}/me/messages/{}", created.id);
+        for att in &attachments {
+            if let Err(err) =
+                graph_post_json(&format!("{url}/attachments"), &self.access_token, att)
+            {
+                let _ = graph_request("DELETE", &url, &self.access_token, None, false);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Permanently deletes one message (e.g. a draft that was sent or replaced).
+    pub fn delete_remote(&self, remote_id: &str) -> Result<()> {
+        let url = format!("{GRAPH_BASE}/me/messages/{remote_id}");
+        graph_request("DELETE", &url, &self.access_token, None, false)?;
         Ok(())
     }
 
@@ -1103,6 +1091,57 @@ struct GraphContactItem {
     job_title: Option<String>,
     #[serde(rename = "personalNotes", default)]
     personal_notes: Option<String>,
+}
+
+/// Graph `message` JSON (subject, body, recipients) and `fileAttachment`s of a draft.
+fn draft_payload(draft: &OutgoingDraft) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+    let to_recipients: Vec<serde_json::Value> = draft
+        .to
+        .iter()
+        .map(|addr| json!({ "emailAddress": { "address": addr } }))
+        .collect();
+    let cc_recipients: Vec<serde_json::Value> = draft
+        .cc
+        .iter()
+        .map(|addr| json!({ "emailAddress": { "address": addr } }))
+        .collect();
+
+    let (content_type, content) = if has_markdown_formatting(&draft.body_text) {
+        ("HTML", markdown_to_email_html(&draft.body_text))
+    } else {
+        ("Text", draft.body_text.clone())
+    };
+
+    let mut graph_attachments: Vec<serde_json::Value> = Vec::new();
+    for path_str in &draft.attachments {
+        let p = Path::new(path_str);
+        let bytes = fs::read(p).map_err(|e| {
+            CoreError::Backend(format!(
+                "Anhang '{path_str}' konnte nicht gelesen werden: {e}"
+            ))
+        })?;
+        let fname = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(sanitize_filename)
+            .unwrap_or_else(|| "anhang.bin".into());
+        graph_attachments.push(json!({
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": fname,
+            "contentBytes": BASE64_STD.encode(&bytes)
+        }));
+    }
+
+    let msg_obj = json!({
+        "subject": draft.subject.trim(),
+        "body": {
+            "contentType": content_type,
+            "content": content
+        },
+        "toRecipients": to_recipients,
+        "ccRecipients": cc_recipients
+    });
+    Ok((msg_obj, graph_attachments))
 }
 
 fn parse_graph_datetime(raw: &str) -> Option<DateTime<Utc>> {
