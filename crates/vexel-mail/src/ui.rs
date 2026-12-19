@@ -3331,7 +3331,7 @@ impl MailRenderer {
                     &addr_line,
                     sender_x as i32,
                     (meta_y + 15.0 * s) as i32,
-                    (reader_w - pad * 2.0 - av_sz - 90.0 * s).max(80.0 * s) as i32,
+                    (reader_w - pad * 2.0 - av_sz - 124.0 * s).max(80.0 * s) as i32,
                     (15.0 * s) as i32,
                     TextStyle {
                         font_family: mono_font,
@@ -3342,7 +3342,7 @@ impl MailRenderer {
                     },
                 );
 
-                let ts = msg.formatted_time();
+                let ts = msg.formatted_reader_time();
                 draw_proto_chip(
                     canvas,
                     text,
@@ -3360,9 +3360,9 @@ impl MailRenderer {
                 text.draw_text(
                     canvas,
                     &ts,
-                    (reader_x + reader_w - pad - 76.0 * s) as i32,
+                    (reader_x + reader_w - pad - 110.0 * s) as i32,
                     (meta_y + 16.0 * s) as i32,
-                    (76.0 * s) as i32,
+                    (110.0 * s) as i32,
                     (15.0 * s) as i32,
                     TextStyle {
                         font_family: mono_font,

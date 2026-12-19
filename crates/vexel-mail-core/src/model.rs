@@ -385,6 +385,26 @@ impl Message {
         }
     }
 
+    /// Reader header: day and time, e.g. "Heute 10:14", "Gestern 14:20", "Do 17.12. 09:12",
+    /// "17.12.25 09:12" (the list only has room for one of the two).
+    pub fn formatted_reader_time(&self) -> String {
+        let local = self.received_at.with_timezone(&Local);
+        let today = Local::now().date_naive();
+        let d = local.date_naive();
+        let time = local.format("%H:%M");
+        if d == today {
+            format!("Heute {time}")
+        } else if today.signed_duration_since(d).num_days() == 1 {
+            format!("Gestern {time}")
+        } else if d.year() == today.year() {
+            const DAYS: [&str; 7] = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+            let wd = DAYS[d.weekday().num_days_from_monday() as usize];
+            format!("{wd} {} {time}", local.format("%d.%m."))
+        } else {
+            format!("{} {time}", local.format("%d.%m.%y"))
+        }
+    }
+
     /// Full local date and time, e.g. for "Am 18.12.2026 um 09:41 schrieb …".
     pub fn formatted_datetime(&self) -> String {
         self.received_at
