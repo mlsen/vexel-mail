@@ -1,0 +1,2836 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Instant;
+
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use tracing::warn;
+use vexel_mail_core::i18n::{t, tf, tn, tnf};
+use vexel_mail_core::store::DEFAULT_LIST_LIMIT;
+use vexel_mail_core::{
+    guess_imap_smtp_hosts, parse_mailto_uri, sanitize_html_for_browser, Account, AccountConfig,
+    AppConfig, AutoReplySettings, AutoReplyStatus, Contact, ContactSource, Folder, FolderRole,
+    FolderSelection, Message, NewEventDraft, OutgoingDraft, ProtocolKind,
+};
+use vexel_ui::{send_desktop_notification, ui_layout_scale, write_clipboard_text, TextInput};
+
+use crate::cli::{parse_host_port, slugify_account_id};
+use crate::print;
+use crate::save;
+use crate::settings::{account_color_slot, CryptoChoice, SettingsPage, ACCOUNT_COLOR_KEYS};
+use crate::spell;
+use crate::ui::{AccountModalTab, FocusTarget, UiHit};
+use crate::views::AppMode;
+use crate::wizard::{default_label, finished_config, host_port, WizardStep};
+use crate::worker::{spawn_detached, PendingMove, WorkerCmd};
+
+use super::{
+    datetime_field_text, local_to_utc, parse_local_date, parse_local_datetime, reminder_text,
+    remove_compose_autosave, run_native_file_picker, write_compose_autosave, write_private_preview,
+    MailApp, PickerResult, UndoBatch, COMPOSE_AUTOSAVE_INTERVAL, OUTBOX_RETRY_INTERVAL,
+    REMINDER_CHECK_INTERVAL, UNDO_WINDOW,
+};
+
+impl MailApp {
+    pub(super) fn save_auto_reply(&mut self) {
+        let ar = &mut self.account_modal.auto_reply;
+        if ar.loading {
+            return;
+        }
+        let text = |t: &TextInput| t.text().trim().replace("\\n", "\n");
+        let internal = text(&ar.internal);
+        let external = text(&ar.external);
+        let (mut start, mut end) = (None, None);
+        if ar.status == AutoReplyStatus::Scheduled {
+            let parse = |t: &TextInput| parse_local_datetime(t.text()).map(local_to_utc);
+            match (parse(&ar.start), parse(&ar.end)) {
+                (Some(a), Some(b)) if b > a => {
+                    start = Some(a);
+                    end = Some(b);
+                }
+                (Some(_), Some(_)) => {
+                    ar.error_msg = Some(t("mail.app.auto_reply.end_before_start"));
+                    self.dirty = true;
+                    return;
+                }
+                _ => {
+                    ar.error_msg = Some(t("mail.app.auto_reply.dates_format"));
+                    self.dirty = true;
+                    return;
+                }
+            }
+        }
+        if ar.status != AutoReplyStatus::Disabled && internal.is_empty() {
+            ar.error_msg = Some(t("mail.app.auto_reply.text_missing"));
+            self.focus = FocusTarget::AutoReplyInternal;
+            self.dirty = true;
+            return;
+        }
+        let settings = AutoReplySettings {
+            status: ar.status,
+            external_message: if external.is_empty() {
+                internal.clone()
+            } else {
+                external
+            },
+            internal_message: internal,
+            external_audience: ar.audience,
+            start,
+            end,
+        };
+        let account_id = ar.account_id.clone();
+        ar.open = false;
+        self.focus = FocusTarget::None;
+        self.worker.send(WorkerCmd::SaveAutoReply {
+            account_id,
+            settings,
+        });
+        self.set_status(t("mail.app.auto_reply.saving"));
+    }
+
+    pub(super) fn open_folder_modal(&mut self) {
+        let is_remote = |id: &str, accounts: &[Account]| {
+            accounts.iter().any(|a| {
+                a.id == id && matches!(a.protocol, ProtocolKind::Imap | ProtocolKind::Exchange365)
+            })
+        };
+        // Start with the account the user is looking at.
+        let preferred = match &self.selection {
+            FolderSelection::CustomFolder { account_id, .. } => Some(account_id.clone()),
+            _ => self.selected_message().map(|m| m.account_id.clone()),
+        };
+        let account_id = preferred
+            .filter(|id| is_remote(id, &self.accounts))
+            .or_else(|| {
+                self.accounts
+                    .iter()
+                    .find(|a| is_remote(&a.id, &self.accounts))
+                    .map(|a| a.id.clone())
+            });
+        let Some(account_id) = account_id else {
+            self.set_status(t("mail.app.folder.no_remote_account"));
+            return;
+        };
+        self.folder_modal.account_id = account_id;
+        self.folder_modal.name.clear();
+        self.folder_modal.renaming = None;
+        self.folder_modal.error_msg = None;
+        self.folder_modal.open = true;
+        self.focus = FocusTarget::FolderName;
+        self.dirty = true;
+    }
+
+    pub(super) fn submit_folder_modal(&mut self) {
+        let name = self.folder_modal.name.text().trim().to_string();
+        if name.is_empty() {
+            self.folder_modal.error_msg = Some(t("mail.app.folder.name_missing"));
+            self.focus = FocusTarget::FolderName;
+            self.dirty = true;
+            return;
+        }
+        let account_id = self.folder_modal.account_id.clone();
+        let renaming = self.folder_modal.renaming.clone();
+        let taken = self.folders.iter().any(|f| {
+            f.account_id == account_id
+                && (f.name.eq_ignore_ascii_case(&name)
+                    || f.display_name().eq_ignore_ascii_case(&name))
+                && renaming.as_deref() != Some(f.id.as_str())
+        });
+        if taken {
+            self.folder_modal.error_msg =
+                Some(tf("mail.app.folder.name_taken", &[("name", &name)]));
+            self.dirty = true;
+            return;
+        }
+        match renaming {
+            Some(folder_id) => {
+                self.worker.send(WorkerCmd::RenameFolder {
+                    folder_id,
+                    new_name: name,
+                });
+                self.set_status(t("mail.app.folder.renaming"));
+            }
+            None => {
+                self.worker
+                    .send(WorkerCmd::CreateFolder { account_id, name });
+                self.set_status(t("mail.app.folder.creating"));
+            }
+        }
+        self.folder_modal.renaming = None;
+        self.folder_modal.error_msg = None;
+        self.folder_modal.name.clear();
+        self.dirty = true;
+    }
+
+    pub(super) fn confirm_destructive(&mut self, hit: UiHit) -> bool {
+        self.dirty = true;
+        if self.armed_delete.as_ref() == Some(&hit) {
+            self.armed_delete = None;
+            true
+        } else {
+            self.armed_delete = Some(hit);
+            self.set_status(t("mail.app.status.confirm_click_again"));
+            false
+        }
+    }
+
+    pub(super) fn close_compose(&mut self) {
+        self.compose.open = false;
+        self.focus = FocusTarget::None;
+        self.compose_autosave = None;
+        remove_compose_autosave();
+        self.dirty = true;
+    }
+
+    /// Esc / ✕: a stray Esc must not throw away a half-written mail, so a compose window with
+    /// content needs a second Esc (the explicit "Verwerfen" button closes immediately).
+    /// Month navigation in the mini calendar also moves the agenda: to today in the current
+    /// month, otherwise to the first of the shown month.
+    pub(super) fn scroll_calendar_to_month(&mut self) {
+        let today = Local::now().date_naive();
+        self.cal_scroll_target = if today.year() == self.cal_year && today.month() == self.cal_month
+        {
+            Some(today)
+        } else {
+            NaiveDate::from_ymd_opt(self.cal_year, self.cal_month, 1)
+        };
+    }
+
+    /// Puts a suggested address in place of the recipient being typed, ready for the next one.
+    pub(super) fn pick_autocomplete(&mut self, ft: FocusTarget, email: &str) {
+        let input = match ft {
+            FocusTarget::ComposeCc => &mut self.compose.cc,
+            FocusTarget::ComposeBcc => &mut self.compose.bcc,
+            _ => &mut self.compose.to,
+        };
+        let existing = input.text().to_string();
+        let next_val = match existing.rfind([',', ';']) {
+            Some(pos) => format!("{}, {email}, ", existing[..pos].trim_end()),
+            None => format!("{email}, "),
+        };
+        input.set_text(next_val);
+        self.compose.ac_index = None;
+        self.compose.ac_dismissed = false;
+        self.focus = ft;
+        self.dirty = true;
+    }
+
+    /// ↑/↓ walk the recipient suggestions, Enter/Tab take the highlighted one, Esc hides them.
+    pub(super) fn request_close_compose(&mut self) {
+        let draft = self.compose_to_draft();
+        if draft.has_content() && !draft.account_id.is_empty() && !self.compose.is_unchanged() {
+            self.worker.send(WorkerCmd::SaveDraft(draft));
+            self.set_status(t("mail.app.compose.draft_saving"));
+        }
+        self.close_compose();
+    }
+
+    /// The compose window's current content as a draft (also used to send it).
+    pub(super) fn compose_to_draft(&self) -> OutgoingDraft {
+        let split = |raw: &str| -> Vec<String> {
+            raw.split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        OutgoingDraft {
+            account_id: self.compose.account_id.clone(),
+            to: split(self.compose.to.text()),
+            cc: split(self.compose.cc.text()),
+            bcc: split(self.compose.bcc.text()),
+            subject: self.compose.subject.text().to_string(),
+            body_text: self.compose.body.text(),
+            in_reply_to: self.compose.in_reply_to.clone(),
+            attachments: self.compose.attachments.clone(),
+            draft_id: self.compose.draft_id.clone(),
+            reply_to: self
+                .account_configs
+                .iter()
+                .find(|a| a.id == self.compose.account_id)
+                .and_then(|a| a.reply_to.clone()),
+            html_signature: self.html_signature_for(&self.compose.account_id),
+            sign: self.compose.sign,
+            encrypt: self.compose.encrypt,
+        }
+    }
+
+    /// Writes the open compose window to disk every few seconds while it changes, so a crash
+    /// or a killed session doesn't lose a long mail; restored on the next start.
+    pub(crate) fn autosave_compose(&mut self) {
+        if !self.compose.open {
+            return;
+        }
+        if self
+            .compose_autosave
+            .is_some_and(|(at, _)| at.elapsed() < COMPOSE_AUTOSAVE_INTERVAL)
+        {
+            return;
+        }
+        let draft = self.compose_to_draft();
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            serde_json::to_string(&draft)
+                .unwrap_or_default()
+                .hash(&mut h);
+            h.finish()
+        };
+        let unchanged = self.compose_autosave.is_some_and(|(_, prev)| prev == hash);
+        self.compose_autosave = Some((Instant::now(), hash));
+        if unchanged || !draft.has_content() {
+            return;
+        }
+        if let Err(err) = write_compose_autosave(&draft) {
+            warn!(error = %err, "compose autosave failed");
+        }
+    }
+
+    /// Opens a saved draft (server or local) in compose to continue it.
+    pub(super) fn open_compose_edit_draft(&mut self) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let account = self
+            .accounts
+            .iter()
+            .find(|a| a.id == msg.account_id)
+            .cloned();
+        let draft = OutgoingDraft {
+            account_id: msg.account_id.clone(),
+            to: msg.recipients.clone(),
+            cc: vec![],
+            subject: msg.subject.trim().to_string(),
+            body_text: msg.body_text.clone(),
+            in_reply_to: None,
+            bcc: vec![],
+            reply_to: None,
+            html_signature: None,
+            sign: false,
+            encrypt: false,
+            attachments: msg
+                .attachments
+                .iter()
+                .filter_map(|a| a.local_path.clone())
+                .filter(|p| std::path::Path::new(p).is_file())
+                .collect(),
+            draft_id: Some(msg.id.clone()),
+        };
+        self.compose.restore_draft(&draft, account.as_ref());
+        if vexel_mail_core::model::is_no_subject_label(&draft.subject) {
+            self.compose.subject.clear();
+        }
+        self.focus = if draft.to.is_empty() {
+            FocusTarget::ComposeTo
+        } else {
+            FocusTarget::ComposeBody
+        };
+        self.compose.mark_pristine();
+        self.dirty = true;
+    }
+
+    pub(crate) fn open_mailto_intent(&mut self, intent: &vexel_mail_core::MailtoIntent) {
+        let acc = self.default_compose_account();
+        let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
+        self.compose
+            .open_mailto(intent, acc.as_ref(), sig.as_deref());
+        self.focus = if intent.to.is_empty() {
+            FocusTarget::ComposeTo
+        } else if intent.subject.is_empty() {
+            FocusTarget::ComposeSubject
+        } else {
+            FocusTarget::ComposeBody
+        };
+        self.compose.mark_pristine();
+        self.dirty = true;
+    }
+
+    pub(crate) fn restore_failed_draft(&mut self) {
+        if self.compose.open {
+            return;
+        }
+        let Some(draft) = self.failed_drafts.pop_front() else {
+            return;
+        };
+        let account = self
+            .accounts
+            .iter()
+            .find(|a| a.id == draft.account_id)
+            .cloned();
+        self.compose.restore_draft(&draft, account.as_ref());
+        self.focus = FocusTarget::ComposeBody;
+        self.dirty = true;
+    }
+
+    pub(super) fn select_message_by_id(&mut self, id: String) {
+        if self.selected_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.reader_scroll = 0.0;
+        // A half-typed quick reply belongs to the previous mail; never send it to this one.
+        self.quick_reply_input.clear();
+        if self.focus == FocusTarget::QuickReply {
+            self.focus = FocusTarget::None;
+        }
+        self.selected_id = Some(id);
+        if let Some(idx) = self.selected_list_position() {
+            self.selected_idx = idx;
+        }
+        self.mark_selected_read();
+        let id = self.selected_id.clone().unwrap_or_default();
+        self.selected_message = self.load_full(&id);
+        self.dirty = true;
+    }
+
+    /// Marks the selected mail read locally (in memory + store) and on the server.
+    pub(super) fn mark_selected_read(&mut self) {
+        let Some(id) = self.selected_id.clone() else {
+            return;
+        };
+        // Instant in-memory read state update (no full-list SQLite reload!)
+        let mut imap_mark_read = None;
+        if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == id) {
+            if hdr.unread {
+                hdr.unread = false;
+                if hdr.folder_role == FolderRole::Inbox {
+                    self.counts.unread_inbox = self.counts.unread_inbox.saturating_sub(1);
+                    if let Some(n) = self.account_unread.get_mut(&hdr.account_id) {
+                        *n = n.saturating_sub(1);
+                    }
+                }
+                let _ = self.store.set_unread(&id, false);
+                if matches!(
+                    hdr.account_protocol,
+                    ProtocolKind::Imap | ProtocolKind::Exchange365
+                ) {
+                    imap_mark_read = Some((
+                        hdr.account_id.clone(),
+                        hdr.folder_id.clone(),
+                        hdr.remote_uid.clone(),
+                    ));
+                }
+            }
+        }
+        if let Some((account_id, folder_id, remote_uid)) = imap_mark_read {
+            let folder_remote = self.folder_remote_name(&folder_id);
+            self.worker.send(WorkerCmd::SetRead {
+                account_id,
+                folder_remote,
+                remote_uid,
+                read: true,
+            });
+        }
+        if let Some(msg) = self.selected_message.as_mut().filter(|m| m.id == id) {
+            msg.unread = false;
+        }
+    }
+
+    pub(super) fn step_selection(&mut self, delta: isize) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let next = match self.selected_list_position() {
+            Some(cur) => cur as isize + delta,
+            // Selection was filtered out of the list: continue from where it used to be.
+            None if delta > 0 => self.selected_idx as isize,
+            None => self.selected_idx as isize + delta,
+        };
+        let next = next.clamp(0, (self.messages.len() - 1) as isize) as usize;
+        let id = self.messages[next].0.id.clone();
+        self.select_message_by_id(id);
+        self.ensure_list_index_visible(next);
+    }
+
+    pub(super) fn ensure_list_index_visible(&mut self, idx: usize) {
+        let s = ui_layout_scale(self.scale.factor() as f32);
+        let card_h = if self.compact { 68.0 * s } else { 82.0 * s };
+        let stride = card_h + 4.0 * s;
+        let top = 6.0 * s + (idx as f32) * stride;
+        let bottom = top + card_h;
+        let view_h = self.renderer.list_viewport.h.max(card_h);
+        if top < self.list_scroll {
+            self.list_scroll = (top - 6.0 * s).max(0.0);
+        } else if bottom > self.list_scroll + view_h {
+            self.list_scroll =
+                (bottom - view_h + 6.0 * s).clamp(0.0, self.renderer.list_max_scroll);
+        }
+    }
+
+    /// Shows more cached mails and fetches older ones from the servers of the folders the
+    /// current view lists.
+    /// The open view's folders that can fetch older mail from a server.
+    pub(super) fn server_folder_ids_for_selection(&self) -> Vec<String> {
+        self.store
+            .folders_for_selection(&self.selection)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| {
+                self.accounts.iter().any(|a| {
+                    a.id == f.account_id
+                        && matches!(a.protocol, ProtocolKind::Imap | ProtocolKind::Exchange365)
+                })
+            })
+            .map(|f| f.id)
+            .collect()
+    }
+
+    /// More mail behind the list: cached beyond the current limit, or on a server that hasn't
+    /// said "nothing older" yet.
+    pub(super) fn update_older_available(&mut self) {
+        self.older_available = self.messages.len() >= self.list_limit
+            || self
+                .server_folder_ids_for_selection()
+                .iter()
+                .any(|id| !self.older_exhausted.contains(id));
+    }
+
+    pub(super) fn load_older_mail(&mut self) {
+        self.list_limit += 100;
+        let folder_ids = self.server_folder_ids_for_selection();
+        self.reload_from_store();
+        if folder_ids.is_empty() {
+            self.set_status(t("mail.app.status.no_server_folder"));
+            return;
+        }
+        self.syncing = true;
+        self.worker.send(WorkerCmd::LoadOlder { folder_ids });
+    }
+
+    pub(super) fn search_on_server(&mut self) {
+        let query = self.search_input.text().trim().to_string();
+        if query.chars().count() < 2 {
+            self.set_status(t("mail.app.status.search_too_short"));
+            return;
+        }
+        self.syncing = true;
+        self.worker.send(WorkerCmd::SearchServer { query });
+    }
+
+    pub(super) fn send_quick_reply(&mut self) {
+        let body = self.quick_reply_input.text().trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let subject = vexel_mail_core::model::reply_subject(&msg.subject);
+        let draft = OutgoingDraft {
+            account_id: msg.account_id.clone(),
+            to: msg.reply_addresses(),
+            cc: vec![],
+            subject,
+            body_text: body,
+            in_reply_to: Some(msg.id.clone()),
+            ..Default::default()
+        };
+        self.quick_reply_input.clear();
+        self.focus = FocusTarget::None;
+        self.syncing = true;
+        self.set_status(tf(
+            "mail.app.compose.sending_reply",
+            &[("name", &msg.sender_name)],
+        ));
+        self.worker.send(WorkerCmd::SendDraft(draft));
+    }
+
+    pub(super) fn send_compose(&mut self) {
+        if self.compose.account_id.is_empty() {
+            self.set_status(t("mail.app.compose.no_sender_account"));
+            return;
+        }
+        let draft = self.compose_to_draft();
+        if draft.to.is_empty() {
+            self.set_status(t("mail.app.compose.no_recipient"));
+            self.focus = FocusTarget::ComposeTo;
+            return;
+        }
+        let fields = [
+            (&draft.to, FocusTarget::ComposeTo),
+            (&draft.cc, FocusTarget::ComposeCc),
+            (&draft.bcc, FocusTarget::ComposeBcc),
+        ];
+        for (list, field) in fields {
+            if let Some(bad) = list
+                .iter()
+                .find(|r| !vexel_mail_core::model::is_plausible_recipient(r))
+            {
+                self.set_status(tf("mail.app.compose.invalid_address", &[("address", bad)]));
+                self.focus = field;
+                return;
+            }
+        }
+        self.close_compose();
+        self.syncing = true;
+        self.set_status(t("mail.app.compose.sending"));
+        self.worker.send(WorkerCmd::SendDraft(draft));
+    }
+
+    pub(super) fn wizard_error(&mut self, msg: &str, focus: FocusTarget) {
+        self.account_modal.error_msg = Some(msg.to_string());
+        self.focus = focus;
+        self.dirty = true;
+    }
+
+    /// "Weiter" on the address step: look the address up.
+    pub(super) fn wizard_next(&mut self) {
+        let m = &mut self.account_modal;
+        if m.detecting {
+            return;
+        }
+        let email = m.email.text().trim().to_string();
+        let domain_ok = email
+            .rsplit_once('@')
+            .is_some_and(|(local, d)| !local.is_empty() && d.contains('.'));
+        if !domain_ok {
+            return self.wizard_error(
+                &t("mail.app.account.not_an_address"),
+                FocusTarget::AccountEmail,
+            );
+        }
+        if m.name.text().trim().is_empty() {
+            return self.wizard_error(
+                &t("mail.app.account.name_missing"),
+                FocusTarget::AccountName,
+            );
+        }
+        m.error_msg = None;
+        m.detecting = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(vexel_mail_core::discover::discover(&email));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.discover_rx = Some(rx);
+        self.dirty = true;
+    }
+
+    pub(crate) fn poll_discovery(&mut self) {
+        let Some(rx) = self.discover_rx.as_ref() else {
+            return;
+        };
+        let d = match rx.try_recv() {
+            Ok(d) => d,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.discover_rx = None;
+                self.account_modal.detecting = false;
+                self.dirty = true;
+                return;
+            }
+        };
+        self.discover_rx = None;
+        let m = &mut self.account_modal;
+        m.detecting = false;
+        if !m.open || m.step != WizardStep::Address {
+            return;
+        }
+        m.tab = match d.kind {
+            vexel_mail_core::discover::DiscoveredKind::Microsoft365 => AccountModalTab::Exchange365,
+            vexel_mail_core::discover::DiscoveredKind::Imap => AccountModalTab::Imap,
+        };
+        m.imap_host.set_text(host_port(&d.imap_host, d.imap_port));
+        m.smtp_host.set_text(host_port(&d.smtp_host, d.smtp_port));
+        m.discovery = Some(d);
+        m.step = WizardStep::SignIn;
+        self.wizard_reset_advanced();
+        self.dirty = true;
+    }
+
+    /// Opens the server fields when the servers are only guessed, the app registration when
+    /// there is no default; focuses what comes next.
+    pub(super) fn wizard_reset_advanced(&mut self) {
+        let m = &mut self.account_modal;
+        m.advanced = match m.tab {
+            AccountModalTab::Imap => !m.discovery.as_ref().is_some_and(|d| d.confident),
+            AccountModalTab::Exchange365 => !m.has_default_client_id,
+        };
+        self.focus = match m.tab {
+            AccountModalTab::Imap => FocusTarget::AccountPassword,
+            AccountModalTab::Exchange365 if m.advanced => FocusTarget::AccountM365ClientId,
+            AccountModalTab::Exchange365 => FocusTarget::None,
+        };
+    }
+
+    /// Stops a running Microsoft login or connection test of the wizard.
+    pub(super) fn wizard_abort(&mut self) {
+        if self.account_modal.busy || self.account_modal.m365_prompt.is_some() {
+            self.worker.send(WorkerCmd::CancelOAuthLogin);
+            self.syncing = false;
+        }
+        self.account_modal.busy = false;
+        self.account_modal.m365_prompt = None;
+    }
+
+    /// Applies name, sender and colour of the last step and closes the wizard.
+    pub(super) fn finish_wizard(&mut self) {
+        let m = &self.account_modal;
+        if let Some(cfg) = m.added.as_ref() {
+            let out = finished_config(m, cfg);
+            match out
+                .color
+                .as_deref()
+                .and_then(|c| account_color_slot(Some(c)))
+            {
+                Some(slot) => self.account_colors.insert(out.id.clone(), slot),
+                None => self.account_colors.remove(&out.id),
+            };
+            self.set_status(tf("mail.app.account.ready", &[("name", &out.name)]));
+            self.worker.send(WorkerCmd::SaveAccountSettings {
+                account_id: out.id,
+                name: out.name,
+                sender_name: out.sender_name,
+                color: out.color,
+                signature: out.signature,
+                reply_to: out.reply_to,
+                signature_html_file: out.signature_html_file,
+                crypto: out.crypto,
+                caldav_url: out.caldav_url,
+                carddav_url: out.carddav_url,
+            });
+        }
+        self.account_modal.open = false;
+        self.account_modal.added = None;
+        self.focus = FocusTarget::None;
+        self.dirty = true;
+    }
+
+    pub(super) fn close_wizard(&mut self) {
+        if self.account_modal.step == WizardStep::Name {
+            return self.finish_wizard();
+        }
+        self.wizard_abort();
+        self.discover_rx = None;
+        self.account_modal.detecting = false;
+        self.account_modal.open = false;
+        self.focus = FocusTarget::None;
+        self.dirty = true;
+    }
+
+    pub(super) fn submit_account_modal(&mut self) {
+        if self.account_modal.busy {
+            return;
+        }
+        self.account_modal.error_msg = None;
+        let email = self.account_modal.email.text().trim().to_string();
+        let password = self.account_modal.password.text().to_string();
+        if password.is_empty() {
+            return self.wizard_error(
+                &t("mail.app.account.password_missing"),
+                FocusTarget::AccountPassword,
+            );
+        }
+        let (g_imap_h, g_imap_p, g_smtp_h, g_smtp_p) = guess_imap_smtp_hosts(&email);
+        let imap_raw = self.account_modal.imap_host.text().trim();
+        let (imap_host, imap_port) = if imap_raw.is_empty() {
+            (g_imap_h, g_imap_p)
+        } else {
+            parse_host_port(imap_raw, 993)
+        };
+        let smtp_raw = self.account_modal.smtp_host.text().trim();
+        let (smtp_host, smtp_port) = if smtp_raw.is_empty() {
+            (g_smtp_h, g_smtp_p)
+        } else {
+            parse_host_port(smtp_raw, 587)
+        };
+        let label = default_label(&email, self.account_modal.discovery.as_ref());
+        let mut acc_cfg = AccountConfig::new_imap(
+            slugify_account_id(&email),
+            label,
+            email,
+            imap_host,
+            imap_port,
+            smtp_host,
+            smtp_port,
+        );
+        let me = self.account_modal.name.text().trim();
+        acc_cfg.sender_name = (!me.is_empty()).then(|| me.to_string());
+        self.account_modal.busy = true;
+        self.syncing = true;
+        self.set_status(t("mail.app.account.testing_imap"));
+        self.worker.send(WorkerCmd::AddImapAccount {
+            cfg: acc_cfg,
+            password,
+        });
+    }
+
+    pub(super) fn start_m365_login(&mut self, device_code: bool) {
+        if self.account_modal.busy {
+            return;
+        }
+        self.account_modal.error_msg = None;
+        self.account_modal.m365_prompt = None;
+        let typed = self.account_modal.m365_client_id.text().trim().to_string();
+        let client_id = if typed.is_empty() {
+            AppConfig::load_or_default().default_m365_client_id()
+        } else {
+            Some(typed)
+        };
+        let Some(client_id) = client_id else {
+            self.account_modal.advanced = true;
+            return self.wizard_error(
+                &t("mail.app.account.client_id_missing"),
+                FocusTarget::AccountM365ClientId,
+            );
+        };
+        let tenant_raw = self.account_modal.m365_tenant_id.text().trim();
+        let tenant_id = if tenant_raw.is_empty() {
+            "common".to_string()
+        } else {
+            tenant_raw.to_string()
+        };
+
+        self.account_modal.busy = true;
+        self.syncing = true;
+        if device_code {
+            self.set_status(t("mail.app.account.requesting_device_code"));
+            self.worker.send(WorkerCmd::StartM365DeviceCodeLogin {
+                tenant_id,
+                client_id,
+            });
+        } else {
+            self.set_status(t("mail.app.account.starting_pkce"));
+            self.worker.send(WorkerCmd::StartM365PkceLogin {
+                tenant_id,
+                client_id,
+            });
+        }
+    }
+
+    /// Fields of the current wizard step in Tab order.
+    pub(super) fn wizard_fields(&self) -> Vec<FocusTarget> {
+        let m = &self.account_modal;
+        match (m.step, m.tab) {
+            (WizardStep::Address, _) => vec![FocusTarget::AccountName, FocusTarget::AccountEmail],
+            (WizardStep::SignIn, AccountModalTab::Imap) if m.advanced => vec![
+                FocusTarget::AccountPassword,
+                FocusTarget::AccountImapHost,
+                FocusTarget::AccountSmtpHost,
+            ],
+            (WizardStep::SignIn, AccountModalTab::Imap) => vec![FocusTarget::AccountPassword],
+            (WizardStep::SignIn, AccountModalTab::Exchange365) if m.advanced => vec![
+                FocusTarget::AccountM365ClientId,
+                FocusTarget::AccountM365TenantId,
+            ],
+            (WizardStep::SignIn, AccountModalTab::Exchange365) => Vec::new(),
+            (WizardStep::Name, _) => vec![FocusTarget::AccountLabel],
+        }
+    }
+
+    pub(super) fn wizard_input(&mut self, focus: FocusTarget) -> Option<&mut TextInput> {
+        let m = &mut self.account_modal;
+        Some(match focus {
+            FocusTarget::AccountName => &mut m.name,
+            FocusTarget::AccountEmail => &mut m.email,
+            FocusTarget::AccountPassword => &mut m.password,
+            FocusTarget::AccountImapHost => &mut m.imap_host,
+            FocusTarget::AccountSmtpHost => &mut m.smtp_host,
+            FocusTarget::AccountM365ClientId => &mut m.m365_client_id,
+            FocusTarget::AccountM365TenantId => &mut m.m365_tenant_id,
+            FocusTarget::AccountLabel => &mut m.label,
+            _ => return None,
+        })
+    }
+
+    /// Enter: the step's main action.
+    pub(super) fn wizard_primary(&mut self) {
+        match (self.account_modal.step, self.account_modal.tab) {
+            (WizardStep::Address, _) => self.wizard_next(),
+            (WizardStep::SignIn, AccountModalTab::Imap) => self.submit_account_modal(),
+            (WizardStep::SignIn, AccountModalTab::Exchange365) => self.start_m365_login(false),
+            (WizardStep::Name, _) => self.finish_wizard(),
+        }
+    }
+
+    pub(super) fn default_compose_account(&self) -> Option<Account> {
+        let can_send = |a: &&Account| a.protocol != ProtocolKind::ExchangeOnPrem;
+        let by_id = |id: &str| self.accounts.iter().find(|a| a.id == id).filter(can_send);
+        match &self.selection {
+            FolderSelection::AccountInbox(id)
+            | FolderSelection::CustomFolder { account_id: id, .. } => by_id(id),
+            _ => None,
+        }
+        .or_else(|| {
+            self.selected_message()
+                .filter(|_| self.mode == AppMode::Mail)
+                .and_then(|m| by_id(&m.account_id))
+        })
+        .or_else(|| self.accounts.iter().find(can_send))
+        .or_else(|| self.accounts.first())
+        .cloned()
+    }
+
+    pub(super) fn open_compose_new(&mut self) {
+        let acc = self.default_compose_account();
+        let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
+        self.mode = AppMode::Mail;
+        self.compose.open_new(acc.as_ref(), sig.as_deref());
+        self.focus = FocusTarget::ComposeTo;
+        self.compose.mark_pristine();
+        self.dirty = true;
+    }
+
+    pub(super) fn open_compose_reply(&mut self) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        if msg.folder_role == FolderRole::Drafts {
+            self.open_compose_edit_draft();
+            return;
+        }
+        let acc = self
+            .accounts
+            .iter()
+            .find(|a| a.id == msg.account_id)
+            .or_else(|| self.accounts.first())
+            .cloned();
+        let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
+        self.compose.open_reply(&msg, acc.as_ref(), sig.as_deref());
+        self.inherit_encryption(&msg);
+        self.focus = FocusTarget::ComposeBody;
+        self.compose.mark_pristine();
+        self.dirty = true;
+    }
+
+    pub(super) fn open_compose_reply_all(&mut self) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let acc = self
+            .accounts
+            .iter()
+            .find(|a| a.id == msg.account_id)
+            .or_else(|| self.accounts.first())
+            .cloned();
+        let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
+        self.compose
+            .open_reply_all(&msg, acc.as_ref(), sig.as_deref());
+        self.inherit_encryption(&msg);
+        self.focus = FocusTarget::ComposeBody;
+        self.compose.mark_pristine();
+        self.dirty = true;
+    }
+
+    pub(super) fn open_compose_forward(&mut self) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let acc = self
+            .accounts
+            .iter()
+            .find(|a| a.id == msg.account_id)
+            .or_else(|| self.accounts.first())
+            .cloned();
+        let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
+        self.compose
+            .open_forward(&msg, acc.as_ref(), sig.as_deref());
+        self.inherit_encryption(&msg);
+        let missing = msg.attachments.len() - self.compose.attachments.len();
+        if missing > 0 {
+            self.set_status(tn("mail.app.compose.forward_missing", missing));
+        }
+        self.focus = FocusTarget::ComposeTo;
+        self.compose.mark_pristine();
+        self.dirty = true;
+    }
+
+    pub(super) fn open_compose_to_email(&mut self, email: &str) {
+        // A contact from an account's address book is written to from that account.
+        let acc = self
+            .contacts
+            .iter()
+            .filter(|c| c.email.eq_ignore_ascii_case(email))
+            .find_map(|c| {
+                self.accounts
+                    .iter()
+                    .find(|a| a.id == c.account_id && a.protocol != ProtocolKind::ExchangeOnPrem)
+            })
+            .cloned()
+            .or_else(|| self.default_compose_account());
+        let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
+        self.mode = AppMode::Mail;
+        self.compose.open_new(acc.as_ref(), sig.as_deref());
+        self.compose.to.set_text(email);
+        self.focus = FocusTarget::ComposeSubject;
+        self.compose.mark_pristine();
+        self.dirty = true;
+    }
+
+    /// Shows an account on Einstellungen › Konten; saves the one shown first. Stays on it if
+    /// that fails (the error is shown in the footer).
+    pub(super) fn select_settings_account(&mut self, acc_id: &str) {
+        if self.settings.form.account_id.as_deref() == Some(acc_id) {
+            return;
+        }
+        if !self.save_manage_account() {
+            return;
+        }
+        if let Some(cfg) = self.account_configs.iter().find(|a| a.id == acc_id) {
+            self.settings.form.load(cfg);
+        } else if let Some(acc) = self.accounts.iter().find(|a| a.id == acc_id) {
+            // Not in config.toml (demo accounts): start from the stored account.
+            let mut cfg = vexel_mail_core::AccountConfig::new_imap(
+                acc.id.clone(),
+                acc.name.clone(),
+                acc.email.clone(),
+                "",
+                993,
+                "",
+                465,
+            );
+            cfg.protocol = acc.protocol;
+            self.settings.form.load(&cfg);
+            self.settings.form.read_only = true;
+        }
+        if self.focus.is_account_form() {
+            self.focus = FocusTarget::None;
+        }
+        self.settings.scroll = 0.0;
+        self.dirty = true;
+    }
+
+    /// On Einstellungen › Konten, shows the first account if none (or a removed one) is shown.
+    pub(super) fn ensure_settings_account(&mut self) {
+        if !self.settings.open || self.settings.page != SettingsPage::Accounts {
+            return;
+        }
+        let shown = self.settings.form.account_id.as_deref();
+        if shown.is_some_and(|id| self.accounts.iter().any(|a| a.id == id)) {
+            return;
+        }
+        self.settings.form.clear();
+        if let Some(id) = self.accounts.first().map(|a| a.id.clone()) {
+            self.select_settings_account(&id);
+        }
+    }
+
+    pub(super) fn account_form_error(
+        &mut self,
+        msg: impl Into<String>,
+        focus: FocusTarget,
+    ) -> bool {
+        self.settings.form.error = Some(msg.into());
+        self.focus = focus;
+        self.dirty = true;
+        false
+    }
+
+    /// Saves Einstellungen › Konten if changed; `false` if a value is invalid.
+    pub(super) fn save_manage_account(&mut self) -> bool {
+        let form = &self.settings.form;
+        let Some(acc_id) = form.account_id.clone() else {
+            return true;
+        };
+        if !form.is_dirty() {
+            return true;
+        }
+        let opt = |t: &TextInput| {
+            let v = t.text().trim().to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let Some(name) = opt(&form.name) else {
+            return self.account_form_error(
+                t("mail.app.account.label_missing"),
+                FocusTarget::AccountManageName,
+            );
+        };
+        // Same as the account name: not stored, so it keeps following the name.
+        let sender_name = opt(&form.sender).filter(|n| *n != name);
+        let reply_to = opt(&form.reply_to);
+        if reply_to.as_deref().is_some_and(|r| !r.contains('@')) {
+            return self.account_form_error(
+                t("mail.app.account.reply_to_invalid"),
+                FocusTarget::AccountManageReplyTo,
+            );
+        }
+        let sig = form.signature.text();
+        let sig = sig.trim_end();
+        let signature = (!sig.trim().is_empty()).then(|| sig.to_string());
+        let signature_html_file = opt(&form.sig_html);
+        if let Some(path) = signature_html_file.as_deref() {
+            if let Err(err) = vexel_mail_core::outgoing_html::load_html_signature(path) {
+                return self.account_form_error(err.to_string(), FocusTarget::None);
+            }
+        }
+        let crypto = form.crypto_value();
+        let caldav_url = opt(&form.caldav);
+        let carddav_url = opt(&form.carddav);
+        for (url, ft) in [
+            (&caldav_url, FocusTarget::AccountManageCalDav),
+            (&carddav_url, FocusTarget::AccountManageCardDav),
+        ] {
+            if url.as_deref().is_some_and(|u| !u.starts_with("https://")) {
+                return self.account_form_error(t("mail.app.account.dav_https"), ft);
+            }
+        }
+        let color = form.color;
+        let dav_changed = self
+            .account_configs
+            .iter()
+            .find(|a| a.id == acc_id)
+            .is_some_and(|a| a.caldav_url != caldav_url || a.carddav_url != carddav_url);
+        match color {
+            Some(slot) => self.account_colors.insert(acc_id.clone(), slot),
+            None => self.account_colors.remove(&acc_id),
+        };
+        self.worker.send(WorkerCmd::SaveAccountSettings {
+            account_id: acc_id,
+            name,
+            sender_name,
+            color: color.map(|i| ACCOUNT_COLOR_KEYS[i].to_string()),
+            signature,
+            reply_to,
+            signature_html_file,
+            crypto,
+            caldav_url,
+            carddav_url,
+        });
+        if dav_changed {
+            // Pick the new calendar/address book up right away.
+            self.worker.send(WorkerCmd::SyncCalendarAndContacts);
+        }
+        self.settings.form.error = None;
+        self.settings.form.mark_saved();
+        self.dirty = true;
+        true
+    }
+
+    /// Closes the settings window, saving the account shown; stays open if that fails.
+    pub(super) fn close_settings(&mut self) {
+        if !self.save_manage_account() {
+            return;
+        }
+        self.settings.open = false;
+        self.settings.form.confirm_remove = false;
+        if self.focus.is_account_form() {
+            self.focus = FocusTarget::None;
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn pick_signature_file(&mut self) {
+        if self.sig_picker.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let title = t("mail.app.picker.signature_title");
+            let _ = tx.send(run_native_file_picker(&title, false));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.sig_picker = Some(rx);
+    }
+
+    pub(crate) fn poll_sig_picker(&mut self) {
+        let Some(rx) = self.sig_picker.as_ref() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => PickerResult::Unavailable,
+        };
+        self.sig_picker = None;
+        match result {
+            PickerResult::Picked(paths) => {
+                if let Some(path) = paths.into_iter().next() {
+                    match vexel_mail_core::outgoing_html::load_html_signature(&path) {
+                        Ok(_) => {
+                            self.settings.form.sig_html.set_text(&path);
+                            self.settings.form.error = None;
+                        }
+                        Err(err) => self.settings.form.error = Some(err.to_string()),
+                    }
+                }
+            }
+            PickerResult::Cancelled => {}
+            PickerResult::Unavailable => {
+                self.settings.form.error = Some(t("mail.app.picker.none_found"))
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn pick_or_toggle_attachment(&mut self) {
+        if self.compose.attach_path_open {
+            self.compose.attach_path_open = false;
+            self.focus = FocusTarget::ComposeBody;
+            self.dirty = true;
+            return;
+        }
+        if self.attach_picker.is_some() {
+            self.set_status(t("mail.app.picker.already_open"));
+            return;
+        }
+        // The native picker (zenity/kdialog) runs on its own thread: `.output()` on the UI thread
+        // froze the window (no redraws, compositor "not responding") while the dialog was open.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let title = t("mail.app.picker.attachment_title");
+            let _ = tx.send(run_native_file_picker(&title, true));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.attach_picker = Some(rx);
+        self.set_status(t("mail.app.picker.opened"));
+    }
+
+    /// "Speichern unter" for one attachment of the open mail (`Some(index)`) or all of them.
+    pub(super) fn save_attachments(&mut self, which: Option<usize>) {
+        if self.save_job.is_some() {
+            self.set_status(t("mail.app.save.dialog_open"));
+            return;
+        }
+        let Some(msg) = self.selected_message() else {
+            return;
+        };
+        let items: Vec<save::SaveItem> = msg
+            .attachments
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| which.is_none_or(|w| w == *i))
+            .filter_map(|(_, a)| {
+                let path = PathBuf::from(a.local_path.as_ref()?);
+                path.is_file().then(|| save::SaveItem {
+                    source: path,
+                    filename: a.filename.clone(),
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            self.set_status(t("mail.app.save.not_local"));
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(save::run_save_job(items));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.save_job = Some(rx);
+        self.set_status(t("mail.app.save.dialog_opened"));
+    }
+
+    /// Desktop notification when a calendar event's reminder is due. Each occurrence is
+    /// reminded once (remembered in the cache, also across restarts); one that started more than
+    /// 5 minutes ago while the app was closed is skipped.
+    /// Retries the outbox every minute while mails wait in it (the worker skips the ones whose
+    /// back-off hasn't passed yet).
+    /// Looks up the open mail's conversation when the mail or the cache changed.
+    pub(crate) fn ensure_conversation(&mut self) {
+        let key = self
+            .selected_message
+            .as_ref()
+            .map(|m| (m.id.clone(), self.store_revision));
+        if key == self.conversation_for {
+            return;
+        }
+        self.conversation = match &key {
+            Some((id, _)) => self.store.conversation_of(id, 30).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.conversation_for = key;
+        self.dirty = true;
+    }
+
+    pub(crate) fn tick_outbox(&mut self) {
+        if self.outbox.is_empty() || Instant::now() < self.next_outbox_flush {
+            return;
+        }
+        self.next_outbox_flush = Instant::now() + OUTBOX_RETRY_INTERVAL;
+        self.worker.send(WorkerCmd::FlushOutbox {
+            force: false,
+            report: false,
+        });
+    }
+
+    pub(crate) fn check_reminders(&mut self) {
+        let now = Instant::now();
+        if now < self.next_reminder_check {
+            return;
+        }
+        self.next_reminder_check = now + REMINDER_CHECK_INTERVAL;
+        let utc_now = Utc::now();
+        let Ok(events) = self.store.list_events("") else {
+            return;
+        };
+        for ev in events {
+            let Some(at) = ev.reminder_at(self.reminder_default) else {
+                continue;
+            };
+            if utc_now < at || utc_now > ev.start_at + chrono::Duration::minutes(5) {
+                continue;
+            }
+            if self
+                .store
+                .reminder_fired(&ev.id, ev.start_at)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let _ = self.store.mark_reminder_fired(&ev.id, ev.start_at);
+            let (summary, body) = reminder_text(&ev, utc_now);
+            send_desktop_notification(&t("mail.common.app_name"), &summary, &body);
+            self.set_status(format!("🔔 {summary}"));
+        }
+    }
+
+    /// "Drucken / PDF" for the open mail: print view → PDF in Downloads (or the browser).
+    pub(super) fn print_selected(&mut self) {
+        if self.print_job.is_some() {
+            self.set_status(t("mail.app.print.running"));
+            return;
+        }
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let attachments = msg
+            .attachments
+            .iter()
+            .map(|a| a.filename.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let html = vexel_mail_core::rich_html::print_view_html(
+            &msg.subject,
+            &[
+                (t("mail.app.print.from").as_str(), msg.sender_display()),
+                (t("mail.app.print.to").as_str(), msg.recipients.join(", ")),
+                (t("mail.app.print.date").as_str(), msg.formatted_datetime()),
+                (t("mail.app.print.attachments").as_str(), attachments),
+            ],
+            msg.body_html.as_deref(),
+            &msg.body_text,
+        );
+        let path = match write_private_preview(&html) {
+            Ok(p) => p,
+            Err(err) => {
+                self.set_status(tf(
+                    "mail.app.print.view_failed",
+                    &[("err", &err.to_string())],
+                ));
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        let subject = msg.subject.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(print::run_print_job(path, subject));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.print_job = Some(rx);
+        self.set_status(t("mail.app.print.creating"));
+    }
+
+    pub(crate) fn tick_spell(&mut self) {
+        if !self.compose.open || !self.spell_enabled {
+            return;
+        }
+        let lang = self.spell_lang.clone();
+        let waker = self.waker.clone();
+        let sp = self
+            .spell
+            .get_or_insert_with(|| spell::SpellChecker::start(&lang, waker));
+        if sp.poll() {
+            self.dirty = true;
+        }
+        sp.request(&self.compose.body.lines);
+        if let Some(err) = sp.failed.clone() {
+            if !self.spell_error_shown {
+                self.spell_error_shown = true;
+                self.set_status(err);
+            }
+        }
+    }
+
+    /// (row, byte range) of the word at the compose caret.
+    pub(super) fn spell_word_at_caret(&self) -> Option<(usize, usize, usize)> {
+        let (row, col) = (self.compose.body.row, self.compose.body.col);
+        let line = self.compose.body.lines.get(row)?;
+        spell::spell_tokens(line)
+            .into_iter()
+            .find(|&(a, b)| a <= col && col <= b)
+            .map(|(a, b)| (row, a, b))
+    }
+
+    pub(super) fn spell_label(&self) -> String {
+        match &self.spell {
+            _ if !self.spell_enabled => t("mail.app.spell.label_off"),
+            Some(sp) if sp.failed.is_some() => "ABC –".into(),
+            _ => format!("ABC {}", self.spell_lang.split('_').next().unwrap_or("")),
+        }
+    }
+
+    pub(crate) fn poll_print_job(&mut self) {
+        let Some(rx) = self.print_job.as_ref() else {
+            return;
+        };
+        let msg = match rx.try_recv() {
+            Ok(msg) => msg,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => t("mail.app.print.failed"),
+        };
+        self.print_job = None;
+        self.set_status(msg);
+    }
+
+    pub(crate) fn poll_save_job(&mut self) {
+        let Some(rx) = self.save_job.as_ref() else {
+            return;
+        };
+        let msg = match rx.try_recv() {
+            Ok(msg) => msg,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => t("mail.app.save.failed"),
+        };
+        self.save_job = None;
+        self.set_status(msg);
+    }
+
+    pub(crate) fn poll_attachment_picker(&mut self) {
+        let Some(rx) = self.attach_picker.as_ref() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => PickerResult::Unavailable,
+        };
+        self.attach_picker = None;
+        if !self.compose.open {
+            return;
+        }
+        let inline = std::mem::take(&mut self.attach_picker_inline);
+        match result {
+            PickerResult::Picked(paths) if inline => {
+                let mut inserted = 0;
+                for path in paths {
+                    let p = std::path::Path::new(&path);
+                    let is_image = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .is_some_and(|e| {
+                            matches!(
+                                e.as_str(),
+                                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp"
+                            )
+                        });
+                    if is_image {
+                        let name = p
+                            .file_stem()
+                            .and_then(|n| n.to_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| t("mail.app.compose.image_alt"))
+                            .replace([']', '['], "");
+                        // Markdown can't hold `)` or line breaks in the target.
+                        if path.contains(')') || path.contains('\n') {
+                            self.compose.attachments.push(path);
+                        } else {
+                            self.compose
+                                .body
+                                .insert_str(&format!("![{name}]({path})\n"));
+                            inserted += 1;
+                        }
+                    } else if !self.compose.attachments.contains(&path) {
+                        self.compose.attachments.push(path);
+                    }
+                }
+                self.focus = FocusTarget::ComposeBody;
+                self.set_status(if inserted > 0 {
+                    tn("mail.app.compose.images_inserted", inserted)
+                } else {
+                    t("mail.app.compose.no_image")
+                });
+            }
+            PickerResult::Picked(paths) => {
+                let mut added = 0;
+                for path in paths {
+                    if !self.compose.attachments.contains(&path) {
+                        self.compose.attachments.push(path);
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    self.set_status(tn("mail.app.compose.attachments_added", added));
+                } else {
+                    self.set_status(t("mail.app.compose.already_attached"));
+                }
+            }
+            PickerResult::Cancelled => self.set_status(t("mail.app.compose.no_file_selected")),
+            PickerResult::Unavailable => {
+                // No native dialog installed: fall back to the inline path bar.
+                self.compose.attach_path_open = true;
+                self.focus = FocusTarget::ComposeAttachPath;
+                self.set_status(t("mail.app.compose.enter_path"));
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn confirm_attachment_path(&mut self) {
+        let raw = self.compose.attach_path_input.text().trim().to_string();
+        if raw.is_empty() {
+            self.compose.attach_path_open = false;
+            self.focus = FocusTarget::ComposeBody;
+            self.dirty = true;
+            return;
+        }
+        let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+            std::env::var("HOME")
+                .map(|h| format!("{h}/{rest}"))
+                .unwrap_or(raw)
+        } else {
+            raw
+        };
+        if !std::path::Path::new(&expanded).is_file() {
+            self.set_status(tf(
+                "mail.app.compose.file_not_found",
+                &[("path", &expanded)],
+            ));
+            return;
+        }
+        if !self.compose.attachments.contains(&expanded) {
+            self.compose.attachments.push(expanded.clone());
+        }
+        self.compose.attach_path_input.clear();
+        self.compose.attach_path_open = false;
+        self.focus = FocusTarget::ComposeBody;
+        self.set_status(tf(
+            "mail.app.compose.attachment_added",
+            &[("path", &expanded)],
+        ));
+    }
+
+    pub(super) fn submit_new_event(&mut self) {
+        self.event_modal.error_msg = None;
+        let title = self.event_modal.title.text().trim().to_string();
+        if title.is_empty() {
+            self.event_modal.error_msg = Some(t("mail.app.event.title_missing"));
+            self.focus = FocusTarget::EventTitle;
+            self.dirty = true;
+            return;
+        }
+        let Some(date) = parse_local_date(self.event_modal.date.text()) else {
+            self.event_modal.error_msg = Some(t("mail.app.event.date_format"));
+            self.focus = FocusTarget::EventDate;
+            self.dirty = true;
+            return;
+        };
+        let Ok(st) = NaiveTime::parse_from_str(self.event_modal.start_time.text().trim(), "%H:%M")
+        else {
+            self.event_modal.error_msg = Some(t("mail.app.event.start_format"));
+            self.focus = FocusTarget::EventStart;
+            self.dirty = true;
+            return;
+        };
+        let Ok(et) = NaiveTime::parse_from_str(self.event_modal.end_time.text().trim(), "%H:%M")
+        else {
+            self.event_modal.error_msg = Some(t("mail.app.event.end_format"));
+            self.focus = FocusTarget::EventEnd;
+            self.dirty = true;
+            return;
+        };
+        if et <= st {
+            self.event_modal.error_msg = Some(t("mail.app.event.end_before_start"));
+            self.focus = FocusTarget::EventEnd;
+            self.dirty = true;
+            return;
+        }
+        let start_at = local_to_utc(NaiveDateTime::new(date, st));
+        let end_at = local_to_utc(NaiveDateTime::new(date, et));
+
+        let attendees: Vec<String> = self
+            .event_modal
+            .attendees
+            .text()
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| s.contains('@'))
+            .map(String::from)
+            .collect();
+
+        let draft = NewEventDraft {
+            account_id: self.event_modal.account_id.clone(),
+            title,
+            start_at,
+            end_at,
+            location: self.event_modal.location.text().trim().to_string(),
+            attendees,
+            body: self.event_modal.notes.text().trim().to_string(),
+        };
+        self.event_modal.open = false;
+        self.focus = FocusTarget::None;
+        self.syncing = true;
+        self.set_status(t("mail.app.event.saving"));
+        self.worker.send(WorkerCmd::CreateEvent(draft));
+    }
+
+    pub(super) fn submit_new_contact(&mut self) {
+        self.contact_modal.error_msg = None;
+        let name = self.contact_modal.display_name.text().trim().to_string();
+        let email = self.contact_modal.email.text().trim().to_string();
+        if name.is_empty() && email.is_empty() {
+            self.contact_modal.error_msg = Some(t("mail.app.event.contact_missing"));
+            self.focus = FocusTarget::ContactName;
+            self.dirty = true;
+            return;
+        }
+        let account_id = self
+            .accounts
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| "local".into());
+        let display_name = if name.is_empty() { email.clone() } else { name };
+        let ct = Contact {
+            id: format!("local-ct-{}", uuid::Uuid::new_v4()),
+            account_id,
+            remote_id: String::new(),
+            display_name,
+            email,
+            phone: self.contact_modal.phone.text().trim().to_string(),
+            company: self.contact_modal.company.text().trim().to_string(),
+            job_title: self.contact_modal.job_title.text().trim().to_string(),
+            notes: self.contact_modal.notes.text().trim().to_string(),
+            source: ContactSource::Local,
+        };
+        self.contact_modal.open = false;
+        self.focus = FocusTarget::None;
+        self.worker.send(WorkerCmd::SaveContact(ct));
+    }
+
+    /// The mails an action applies to: the multi-selection (in list order), else the open one.
+    pub(super) fn action_targets(&self) -> Vec<Message> {
+        if !self.multi_selected.is_empty() {
+            return self
+                .messages
+                .iter()
+                .filter(|(m, _)| self.multi_selected.contains(&m.id))
+                .map(|(m, _)| m.clone())
+                .collect();
+        }
+        self.selected_message().cloned().into_iter().collect()
+    }
+
+    pub(super) fn move_messages_to_folder(
+        &mut self,
+        message_ids: &[String],
+        target_folder_id: &str,
+    ) {
+        let Some(dest) = self
+            .folders
+            .iter()
+            .find(|f| f.id == target_folder_id)
+            .cloned()
+        else {
+            return;
+        };
+        // Move exactly the mails the dialog was opened for, even if a background sync changed
+        // the selection meanwhile.
+        let moves: Vec<(String, String)> = message_ids
+            .iter()
+            .filter_map(|id| self.store.get_message(id).ok().flatten())
+            .filter(|m| m.folder_id != dest.id && m.account_id == dest.account_id)
+            .map(|m| (m.id, dest.id.clone()))
+            .collect();
+        if moves.is_empty() {
+            return;
+        }
+        let label = tnf(
+            "mail.app.move.moved_to",
+            moves.len(),
+            &[("folder", &dest.display_name())],
+        );
+        self.stage_moves(moves, label);
+    }
+
+    pub(super) fn move_selected_to_role(&mut self, target_role: FolderRole) {
+        let targets = self.action_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let role_label = target_role.label();
+        let what = role_label
+            .clone()
+            .unwrap_or_else(|| t("mail.app.move.target_folder"));
+        let mut dests: HashMap<String, Option<Folder>> = HashMap::new();
+        let mut moves = Vec::new();
+        let mut already = 0usize;
+        let mut no_dest = 0usize;
+        for msg in &targets {
+            let dest = dests
+                .entry(msg.account_id.clone())
+                .or_insert_with(|| {
+                    self.store
+                        .folder_by_role(&msg.account_id, target_role)
+                        .ok()
+                        .flatten()
+                })
+                .clone();
+            match dest {
+                Some(d) if d.id == msg.folder_id => already += 1,
+                Some(d) => moves.push((msg.id.clone(), d.id)),
+                None => no_dest += 1,
+            }
+        }
+        if moves.is_empty() {
+            self.set_status(if no_dest > 0 {
+                match &role_label {
+                    Some(folder) => tf("mail.app.move.no_folder", &[("folder", folder)]),
+                    None => t("mail.app.move.no_target_folder"),
+                }
+            } else if already == 1 {
+                tf("mail.app.move.already_in", &[("folder", &what)])
+            } else {
+                tf("mail.app.move.all_already_in", &[("folder", &what)])
+            });
+            return;
+        }
+        let n = moves.len();
+        let label = match target_role {
+            FolderRole::Archive => tn("mail.app.move.archived", n),
+            FolderRole::Trash => tn("mail.app.move.trashed", n),
+            FolderRole::Spam => tn("mail.app.move.spam", n),
+            FolderRole::Inbox => tn("mail.app.move.not_spam", n),
+            _ => tnf("mail.app.move.moved", n, &[("folder", &what)]),
+        };
+        self.stage_moves(moves, label);
+    }
+
+    /// Hides the mails right away but moves them only when the undo window has passed (or the
+    /// next move/exit commits it): until then, "Rückgängig" just shows them again.
+    pub(super) fn stage_moves(&mut self, moves: Vec<(String, String)>, label: String) {
+        self.commit_undo();
+        self.multi_selected.clear();
+        self.multi_anchor = None;
+        self.multi_cursor = None;
+        self.undo = Some(UndoBatch {
+            moves,
+            label,
+            deadline: Instant::now() + UNDO_WINDOW,
+        });
+        self.reload_from_store();
+        self.dirty = true;
+    }
+
+    /// Carries out the staged moves: local cache now, server via the worker.
+    pub(crate) fn commit_undo(&mut self) -> bool {
+        let Some(batch) = self.undo.take() else {
+            return false;
+        };
+        let mut remote_moves = Vec::new();
+        for (id, to_folder_id) in batch.moves {
+            // Gone meanwhile (deleted by a sync) or moved elsewhere: nothing to do.
+            let Some(msg) = self.store.get_message(&id).ok().flatten() else {
+                continue;
+            };
+            let Some(tf) = self.store.folder_by_id(&to_folder_id).ok().flatten() else {
+                continue;
+            };
+            if msg.folder_id == tf.id || self.store.move_message_to_folder(&id, &tf.id).is_err() {
+                continue;
+            }
+            if matches!(
+                msg.account_protocol,
+                ProtocolKind::Imap | ProtocolKind::Exchange365
+            ) {
+                let _ = self.store.mark_remote_pending(&id);
+                remote_moves.push(PendingMove {
+                    account_id: msg.account_id,
+                    message_id: msg.id,
+                    from_remote: self.folder_remote_name(&msg.folder_id),
+                    from_folder_id: msg.folder_id,
+                    to_folder_id: tf.id,
+                    to_remote: tf.remote_name,
+                    remote_uid: msg.remote_uid,
+                });
+            }
+        }
+        let any_remote = !remote_moves.is_empty();
+        if any_remote {
+            self.worker.send(WorkerCmd::MoveMessages(remote_moves));
+        }
+        self.reload_from_store();
+        any_remote
+    }
+
+    pub(super) fn undo_last(&mut self) {
+        let Some(batch) = self.undo.take() else {
+            self.set_status(t("mail.app.status.undo_nothing"));
+            return;
+        };
+        self.reload_from_store();
+        let ids: Vec<String> = batch.moves.into_iter().map(|(id, _)| id).collect();
+        if let Some(first) = ids.first().cloned() {
+            self.selected_id = None;
+            self.select_message_by_id(first);
+            if ids.len() > 1 {
+                self.multi_selected = ids.into_iter().collect();
+            }
+            if let Some(idx) = self.selected_list_position() {
+                self.ensure_list_index_visible(idx);
+            }
+        }
+        self.set_status(t("mail.app.status.undo_done"));
+    }
+
+    pub(crate) fn tick_undo(&mut self) {
+        if self
+            .undo
+            .as_ref()
+            .is_some_and(|u| Instant::now() >= u.deadline)
+        {
+            self.commit_undo();
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn clear_multi_selection(&mut self) {
+        self.multi_selected.clear();
+        self.multi_anchor = None;
+        self.multi_cursor = None;
+        self.dirty = true;
+    }
+
+    pub(super) fn list_index_of(&self, id: &str) -> Option<usize> {
+        self.messages.iter().position(|(m, _)| m.id == id)
+    }
+
+    /// Ctrl-click: add/remove one mail.
+    pub(super) fn toggle_multi(&mut self, id: String) {
+        if self.multi_selected.is_empty() {
+            if let Some(cur) = self.selected_id.clone() {
+                if cur != id && self.list_index_of(&cur).is_some() {
+                    self.multi_selected.insert(cur);
+                }
+            }
+        }
+        if !self.multi_selected.remove(&id) {
+            self.multi_selected.insert(id.clone());
+        }
+        self.multi_anchor = self.list_index_of(&id);
+        self.multi_cursor = self.multi_anchor;
+        if self.multi_selected.len() == 1 {
+            // A single remaining mail is just the normal selection again.
+            let only = self.multi_selected.drain().next().unwrap_or(id);
+            self.clear_multi_selection();
+            self.select_message_by_id(only);
+        }
+        self.dirty = true;
+    }
+
+    /// Shift-click / Shift+↑↓: select the range from the anchor to `idx`.
+    pub(super) fn select_range_to(&mut self, idx: usize) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let idx = idx.min(self.messages.len() - 1);
+        let anchor = self
+            .multi_anchor
+            .or_else(|| self.selected_list_position())
+            .unwrap_or(idx);
+        self.multi_anchor = Some(anchor);
+        self.multi_cursor = Some(idx);
+        let (lo, hi) = if anchor <= idx {
+            (anchor, idx)
+        } else {
+            (idx, anchor)
+        };
+        self.multi_selected = self.messages[lo..=hi]
+            .iter()
+            .map(|(m, _)| m.id.clone())
+            .collect();
+        if self.multi_selected.len() == 1 {
+            let id = self.messages[idx].0.id.clone();
+            self.multi_selected.clear();
+            self.select_message_by_id(id);
+        }
+        self.ensure_list_index_visible(idx);
+        self.dirty = true;
+    }
+
+    pub(super) fn extend_selection(&mut self, delta: isize) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let cur = self
+            .multi_cursor
+            .or_else(|| self.selected_list_position())
+            .unwrap_or(0);
+        let next = (cur as isize + delta).clamp(0, self.messages.len() as isize - 1) as usize;
+        self.select_range_to(next);
+    }
+
+    pub(super) fn select_all_listed(&mut self) {
+        if self.messages.len() < 2 {
+            return;
+        }
+        self.multi_selected = self.messages.iter().map(|(m, _)| m.id.clone()).collect();
+        self.multi_anchor = Some(0);
+        self.multi_cursor = Some(self.messages.len() - 1);
+        self.set_status(tn("mail.app.status.selected", self.multi_selected.len()));
+    }
+
+    pub(super) fn set_unread_for(&mut self, msg: &Message, unread: bool) {
+        if msg.unread == unread || self.store.set_unread(&msg.id, unread).is_err() {
+            return;
+        }
+        if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == msg.id) {
+            hdr.unread = unread;
+        }
+        if let Some(sel) = self.selected_message.as_mut().filter(|m| m.id == msg.id) {
+            sel.unread = unread;
+        }
+        if msg.folder_role == FolderRole::Inbox {
+            let per_account = self
+                .account_unread
+                .entry(msg.account_id.clone())
+                .or_insert(0);
+            if unread {
+                self.counts.unread_inbox += 1;
+                *per_account += 1;
+            } else {
+                self.counts.unread_inbox = self.counts.unread_inbox.saturating_sub(1);
+                *per_account = per_account.saturating_sub(1);
+            }
+        }
+        if matches!(
+            msg.account_protocol,
+            ProtocolKind::Imap | ProtocolKind::Exchange365
+        ) {
+            self.worker.send(WorkerCmd::SetRead {
+                account_id: msg.account_id.clone(),
+                folder_remote: self.folder_remote_name(&msg.folder_id),
+                remote_uid: msg.remote_uid.clone(),
+                read: !unread,
+            });
+        }
+    }
+
+    pub(super) fn set_flagged_for(&mut self, msg: &Message, flagged: bool) {
+        if msg.flagged == flagged || self.store.set_flagged(&msg.id, flagged).is_err() {
+            return;
+        }
+        if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == msg.id) {
+            hdr.flagged = flagged;
+        }
+        if let Some(sel) = self.selected_message.as_mut().filter(|m| m.id == msg.id) {
+            sel.flagged = flagged;
+        }
+        if flagged {
+            self.counts.flagged_total += 1;
+        } else {
+            self.counts.flagged_total = self.counts.flagged_total.saturating_sub(1);
+        }
+        if matches!(
+            msg.account_protocol,
+            ProtocolKind::Imap | ProtocolKind::Exchange365
+        ) {
+            self.worker.send(WorkerCmd::SetFlagged {
+                account_id: msg.account_id.clone(),
+                folder_remote: self.folder_remote_name(&msg.folder_id),
+                remote_uid: msg.remote_uid.clone(),
+                flagged,
+            });
+        }
+    }
+
+    pub(super) fn handle_hit(&mut self, hit: UiHit) {
+        if self.armed_delete.is_some()
+            && !matches!(
+                hit,
+                UiHit::DeleteContact(_)
+                    | UiHit::ComposeDiscard
+                    | UiHit::FolderDelete(_)
+                    | UiHit::OutboxDelete(_)
+            )
+        {
+            self.armed_delete = None;
+            self.dirty = true;
+        }
+        match hit {
+            UiHit::ModalBackdrop => {}
+            UiHit::SettingsOpen(page) => self.open_settings(page),
+            UiHit::SettingsClose => self.close_settings(),
+            UiHit::SettingsPage(page) => {
+                if page != self.settings.page && !self.save_manage_account() {
+                    return;
+                }
+                if self.focus.is_account_form() {
+                    self.focus = FocusTarget::None;
+                }
+                self.settings.select_page(page);
+                self.ensure_settings_account();
+                self.dirty = true;
+            }
+            UiHit::SettingsSet(change) => self.apply_setting(change),
+            UiHit::SettingsAddAccount => {
+                if !self.save_manage_account() {
+                    return;
+                }
+                self.close_settings();
+                self.handle_hit(UiHit::AddAccountBtn);
+            }
+            UiHit::SettingsAccountColor(slot) => {
+                self.settings.form.color = Some(slot);
+                self.dirty = true;
+            }
+            UiHit::SettingsCrypto(choice) => {
+                self.settings.form.crypto = choice;
+                if choice == CryptoChoice::Off && self.focus == FocusTarget::AccountManageCrypto {
+                    self.focus = FocusTarget::None;
+                }
+                self.dirty = true;
+            }
+            UiHit::SettingsPickSigHtml => self.pick_signature_file(),
+            UiHit::SettingsClearSigHtml => {
+                self.settings.form.sig_html.clear();
+                self.dirty = true;
+            }
+            UiHit::SettingsRemoveAccount => {
+                self.settings.form.confirm_remove = true;
+                self.dirty = true;
+            }
+            UiHit::SettingsRemoveCancel => {
+                self.settings.form.confirm_remove = false;
+                self.dirty = true;
+            }
+            UiHit::SettingsRemoveConfirm => {
+                self.settings.form.confirm_remove = false;
+                if let Some(id) = self.settings.form.account_id.clone() {
+                    self.worker.send(WorkerCmd::RemoveAccount(id));
+                }
+                self.dirty = true;
+            }
+            UiHit::ManageFolders => self.open_folder_modal(),
+            UiHit::OpenConversationMessage(id) => {
+                if !self.multi_selected.is_empty() {
+                    self.clear_multi_selection();
+                }
+                self.select_message_by_id(id);
+            }
+            UiHit::AutoReplyOpen => {
+                if let Some(id) = self.settings.form.account_id.clone() {
+                    let ar = &mut self.account_modal.auto_reply;
+                    ar.open = true;
+                    ar.loading = true;
+                    ar.account_id = id.clone();
+                    ar.error_msg = None;
+                    for input in [
+                        &mut ar.start,
+                        &mut ar.end,
+                        &mut ar.internal,
+                        &mut ar.external,
+                    ] {
+                        input.clear();
+                    }
+                    self.worker
+                        .send(WorkerCmd::LoadAutoReply { account_id: id });
+                    self.focus = FocusTarget::None;
+                    self.dirty = true;
+                }
+            }
+            UiHit::AutoReplyClose => {
+                self.account_modal.auto_reply.open = false;
+                self.focus = FocusTarget::None;
+                self.dirty = true;
+            }
+            UiHit::AutoReplySetStatus(st) => {
+                let ar = &mut self.account_modal.auto_reply;
+                ar.status = st;
+                if st == AutoReplyStatus::Scheduled && ar.start.text().trim().is_empty() {
+                    // Sensible default: from now until tomorrow evening.
+                    let now = Local::now();
+                    ar.start.set_text(datetime_field_text(now.naive_local()));
+                    let end = (now + chrono::Duration::days(1))
+                        .date_naive()
+                        .and_hms_opt(18, 0, 0)
+                        .unwrap_or(now.naive_local());
+                    ar.end.set_text(datetime_field_text(end));
+                }
+                self.dirty = true;
+            }
+            UiHit::AutoReplyCycleAudience => {
+                let ar = &mut self.account_modal.auto_reply;
+                ar.audience = ar.audience.next();
+                self.dirty = true;
+            }
+            UiHit::AutoReplyField(ft) => {
+                self.focus = ft;
+                self.dirty = true;
+            }
+            UiHit::AutoReplySave => self.save_auto_reply(),
+            UiHit::OpenOutbox => {
+                self.outbox = self.store.outbox_list().unwrap_or_default();
+                self.outbox_open = true;
+                self.dirty = true;
+            }
+            UiHit::OutboxClose => {
+                self.outbox_open = false;
+                self.dirty = true;
+            }
+            UiHit::OutboxSendNow => {
+                self.worker.send(WorkerCmd::FlushOutbox {
+                    force: true,
+                    report: true,
+                });
+                self.next_outbox_flush = Instant::now() + OUTBOX_RETRY_INTERVAL;
+                self.set_status(t("mail.app.status.outbox_sending"));
+            }
+            UiHit::OutboxEdit(id) => {
+                self.outbox_open = false;
+                self.worker.send(WorkerCmd::OutboxTake { id });
+                self.dirty = true;
+            }
+            UiHit::OutboxDelete(id) => {
+                if self.confirm_destructive(UiHit::OutboxDelete(id.clone())) {
+                    self.worker.send(WorkerCmd::OutboxDelete { id });
+                }
+            }
+            UiHit::FolderModalClose => {
+                self.folder_modal.open = false;
+                self.focus = FocusTarget::None;
+                self.dirty = true;
+            }
+            UiHit::FolderModalCycleAccount => {
+                let remote: Vec<String> = self
+                    .accounts
+                    .iter()
+                    .filter(|a| {
+                        matches!(a.protocol, ProtocolKind::Imap | ProtocolKind::Exchange365)
+                    })
+                    .map(|a| a.id.clone())
+                    .collect();
+                if let Some(pos) = remote
+                    .iter()
+                    .position(|id| *id == self.folder_modal.account_id)
+                {
+                    self.folder_modal.account_id = remote[(pos + 1) % remote.len()].clone();
+                } else if let Some(first) = remote.first() {
+                    self.folder_modal.account_id = first.clone();
+                }
+                self.folder_modal.renaming = None;
+                self.folder_modal.name.clear();
+                self.folder_modal.error_msg = None;
+                self.dirty = true;
+            }
+            UiHit::FolderFieldName => {
+                self.focus = FocusTarget::FolderName;
+                self.dirty = true;
+            }
+            UiHit::FolderRenameStart(id) => {
+                if let Some(f) = self.folders.iter().find(|f| f.id == id) {
+                    self.folder_modal.name.set_text(&f.name);
+                    self.folder_modal.renaming = Some(id);
+                    self.folder_modal.error_msg = None;
+                    self.focus = FocusTarget::FolderName;
+                    self.dirty = true;
+                }
+            }
+            UiHit::FolderDelete(id) => {
+                if self.confirm_destructive(UiHit::FolderDelete(id.clone())) {
+                    if matches!(&self.selection, FolderSelection::CustomFolder { folder_id, .. } if *folder_id == id)
+                    {
+                        self.handle_hit(UiHit::SelectFolder(FolderSelection::UnifiedInbox));
+                    }
+                    if self.folder_modal.renaming.as_deref() == Some(id.as_str()) {
+                        self.folder_modal.renaming = None;
+                        self.folder_modal.name.clear();
+                    }
+                    self.worker.send(WorkerCmd::DeleteFolder { folder_id: id });
+                    self.set_status(t("mail.app.folder.deleting"));
+                }
+            }
+            UiHit::FolderSubmit => self.submit_folder_modal(),
+            UiHit::SetMode(m) => {
+                if m == AppMode::Calendar && self.mode != AppMode::Calendar {
+                    let today = Local::now().date_naive();
+                    self.cal_year = today.year();
+                    self.cal_month = today.month();
+                    self.cal_scroll_target = Some(today);
+                    self.cal_picked_day = None;
+                }
+                self.mode = m;
+                self.focus = FocusTarget::None;
+                self.reload_from_store();
+                if matches!(m, AppMode::Calendar | AppMode::Contacts)
+                    && self.events.is_empty()
+                    && self
+                        .accounts
+                        .iter()
+                        .any(|a| a.protocol == ProtocolKind::Exchange365)
+                {
+                    self.worker.send(WorkerCmd::SyncCalendarAndContacts);
+                }
+            }
+            UiHit::ComposeBtn => self.open_compose_new(),
+            UiHit::NewEventBtn => {
+                let default_acc = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.protocol == ProtocolKind::Exchange365)
+                    .or_else(|| self.accounts.first())
+                    .map(|a| a.id.clone())
+                    .unwrap_or_default();
+                let day = self
+                    .cal_picked_day
+                    .unwrap_or_else(|| Local::now().date_naive());
+                self.event_modal.open_fresh(default_acc, day);
+                self.focus = FocusTarget::EventTitle;
+                self.dirty = true;
+            }
+            UiHit::NewContactBtn => {
+                self.contact_modal.open_fresh();
+                self.focus = FocusTarget::ContactName;
+                self.dirty = true;
+            }
+            UiHit::SyncBtn => {
+                self.syncing = true;
+                self.set_status(t("mail.app.status.syncing"));
+                if matches!(self.mode, AppMode::Calendar | AppMode::Contacts) {
+                    self.worker.send(WorkerCmd::SyncCalendarAndContacts);
+                } else {
+                    self.worker.send(WorkerCmd::SyncAll);
+                }
+            }
+            UiHit::AddAccountBtn => {
+                self.compose.open = false;
+                self.move_modal.open = false;
+                self.account_modal.open_fresh();
+                self.account_modal.has_default_client_id = AppConfig::load_or_default()
+                    .default_m365_client_id()
+                    .is_some();
+                self.focus = FocusTarget::AccountName;
+                self.dirty = true;
+            }
+            UiHit::SearchBox => {
+                self.focus = FocusTarget::Search;
+                self.dirty = true;
+            }
+            UiHit::SelectFolder(sel) => {
+                if let FolderSelection::CustomFolder {
+                    ref account_id,
+                    ref folder_id,
+                } = sel
+                {
+                    self.worker.send(WorkerCmd::SyncFolder {
+                        account_id: account_id.clone(),
+                        folder_id: folder_id.clone(),
+                    });
+                }
+                self.selection = sel;
+                self.list_limit = DEFAULT_LIST_LIMIT;
+                self.list_scroll = 0.0;
+                self.reader_scroll = 0.0;
+                self.focus = FocusTarget::None;
+                self.reset_selection();
+                self.reload_from_store();
+            }
+            UiHit::SetFilter(flt) => {
+                self.filter = flt;
+                self.list_limit = DEFAULT_LIST_LIMIT;
+                self.list_scroll = 0.0;
+                self.reset_selection();
+                self.reload_from_store();
+            }
+            UiHit::SelectMessage(id) => {
+                self.focus = FocusTarget::None;
+                if self.modifiers.ctrl {
+                    self.toggle_multi(id);
+                } else if self.modifiers.shift {
+                    if let Some(idx) = self.list_index_of(&id) {
+                        self.select_range_to(idx);
+                    }
+                } else {
+                    if !self.multi_selected.is_empty() {
+                        self.clear_multi_selection();
+                    }
+                    self.select_message_by_id(id);
+                }
+            }
+            UiHit::LoadOlder => self.load_older_mail(),
+            UiHit::SearchServer => self.search_on_server(),
+            UiHit::ReplyBtn => self.open_compose_reply(),
+            UiHit::ReplyAllBtn => self.open_compose_reply_all(),
+            UiHit::ForwardBtn => self.open_compose_forward(),
+            UiHit::MoveBtn => {
+                let targets = self.action_targets();
+                if let Some(first) = targets.first() {
+                    let account_id = first.account_id.clone();
+                    if targets.iter().any(|m| m.account_id != account_id) {
+                        self.set_status(t("mail.app.move.cross_account"));
+                        return;
+                    }
+                    let from = first.folder_id.clone();
+                    self.move_modal.from_folder_id =
+                        targets.iter().all(|m| m.folder_id == from).then_some(from);
+                    self.move_modal.message_ids = targets.into_iter().map(|m| m.id).collect();
+                    self.move_modal.account_id = account_id;
+                    self.move_modal.open = true;
+                    self.dirty = true;
+                }
+            }
+            UiHit::MoveModalClose => {
+                self.move_modal.open = false;
+                self.dirty = true;
+            }
+            UiHit::MoveToFolder(folder_id) => {
+                self.move_modal.open = false;
+                let ids = std::mem::take(&mut self.move_modal.message_ids);
+                self.move_messages_to_folder(&ids, &folder_id);
+            }
+            UiHit::FlagBtn => {
+                let targets = self.action_targets();
+                if !targets.is_empty() {
+                    let flag = !targets.iter().all(|m| m.flagged);
+                    for msg in &targets {
+                        self.set_flagged_for(msg, flag);
+                    }
+                    let n = targets.len();
+                    self.set_status(if flag {
+                        tn("mail.app.move.flagged", n)
+                    } else {
+                        tn("mail.app.move.unflagged", n)
+                    });
+                }
+            }
+            UiHit::ToggleUnreadBtn => {
+                let targets = self.action_targets();
+                if !targets.is_empty() {
+                    // Any unread among them → all read; all read → all unread.
+                    let unread = !targets.iter().any(|m| m.unread);
+                    for msg in &targets {
+                        self.set_unread_for(msg, unread);
+                    }
+                    let n = targets.len();
+                    self.set_status(if unread {
+                        tn("mail.app.move.marked_unread", n)
+                    } else {
+                        tn("mail.app.move.marked_read", n)
+                    });
+                }
+            }
+            UiHit::ArchiveBtn => self.move_selected_to_role(FolderRole::Archive),
+            UiHit::DeleteBtn => self.move_selected_to_role(FolderRole::Trash),
+            UiHit::SpamBtn => {
+                // Moving to/out of the junk folder is what the servers learn from (Exchange,
+                // rspamd/Dovecot "learn on move", Gmail, mailbox.org, …).
+                let targets = self.action_targets();
+                if !targets.is_empty() && targets.iter().all(|m| m.folder_role == FolderRole::Spam)
+                {
+                    self.move_selected_to_role(FolderRole::Inbox);
+                } else {
+                    self.move_selected_to_role(FolderRole::Spam);
+                }
+            }
+            UiHit::PrintBtn => self.print_selected(),
+            UiHit::OpenEncrypted => self.open_encrypted(),
+            UiHit::ComposeToggleSign => {
+                self.compose.sign = !self.compose.sign;
+                self.dirty = true;
+            }
+            UiHit::ComposeToggleEncrypt => {
+                self.compose.encrypt = !self.compose.encrypt;
+                if self.compose.encrypt && !self.compose.bcc.text().trim().is_empty() {
+                    self.set_status(t("mail.app.status.bcc_hidden"));
+                }
+                self.dirty = true;
+            }
+            UiHit::AccountManageFieldCrypto => {
+                self.focus = FocusTarget::AccountManageCrypto;
+                self.dirty = true;
+            }
+            UiHit::AccountManageFieldSender => {
+                self.focus = FocusTarget::AccountManageSender;
+                self.dirty = true;
+            }
+            UiHit::SpellToggle => {
+                if self.spell.as_ref().and_then(|s| s.failed.clone()).is_some() {
+                    let err = self.spell.as_ref().and_then(|s| s.failed.clone());
+                    self.set_status(err.unwrap_or_default());
+                } else {
+                    self.spell_enabled = !self.spell_enabled;
+                    self.set_status(if self.spell_enabled {
+                        tf("mail.app.spell.on", &[("lang", &self.spell_lang)])
+                    } else {
+                        t("mail.app.spell.off")
+                    });
+                }
+                self.focus = FocusTarget::ComposeBody;
+            }
+            UiHit::SpellReplace(word) => {
+                if let Some((row, a, b)) = self.spell_word_at_caret() {
+                    let line = &mut self.compose.body.lines[row];
+                    line.replace_range(a..b, &word);
+                    self.compose.body.col = a + word.len();
+                    self.compose.body.anchor = None;
+                }
+                self.focus = FocusTarget::ComposeBody;
+                self.dirty = true;
+            }
+            UiHit::SpellAddWord => {
+                if let Some((row, a, b)) = self.spell_word_at_caret() {
+                    let word = self.compose.body.lines[row][a..b].to_string();
+                    if let Some(sp) = self.spell.as_mut() {
+                        match sp.add_to_dictionary(&word) {
+                            Ok(()) => {
+                                self.set_status(tf("mail.app.spell.word_added", &[("word", &word)]))
+                            }
+                            Err(err) => self.set_status(tf(
+                                "mail.app.spell.dictionary_error",
+                                &[("err", &err.to_string())],
+                            )),
+                        }
+                    }
+                }
+                self.focus = FocusTarget::ComposeBody;
+                self.dirty = true;
+            }
+            UiHit::Undo => self.undo_last(),
+            UiHit::ClearSelection => self.clear_multi_selection(),
+            UiHit::ToastBody => {}
+            UiHit::OpenHtmlInBrowser => {
+                if let Some(msg) = self.selected_message().cloned() {
+                    if let Some(ref html) = msg.body_html {
+                        let safe = sanitize_html_for_browser(&msg.subject, html);
+                        match write_private_preview(&safe) {
+                            Ok(preview_path) => {
+                                spawn_detached(Command::new("xdg-open").arg(&preview_path));
+                                self.set_status(t("mail.app.status.html_opening"));
+                            }
+                            Err(err) => self.set_status(tf(
+                                "mail.app.status.html_failed",
+                                &[("err", &err.to_string())],
+                            )),
+                        }
+                    }
+                }
+            }
+            UiHit::OpenUrl(url) if url.to_ascii_lowercase().starts_with("mailto:") => {
+                // We are the mail client: handle mailto links in mails ourselves instead of
+                // letting xdg-open start a second vexel-mail instance.
+                match parse_mailto_uri(&url) {
+                    Some(intent) if !self.compose.open => self.open_mailto_intent(&intent),
+                    Some(_) => self.set_status(t("mail.app.status.mailto_close_first")),
+                    None => self.set_status(tf("mail.app.status.mailto_invalid", &[("url", &url)])),
+                }
+            }
+            UiHit::OpenUrl(url) => {
+                spawn_detached(Command::new("xdg-open").arg(&url));
+                self.set_status(tf("mail.app.status.opening_link", &[("url", &url)]));
+            }
+            UiHit::OpenAttachment(path) => {
+                spawn_detached(Command::new("xdg-open").arg(&path));
+                self.set_status(tf("mail.app.status.opening_attachment", &[("path", &path)]));
+            }
+            UiHit::SaveAttachment(idx) => self.save_attachments(Some(idx)),
+            UiHit::SaveAllAttachments => self.save_attachments(None),
+            UiHit::QuickReplyBox => {
+                self.focus = FocusTarget::QuickReply;
+                self.dirty = true;
+            }
+            UiHit::QuickReplySend => self.send_quick_reply(),
+            UiHit::ComposeDiscard => {
+                // Esc/✕ keep the text as a draft; this button throws it away, so a click on
+                // a non-empty window needs a second one.
+                if !self.compose_to_draft().has_content()
+                    || self.confirm_destructive(UiHit::ComposeDiscard)
+                {
+                    self.close_compose();
+                    self.set_status(t("mail.app.compose.draft_discarded"));
+                }
+            }
+            UiHit::ComposeSaveDraft => self.request_close_compose(),
+            UiHit::EditDraft => self.open_compose_edit_draft(),
+            UiHit::ComposeClose => self.request_close_compose(),
+            UiHit::ComposeFieldTo => {
+                self.focus = FocusTarget::ComposeTo;
+                self.dirty = true;
+            }
+            UiHit::ComposeCycleAccount => {
+                if self.accounts.len() > 1 {
+                    let cur = self
+                        .accounts
+                        .iter()
+                        .position(|a| a.id == self.compose.account_id)
+                        .unwrap_or(0);
+                    let next = (cur + 1) % self.accounts.len();
+                    let acc = self.accounts[next].clone();
+                    self.compose.set_account(&acc);
+                    self.set_status(tf("mail.app.compose.sender", &[("email", &acc.email)]));
+                }
+            }
+            UiHit::ComposeFieldCc => {
+                self.focus = FocusTarget::ComposeCc;
+                self.dirty = true;
+            }
+            UiHit::ComposeFieldBcc => {
+                self.focus = FocusTarget::ComposeBcc;
+                self.dirty = true;
+            }
+            UiHit::ComposeFieldSubject => {
+                self.focus = FocusTarget::ComposeSubject;
+                self.dirty = true;
+            }
+            UiHit::ComposeAddAttachment => {
+                self.attach_picker_inline = false;
+                self.pick_or_toggle_attachment();
+            }
+            UiHit::ComposeInsertImage => {
+                if self.compose.attach_path_open {
+                    self.compose.attach_path_open = false;
+                }
+                if self.attach_picker.is_none() {
+                    self.attach_picker_inline = true;
+                }
+                self.pick_or_toggle_attachment();
+            }
+            UiHit::ComposeRemoveAttachment(idx) => {
+                if idx < self.compose.attachments.len() {
+                    self.compose.attachments.remove(idx);
+                    self.dirty = true;
+                }
+            }
+            UiHit::ComposeAttachPathField => {
+                self.focus = FocusTarget::ComposeAttachPath;
+                self.dirty = true;
+            }
+            UiHit::ComposeAttachPathConfirm => self.confirm_attachment_path(),
+            UiHit::ComposePickAutocomplete(ft, email) => self.pick_autocomplete(ft, &email),
+            UiHit::ComposeFieldBody => {
+                self.focus = FocusTarget::ComposeBody;
+                self.compose_goal_x = None;
+                let (px, py) = self.pointer_pos;
+                let bs = self.scale.factor() as f32;
+                if let Some((row, col)) = self.renderer.compose_click_to_caret(
+                    px,
+                    py,
+                    &self.compose.body,
+                    &mut self.text_engine,
+                    &self.theme,
+                    bs,
+                ) {
+                    if self.modifiers.shift {
+                        if self.compose.body.anchor.is_none() {
+                            self.compose.body.anchor =
+                                Some((self.compose.body.row, self.compose.body.col));
+                        }
+                    } else {
+                        self.compose.body.anchor = None;
+                    }
+                    self.compose.body.row = row;
+                    self.compose.body.col = col;
+                }
+                self.dirty = true;
+            }
+            UiHit::ComposeFormatBtn(fmt) => {
+                self.focus = FocusTarget::ComposeBody;
+                self.compose.body.apply_format(fmt);
+                self.dirty = true;
+            }
+            UiHit::ComposeClearField(target) => {
+                match target {
+                    FocusTarget::ComposeTo => self.compose.to.clear(),
+                    FocusTarget::ComposeCc => self.compose.cc.clear(),
+                    FocusTarget::ComposeBcc => self.compose.bcc.clear(),
+                    FocusTarget::ComposeSubject => self.compose.subject.clear(),
+                    _ => {}
+                }
+                self.focus = target;
+                self.dirty = true;
+            }
+            UiHit::ComposeSend => self.send_compose(),
+            UiHit::AccountClose | UiHit::AccountCancel => self.close_wizard(),
+            UiHit::AccountWizardNext => self.wizard_next(),
+            UiHit::AccountWizardBack => {
+                self.wizard_abort();
+                self.account_modal.password.clear();
+                self.account_modal.step = WizardStep::Address;
+                self.account_modal.error_msg = None;
+                self.focus = FocusTarget::AccountEmail;
+                self.dirty = true;
+            }
+            UiHit::AccountSwitchKind => {
+                self.wizard_abort();
+                let m = &mut self.account_modal;
+                m.tab = match m.tab {
+                    AccountModalTab::Imap => AccountModalTab::Exchange365,
+                    AccountModalTab::Exchange365 => AccountModalTab::Imap,
+                };
+                m.error_msg = None;
+                self.wizard_reset_advanced();
+                // Microsoft's servers don't take a password: show IMAP's fields.
+                if self.account_modal.tab == AccountModalTab::Imap
+                    && self.account_modal.discovery.as_ref().is_some_and(|d| {
+                        d.kind == vexel_mail_core::discover::DiscoveredKind::Microsoft365
+                    })
+                {
+                    self.account_modal.advanced = true;
+                }
+                self.dirty = true;
+            }
+            UiHit::AccountToggleAdvanced => {
+                self.account_modal.advanced = !self.account_modal.advanced;
+                self.dirty = true;
+            }
+            UiHit::AccountFieldLabel => {
+                self.focus = FocusTarget::AccountLabel;
+                self.dirty = true;
+            }
+            UiHit::AccountColor(slot) => {
+                self.account_modal.color = Some(slot);
+                self.dirty = true;
+            }
+            UiHit::AccountFinish => self.finish_wizard(),
+            UiHit::AccountFieldEmail => {
+                self.focus = FocusTarget::AccountEmail;
+                self.dirty = true;
+            }
+            UiHit::AccountFieldName => {
+                self.focus = FocusTarget::AccountName;
+                self.dirty = true;
+            }
+            UiHit::AccountFieldImap => {
+                self.focus = FocusTarget::AccountImapHost;
+                self.dirty = true;
+            }
+            UiHit::AccountFieldSmtp => {
+                self.focus = FocusTarget::AccountSmtpHost;
+                self.dirty = true;
+            }
+            UiHit::AccountFieldPassword => {
+                self.focus = FocusTarget::AccountPassword;
+                self.dirty = true;
+            }
+            UiHit::AccountFieldM365ClientId => {
+                self.focus = FocusTarget::AccountM365ClientId;
+                self.dirty = true;
+            }
+            UiHit::AccountFieldM365TenantId => {
+                self.focus = FocusTarget::AccountM365TenantId;
+                self.dirty = true;
+            }
+            UiHit::AccountTogglePasswordReveal => {
+                self.account_modal.password.toggle_reveal();
+                self.focus = FocusTarget::AccountPassword;
+                self.dirty = true;
+            }
+            UiHit::AccountClearField(target) => {
+                match target {
+                    FocusTarget::AccountEmail => self.account_modal.email.clear(),
+                    FocusTarget::AccountName => self.account_modal.name.clear(),
+                    FocusTarget::AccountImapHost => self.account_modal.imap_host.clear(),
+                    FocusTarget::AccountSmtpHost => self.account_modal.smtp_host.clear(),
+                    FocusTarget::AccountM365ClientId => self.account_modal.m365_client_id.clear(),
+                    FocusTarget::AccountM365TenantId => self.account_modal.m365_tenant_id.clear(),
+                    _ => {}
+                }
+                self.focus = target;
+                self.dirty = true;
+            }
+            UiHit::AccountM365PkceLogin => self.start_m365_login(false),
+            UiHit::AccountM365DeviceCodeLogin => self.start_m365_login(true),
+            UiHit::AccountM365CopyCode => {
+                if let Some(ref code) = self
+                    .account_modal
+                    .m365_prompt
+                    .as_ref()
+                    .and_then(|p| p.code.clone())
+                {
+                    let _ = write_clipboard_text(code);
+                    self.set_status(tf("mail.app.account.device_code_copied", &[("code", code)]));
+                }
+            }
+            UiHit::AccountM365OpenUrl => {
+                if let Some(url) = self
+                    .account_modal
+                    .m365_prompt
+                    .as_ref()
+                    .map(|p| p.url.clone())
+                {
+                    spawn_detached(Command::new("xdg-open").arg(&url));
+                    self.set_status(tf("mail.app.account.opening_url", &[("url", &url)]));
+                }
+            }
+            UiHit::AccountSave => self.submit_account_modal(),
+            UiHit::AccountManageSelect(id) => self.select_settings_account(&id),
+            UiHit::AccountManageFieldName => {
+                self.focus = FocusTarget::AccountManageName;
+                self.dirty = true;
+            }
+            UiHit::AccountManageFieldSignature => {
+                if self.focus != FocusTarget::AccountManageSignature {
+                    self.settings.form.signature.caret_to_end();
+                }
+                self.focus = FocusTarget::AccountManageSignature;
+                self.dirty = true;
+            }
+            UiHit::AccountManageFieldReplyTo => {
+                self.focus = FocusTarget::AccountManageReplyTo;
+                self.dirty = true;
+            }
+            UiHit::AccountManageFieldSigHtml => {
+                self.focus = FocusTarget::AccountManageSigHtml;
+                self.dirty = true;
+            }
+            UiHit::AccountManageFieldCalDav => {
+                self.focus = FocusTarget::AccountManageCalDav;
+                self.dirty = true;
+            }
+            UiHit::AccountManageFieldCardDav => {
+                self.focus = FocusTarget::AccountManageCardDav;
+                self.dirty = true;
+            }
+            UiHit::AccountManageSave => {
+                if self.save_manage_account() {
+                    self.set_status(t("mail.app.status.account_settings_saved"));
+                }
+            }
+            UiHit::CalendarPrevMonth => {
+                if self.cal_month == 1 {
+                    self.cal_month = 12;
+                    self.cal_year -= 1;
+                } else {
+                    self.cal_month -= 1;
+                }
+                self.scroll_calendar_to_month();
+                self.dirty = true;
+            }
+            UiHit::CalendarNextMonth => {
+                if self.cal_month == 12 {
+                    self.cal_month = 1;
+                    self.cal_year += 1;
+                } else {
+                    self.cal_month += 1;
+                }
+                self.scroll_calendar_to_month();
+                self.dirty = true;
+            }
+            UiHit::CalendarDay(day) => {
+                self.cal_scroll_target = Some(day);
+                self.cal_picked_day = Some(day);
+                if let Some(ev) = self.events.iter().find(|e| e.covers_day(day)) {
+                    self.selected_event_id = Some(ev.id.clone());
+                }
+                self.dirty = true;
+            }
+            UiHit::SelectEvent(id) => {
+                self.selected_event_id = Some(id);
+                self.dirty = true;
+            }
+            UiHit::RespondEvent(event_id, status) => {
+                if let Some(ev) = self.events.iter().find(|e| e.id == event_id).cloned() {
+                    self.worker.send(WorkerCmd::RespondEvent {
+                        account_id: ev.account_id,
+                        event_id: ev.id,
+                        remote_id: ev.remote_id,
+                        status,
+                    });
+                }
+            }
+            UiHit::NewEventClose => {
+                self.event_modal.open = false;
+                self.focus = FocusTarget::None;
+                self.dirty = true;
+            }
+            UiHit::NewEventCycleAccount => {
+                if !self.accounts.is_empty() {
+                    let cur = self
+                        .accounts
+                        .iter()
+                        .position(|a| a.id == self.event_modal.account_id)
+                        .unwrap_or(0);
+                    let next = (cur + 1) % self.accounts.len();
+                    self.event_modal.account_id = self.accounts[next].id.clone();
+                    self.dirty = true;
+                }
+            }
+            UiHit::NewEventSave => self.submit_new_event(),
+            UiHit::EventFieldTitle => {
+                self.focus = FocusTarget::EventTitle;
+                self.dirty = true;
+            }
+            UiHit::EventFieldDate => {
+                self.focus = FocusTarget::EventDate;
+                self.dirty = true;
+            }
+            UiHit::EventFieldStart => {
+                self.focus = FocusTarget::EventStart;
+                self.dirty = true;
+            }
+            UiHit::EventFieldEnd => {
+                self.focus = FocusTarget::EventEnd;
+                self.dirty = true;
+            }
+            UiHit::EventFieldLocation => {
+                self.focus = FocusTarget::EventLocation;
+                self.dirty = true;
+            }
+            UiHit::EventFieldAttendees => {
+                self.focus = FocusTarget::EventAttendees;
+                self.dirty = true;
+            }
+            UiHit::EventFieldNotes => {
+                self.focus = FocusTarget::EventNotes;
+                self.dirty = true;
+            }
+            UiHit::SetContactFilter(flt) => {
+                self.contact_filter = flt;
+                self.contacts_scroll = 0.0;
+                self.dirty = true;
+            }
+            UiHit::SelectContact(id) => {
+                self.selected_contact_id = Some(id);
+                self.dirty = true;
+            }
+            UiHit::ComposeToContact(email) => self.open_compose_to_email(&email),
+            UiHit::DeleteContact(id) => {
+                if self.confirm_destructive(UiHit::DeleteContact(id.clone())) {
+                    self.worker.send(WorkerCmd::DeleteContact(id));
+                }
+            }
+            UiHit::NewContactClose => {
+                self.contact_modal.open = false;
+                self.focus = FocusTarget::None;
+                self.dirty = true;
+            }
+            UiHit::NewContactSave => self.submit_new_contact(),
+            UiHit::ContactFieldName => {
+                self.focus = FocusTarget::ContactName;
+                self.dirty = true;
+            }
+            UiHit::ContactFieldEmail => {
+                self.focus = FocusTarget::ContactEmail;
+                self.dirty = true;
+            }
+            UiHit::ContactFieldPhone => {
+                self.focus = FocusTarget::ContactPhone;
+                self.dirty = true;
+            }
+            UiHit::ContactFieldCompany => {
+                self.focus = FocusTarget::ContactCompany;
+                self.dirty = true;
+            }
+            UiHit::ContactFieldJobTitle => {
+                self.focus = FocusTarget::ContactJobTitle;
+                self.dirty = true;
+            }
+            UiHit::ContactFieldNotes => {
+                self.focus = FocusTarget::ContactNotes;
+                self.dirty = true;
+            }
+        }
+    }
+}

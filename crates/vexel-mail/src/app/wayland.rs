@@ -1,0 +1,381 @@
+use smithay_client_toolkit::{
+    compositor::CompositorHandler,
+    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    output::{OutputHandler, OutputState},
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::xdg::window::{Window, WindowConfigure, WindowHandler},
+    shm::{Shm, ShmHandler},
+};
+use vexel_ui::FractionalScaleHandler;
+use wayland_client::{
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
+    Connection, QueueHandle,
+};
+
+use crate::ui::FocusTarget;
+use crate::views::AppMode;
+
+use super::input::is_repeatable_keysym;
+use super::{MailApp, RepeatKey, BTN_LEFT};
+
+impl CompositorHandler for MailApp {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
+        if self.scale.set_integer_scale(new_factor) {
+            self.dirty = true;
+        }
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending_since = None;
+    }
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl FractionalScaleHandler for MailApp {
+    fn fractional_scale_changed(&mut self, _surface: &wl_surface::WlSurface, _scale: f64) {
+        self.dirty = true;
+    }
+}
+
+impl OutputHandler for MailApp {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl WindowHandler for MailApp {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &Window,
+        configure: WindowConfigure,
+        _: u32,
+    ) {
+        let was_configured = self.configured;
+        self.width = configure
+            .new_size
+            .0
+            .map(|v| v.get())
+            .unwrap_or(self.width)
+            .max(680);
+        self.height = configure
+            .new_size
+            .1
+            .map(|v| v.get())
+            .unwrap_or(self.height)
+            .max(420);
+        self.configured = true;
+        self.dirty = true;
+        if !was_configured {
+            self.draw(qh);
+        }
+    }
+}
+
+impl SeatHandler for MailApp {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
+        }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+        }
+    }
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
+        if cap == Capability::Keyboard {
+            if let Some(kb) = self.keyboard.take() {
+                kb.release();
+            }
+        }
+        if cap == Capability::Pointer {
+            if let Some(ptr) = self.pointer.take() {
+                ptr.release();
+            }
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for MailApp {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        self.key_repeater.clear();
+        self.nav_repeater.clear();
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        // Whether this key goes to a text field / dialog, decided BEFORE handling it: a
+        // single-letter shortcut that opens compose (c, r, …) must not auto-repeat into the
+        // freshly focused field, and holding `d`/`e` must never delete/archive a mail per repeat.
+        let typing = self.any_modal_open() || self.focus != FocusTarget::None;
+        self.handle_key_input(event.keysym, event.utf8.as_deref());
+        let is_list_nav = self.focus == FocusTarget::None
+            && !self.compose.open
+            && !self.account_modal.open
+            && matches!(
+                event.keysym,
+                Keysym::j | Keysym::k | Keysym::Down | Keysym::Up
+            );
+        let ctrl_nav_repeatable = self.modifiers.ctrl
+            && !self.modifiers.alt
+            && matches!(
+                event.keysym,
+                Keysym::Left
+                    | Keysym::Right
+                    | Keysym::Up
+                    | Keysym::Down
+                    | Keysym::BackSpace
+                    | Keysym::Delete
+            );
+        if is_list_nav && !self.modifiers.ctrl && !self.modifiers.alt {
+            self.key_repeater.clear();
+            self.nav_repeater.on_press(event.keysym);
+        } else if typing
+            && ((!self.modifiers.ctrl && !self.modifiers.alt) || ctrl_nav_repeatable)
+            && is_repeatable_keysym(event.keysym)
+        {
+            self.nav_repeater.clear();
+            self.key_repeater.on_press(RepeatKey {
+                keysym: event.keysym,
+                utf8: event.utf8,
+            });
+        } else {
+            self.key_repeater.clear();
+            self.nav_repeater.clear();
+        }
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key_repeater
+            .on_release_if(|held| held.keysym == event.keysym);
+        self.nav_repeater.on_release_if(|&sym| sym == event.keysym);
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
+        self.modifiers = modifiers;
+    }
+}
+
+impl PointerHandler for MailApp {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let bs = self.scale.factor() as f32;
+        for event in events {
+            let px = (event.position.0 as f32) * bs;
+            let py = (event.position.1 as f32) * bs;
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.pointer_pos = (px, py);
+                    let next_hover = self.renderer.hit_test(px, py);
+                    if next_hover != self.hovered_hit {
+                        self.hovered_hit = next_hover;
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.pointer_pos = (-1.0, -1.0);
+                    if self.hovered_hit.take().is_some() {
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Press {
+                    button: BTN_LEFT, ..
+                } => {
+                    self.pointer_pos = (px, py);
+                    if let Some(hit) = self.renderer.hit_test(px, py) {
+                        self.handle_hit(hit);
+                    } else if !self.compose.open && !self.account_modal.open {
+                        self.focus = FocusTarget::None;
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    if self.settings.open {
+                        if self.settings.content_rect.contains(px, py) {
+                            let delta = if vertical.discrete != 0 {
+                                (vertical.discrete as f32) * 42.0 * bs
+                            } else {
+                                (vertical.absolute as f32) * 2.2 * bs
+                            };
+                            self.settings.scroll_by(delta);
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if self.compose.open
+                        || self.account_modal.open
+                        || self.move_modal.open
+                        || self.folder_modal.open
+                        || self.outbox_open
+                        || self.event_modal.open
+                        || self.contact_modal.open
+                    {
+                        continue;
+                    }
+                    let delta = if vertical.discrete != 0 {
+                        (vertical.discrete as f32) * 42.0 * bs
+                    } else {
+                        (vertical.absolute as f32) * 2.2 * bs
+                    };
+                    if self.renderer.list_viewport.contains(px, py) {
+                        match self.mode {
+                            AppMode::Mail => {
+                                self.list_scroll = (self.list_scroll + delta)
+                                    .clamp(0.0, self.renderer.list_max_scroll);
+                            }
+                            AppMode::Calendar => {
+                                self.cal_scroll_target = None;
+                                self.cal_scroll = (self.cal_scroll + delta)
+                                    .clamp(0.0, self.renderer.list_max_scroll);
+                            }
+                            AppMode::Contacts => {
+                                self.contacts_scroll = (self.contacts_scroll + delta)
+                                    .clamp(0.0, self.renderer.list_max_scroll);
+                            }
+                        }
+                        self.dirty = true;
+                    } else if self.mode == AppMode::Mail
+                        && self.renderer.reader_viewport.contains(px, py)
+                    {
+                        self.reader_scroll = (self.reader_scroll + delta)
+                            .clamp(0.0, self.renderer.reader_max_scroll);
+                        self.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ShmHandler for MailApp {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+delegate_compositor!(MailApp);
+vexel_ui::delegate_fractional_scale!(MailApp);
+delegate_output!(MailApp);
+delegate_shm!(MailApp);
+delegate_seat!(MailApp);
+delegate_keyboard!(MailApp);
+delegate_pointer!(MailApp);
+delegate_xdg_shell!(MailApp);
+delegate_xdg_window!(MailApp);
+delegate_registry!(MailApp);
+
+impl ProvidesRegistryState for MailApp {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}

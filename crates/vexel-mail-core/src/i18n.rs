@@ -204,6 +204,17 @@ mod tests {
         }
     }
 
+    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("src dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
     /// Every `t("mail.…")`, `tf`, `tn` and `tnf` in the sources names a key that exists.
     #[test]
     fn every_key_the_code_uses_exists() {
@@ -212,27 +223,25 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut missing = Vec::new();
         let mut used = 0usize;
+        let mut files = Vec::new();
         for krate in ["vexel-mail-core", "vexel-mail"] {
-            let dir = root.join(krate).join("src");
-            for entry in std::fs::read_dir(&dir).expect("src dir") {
-                let path = entry.expect("entry").path();
-                if path.extension().and_then(|e| e.to_str()) != Some("rs")
-                    || path.ends_with("vexel-mail-core/src/i18n.rs")
-                {
-                    continue; // this file only names example keys
-                }
-                let src = std::fs::read_to_string(&path).expect("source");
-                for (func, key) in used_keys(&src) {
-                    used += 1;
-                    let ok = if func.starts_with("tn") {
-                        en.contains_key(&format!("{key}.other"))
-                            && en.contains_key(&format!("{key}.one"))
-                    } else {
-                        en.contains_key(&key)
-                    };
-                    if !ok {
-                        missing.push(format!("{}: {func}(\"{key}\")", path.display()));
-                    }
+            collect_rs_files(&root.join(krate).join("src"), &mut files);
+        }
+        for path in files {
+            if path.ends_with("vexel-mail-core/src/i18n.rs") {
+                continue; // this file only names example keys
+            }
+            let src = std::fs::read_to_string(&path).expect("source");
+            for (func, key) in used_keys(&src) {
+                used += 1;
+                let ok = if func.starts_with("tn") {
+                    en.contains_key(&format!("{key}.other"))
+                        && en.contains_key(&format!("{key}.one"))
+                } else {
+                    en.contains_key(&key)
+                };
+                if !ok {
+                    missing.push(format!("{}: {func}(\"{key}\")", path.display()));
                 }
             }
         }

@@ -1,0 +1,1779 @@
+use vexel_mail_core::i18n::{t, tf, tn, tnf};
+use vexel_mail_core::{
+    count_external_images, parse_message_blocks, EventResponseStatus, FolderRole, Message,
+    RichBlock,
+};
+use vexel_ui::{
+    Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle, UiRect,
+};
+
+use super::{
+    account_color, clip_hits_to, draw_subtle_button, FocusTarget, MailRenderInput, MailRenderer,
+    RenderCtx, UiHit,
+};
+
+pub(super) struct CachedReaderBlock {
+    y_off: f32,
+    height: f32,
+    join_top: bool,
+    join_bottom: bool,
+    block: RichBlock,
+}
+
+pub(super) struct ReaderLayoutCache {
+    message_id: String,
+    /// Cheap content fingerprint: a sync that fills in the body/invite/attachments of the open
+    /// mail must invalidate the layout, not only a different message id.
+    content_key: (usize, usize, bool, usize),
+    external_images: usize,
+    has_html: bool,
+    body_max_w: i32,
+    scale_tenths: u32,
+    blocks: Vec<CachedReaderBlock>,
+    attachments_y: f32,
+    total_h: f32,
+}
+
+impl MailRenderer {
+    #[allow(unused_variables)]
+    pub(super) fn render_reader_pane(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        input: &MailRenderInput<'_>,
+        quick_reply_input: &mut TextInput,
+        ctx: &RenderCtx<'_>,
+    ) {
+        let RenderCtx {
+            theme,
+            w,
+            h,
+            s,
+            toolbar_h,
+            status_h,
+            body_y,
+            body_h,
+            sidebar_w,
+            list_w,
+            reader_x,
+            reader_w,
+            mx,
+            my,
+            c_bg,
+            c_surface,
+            c_titlebar,
+            c_crust,
+            c_border,
+            c_border_soft,
+            c_hover,
+            c_accent,
+            c_accent_soft,
+            c_accent_border,
+            c_accent_text,
+            c_text,
+            c_text_sec,
+            c_text_muted,
+            c_ok,
+            c_warn,
+            c_err,
+            c_info,
+            acc_palette,
+            ui_font,
+            mono_font,
+        } = *ctx;
+
+        let selected_msg = input.selected_message;
+
+        // No quick reply under a draft: it's continued with "Bearbeiten".
+        let quick_h = if selected_msg.is_some_and(|m| m.folder_role == FolderRole::Drafts) {
+            0.0
+        } else {
+            (44.0 * s).round()
+        };
+        let reader_top_h = (body_h - quick_h).max(1.0);
+        self.reader_viewport = UiRect::new(reader_x, body_y, reader_w, reader_top_h);
+
+        if input.multi_selected.len() >= 2 {
+            self.reader_max_scroll = 0.0;
+            let n = input.multi_selected.len();
+            let unread_any = input
+                .messages
+                .iter()
+                .any(|(m, _)| m.unread && input.multi_selected.contains(&m.id));
+            let flagged_all = input
+                .messages
+                .iter()
+                .filter(|(m, _)| input.multi_selected.contains(&m.id))
+                .all(|(m, _)| m.flagged);
+            let spam_all = input
+                .messages
+                .iter()
+                .filter(|(m, _)| input.multi_selected.contains(&m.id))
+                .all(|(m, _)| m.folder_role == FolderRole::Spam);
+            let cy = body_y + (body_h * 0.32).max(40.0 * s);
+            text.draw_text(
+                canvas,
+                &tn("mail.ui.selection.selected", n),
+                reader_x as i32,
+                cy as i32,
+                reader_w as i32,
+                (28.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 16.0 * s,
+                    bold: true,
+                    color: c_text,
+                    align: TextAlign::Center,
+                    ..TextStyle::default()
+                },
+            );
+            text.draw_text(
+                canvas,
+                &t("mail.ui.selection.hint"),
+                reader_x as i32,
+                (cy + 28.0 * s) as i32,
+                reader_w as i32,
+                (20.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 10.8 * s,
+                    color: c_text_muted,
+                    align: TextAlign::Center,
+                    ..TextStyle::default()
+                },
+            );
+            let actions: [(String, UiHit, Color); 7] = [
+                (t("mail.ui.selection.archive"), UiHit::ArchiveBtn, c_text),
+                (t("mail.ui.selection.delete"), UiHit::DeleteBtn, c_err),
+                (t("mail.ui.selection.move"), UiHit::MoveBtn, c_text),
+                (
+                    if unread_any {
+                        t("mail.ui.selection.mark_read")
+                    } else {
+                        t("mail.ui.selection.mark_unread")
+                    },
+                    UiHit::ToggleUnreadBtn,
+                    c_text,
+                ),
+                (
+                    if flagged_all {
+                        t("mail.ui.selection.unflag")
+                    } else {
+                        t("mail.ui.selection.flag")
+                    },
+                    UiHit::FlagBtn,
+                    c_text,
+                ),
+                (
+                    if spam_all {
+                        t("mail.ui.selection.not_spam")
+                    } else {
+                        t("mail.ui.selection.spam")
+                    },
+                    UiHit::SpamBtn,
+                    c_text,
+                ),
+                (
+                    t("mail.ui.selection.clear"),
+                    UiHit::ClearSelection,
+                    c_text_sec,
+                ),
+            ];
+            let bw = 150.0 * s;
+            let bh = 28.0 * s;
+            let gap = 8.0 * s;
+            let cols = (((reader_w - 32.0 * s + gap) / (bw + gap)).floor() as usize).clamp(1, 3);
+            let grid_w = cols as f32 * bw + (cols as f32 - 1.0) * gap;
+            let gx = reader_x + (reader_w - grid_w) * 0.5;
+            let gy = cy + 62.0 * s;
+            for (i, (label, hit, fg)) in actions.into_iter().enumerate() {
+                let r = UiRect::new(
+                    gx + (i % cols) as f32 * (bw + gap),
+                    gy + (i / cols) as f32 * (bh + gap),
+                    bw,
+                    bh,
+                );
+                draw_subtle_button(
+                    canvas,
+                    text,
+                    r,
+                    &label,
+                    r.contains(mx, my),
+                    c_bg,
+                    c_hover,
+                    c_border_soft,
+                    fg,
+                    ui_font,
+                    11.6 * s,
+                    s,
+                );
+                self.hits.push((r, hit));
+            }
+        } else if let Some(msg) = selected_msg {
+            let pad = (18.0 * s).round();
+            let header_h = (114.0 * s).round();
+
+            // Reader scrollable body FIRST (opaque Reader Header & Quick Reply drawn AFTER so scrolled blocks clip cleanly!)
+            let reader_hits_start = self.hits.len();
+            let content_y0 = body_y + header_h;
+            let content_h_avail = (reader_top_h - header_h).max(1.0);
+            let body_max_w = (reader_w - pad * 2.0 - 10.0 * s).max(120.0 * s) as i32;
+            let scale_tenths = (s * 10.0).round() as u32;
+            let has_html = msg.body_html.is_some();
+
+            let content_key = (
+                msg.body_text.len(),
+                msg.body_html.as_deref().map_or(0, str::len),
+                msg.invite.is_some(),
+                msg.attachments.len(),
+            );
+            let cache_hit = self.reader_cache.as_ref().is_some_and(|c| {
+                c.message_id == msg.id
+                    && c.content_key == content_key
+                    && c.has_html == has_html
+                    && c.body_max_w == body_max_w
+                    && c.scale_tenths == scale_tenths
+            });
+
+            if !cache_hit {
+                let parsed_blocks = parse_message_blocks(msg.body_html.as_deref(), &msg.body_text);
+                let mut blocks = Vec::with_capacity(parsed_blocks.len());
+                let mut cur_y = 14.0 * s;
+                if msg.invite.is_some() {
+                    cur_y += 76.0 * s + 12.0 * s;
+                }
+                // Counting scans up to 1 MiB of HTML: do it once per layout, not per frame.
+                let external_images = msg
+                    .body_html
+                    .as_deref()
+                    .map(count_external_images)
+                    .unwrap_or(0);
+                if external_images > 0 {
+                    cur_y += 30.0 * s + 10.0 * s;
+                }
+                if msg.crypto.is_some() {
+                    cur_y += 30.0 * s + 10.0 * s;
+                }
+                let block_count = parsed_blocks.len();
+                let mut quote_depths: Vec<Option<u8>> = Vec::with_capacity(block_count);
+                for b in &parsed_blocks {
+                    quote_depths.push(match b {
+                        RichBlock::Quote { depth, .. } => Some(*depth),
+                        _ => None,
+                    });
+                }
+                for (idx, block) in parsed_blocks.into_iter().enumerate() {
+                    let cur_qd = quote_depths[idx];
+                    let join_top = cur_qd.is_some() && idx > 0 && quote_depths[idx - 1] == cur_qd;
+                    let join_bottom = cur_qd.is_some()
+                        && idx + 1 < block_count
+                        && quote_depths[idx + 1] == cur_qd;
+                    let (mut block_h, mut gap_after) = measure_rich_block(
+                        text, &block, body_max_w, ui_font, mono_font, c_text, c_text_sec, s,
+                    );
+                    if join_top {
+                        block_h = (block_h - 3.0 * s).max(16.0 * s);
+                    }
+                    if join_bottom {
+                        block_h = (block_h - 3.0 * s).max(16.0 * s);
+                        gap_after = 0.0;
+                    }
+                    blocks.push(CachedReaderBlock {
+                        y_off: cur_y,
+                        height: block_h,
+                        join_top,
+                        join_bottom,
+                        block,
+                    });
+                    cur_y += block_h + gap_after;
+                }
+                let attachments_y = cur_y;
+                if !msg.attachments.is_empty() {
+                    // One 30 px row per line of chips: a fixed 48 px made every row after
+                    // the first unreachable (outside the scroll range).
+                    let rows =
+                        attachment_chip_rows(text, &msg.attachments, body_max_w as f32, ui_font, s);
+                    cur_y += 18.0 * s + rows as f32 * 30.0 * s;
+                }
+                self.reader_cache = Some(ReaderLayoutCache {
+                    message_id: msg.id.clone(),
+                    content_key,
+                    external_images,
+                    has_html,
+                    body_max_w,
+                    scale_tenths,
+                    blocks,
+                    attachments_y,
+                    total_h: cur_y + 12.0 * s,
+                });
+            }
+
+            let layout = self.reader_cache.as_ref().expect("reader_cache populated");
+            let conv_row_h = 38.0 * s;
+            let conv_y = layout.total_h;
+            let conv_h = if input.conversation.is_empty() {
+                0.0
+            } else {
+                34.0 * s + input.conversation.len() as f32 * conv_row_h + 10.0 * s
+            };
+            let total_h = layout.total_h + conv_h;
+            self.reader_max_scroll = (total_h - content_h_avail).max(0.0);
+            let r_scroll = input.reader_scroll.clamp(0.0, self.reader_max_scroll);
+
+            let rx = reader_x + pad;
+            let clip_bottom = content_y0 + content_h_avail;
+
+            let mut banner_y = content_y0 + 14.0 * s - r_scroll;
+
+            // Optional Meeting Invite Card (with RSVP + Meeting Join)
+            if let Some(inv) = &msg.invite {
+                let card_h = 76.0 * s;
+                if banner_y + card_h > content_y0 && banner_y < clip_bottom {
+                    canvas.fill_rounded_rect(
+                        rx,
+                        banner_y,
+                        body_max_w as f32,
+                        card_h,
+                        6.0 * s,
+                        c_surface,
+                    );
+                    canvas.fill_rounded_rect(rx, banner_y, 3.5 * s, card_h, 2.0 * s, c_accent);
+                    canvas.stroke_rounded_rect(
+                        rx,
+                        banner_y,
+                        body_max_w as f32,
+                        card_h,
+                        6.0 * s,
+                        1.0,
+                        c_accent_border,
+                    );
+                    text.draw_text_ellipsized(
+                        canvas,
+                        &tf("mail.ui.reader.invite_title", &[("title", &inv.title)]),
+                        (rx + 12.0 * s) as i32,
+                        (banner_y + 7.0 * s) as i32,
+                        (body_max_w as f32 - 24.0 * s) as i32,
+                        (18.0 * s) as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 12.2 * s,
+                            bold: true,
+                            color: c_text,
+                            ..TextStyle::default()
+                        },
+                    );
+                    text.draw_text_ellipsized(
+                        canvas,
+                        &format!("{}  ·  {}", inv.when_label, inv.location),
+                        (rx + 12.0 * s) as i32,
+                        (banner_y + 26.0 * s) as i32,
+                        (body_max_w as f32 - 24.0 * s) as i32,
+                        (16.0 * s) as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 11.0 * s,
+                            color: c_text_sec,
+                            ..TextStyle::default()
+                        },
+                    );
+                    let mut bx = rx + 12.0 * s;
+                    let by = banner_y + 46.0 * s;
+                    let bh = 22.0 * s;
+                    // Narrow reader: icon-only RSVP buttons (and join) so the row stays
+                    // inside the card instead of running past its edge.
+                    let avail = body_max_w as f32 - 24.0 * s;
+                    let full_need = if inv.event_id.is_some() {
+                        3.0 * 84.0
+                    } else {
+                        0.0
+                    } + if inv.meeting_url.is_some() { 94.0 } else { 0.0 };
+                    let compact = full_need * s > avail;
+                    let join_w = if compact && (3.0 * 38.0 + 94.0) * s > avail {
+                        32.0 * s
+                    } else {
+                        94.0 * s
+                    };
+                    if let Some(ref ev_id) = inv.event_id {
+                        for (lbl, short, st, col) in [
+                            (
+                                t("mail.ui.reader.accept"),
+                                "✓",
+                                EventResponseStatus::Accepted,
+                                c_ok,
+                            ),
+                            (
+                                t("mail.ui.reader.tentative"),
+                                "?",
+                                EventResponseStatus::Tentative,
+                                c_warn,
+                            ),
+                            (
+                                t("mail.ui.reader.decline"),
+                                "✕",
+                                EventResponseStatus::Declined,
+                                c_err,
+                            ),
+                        ] {
+                            let lbl = if compact { short } else { lbl.as_str() };
+                            let bw = if compact { 32.0 * s } else { 78.0 * s };
+                            let r = UiRect::new(bx, by, bw, bh);
+                            let active = inv.status == st;
+                            draw_subtle_button(
+                                canvas,
+                                text,
+                                r,
+                                lbl,
+                                r.contains(mx, my) || active,
+                                if active { col.with_alpha(36) } else { c_bg },
+                                col.with_alpha(48),
+                                if active { col } else { c_border_soft },
+                                if active { col } else { c_text_sec },
+                                ui_font,
+                                10.4 * s,
+                                s,
+                            );
+                            self.hits.push((r, UiHit::RespondEvent(ev_id.clone(), st)));
+                            bx += bw + 6.0 * s;
+                        }
+                    }
+                    if let Some(ref url) = inv.meeting_url {
+                        let jr = UiRect::new(bx, by, join_w, bh);
+                        canvas.fill_rounded_rect(jr.x, jr.y, jr.w, jr.h, 4.0 * s, c_accent);
+                        text.draw_text(
+                            canvas,
+                            &if join_w < 90.0 * s {
+                                "↗".to_string()
+                            } else {
+                                t("mail.ui.reader.join")
+                            },
+                            jr.x as i32,
+                            jr.y as i32,
+                            jr.w as i32,
+                            jr.h as i32,
+                            TextStyle {
+                                font_family: ui_font,
+                                size: 10.6 * s,
+                                bold: true,
+                                color: c_accent_text,
+                                align: TextAlign::Center,
+                                ..TextStyle::default()
+                            },
+                        );
+                        self.hits.push((jr, UiHit::OpenUrl(url.clone())));
+                    }
+                }
+                banner_y += card_h + 12.0 * s;
+            }
+
+            // OpenPGP / S/MIME status (and "Entschlüsseln" for wrapped content)
+            if let Some(crypto) = &msg.crypto {
+                let bh = 30.0 * s;
+                if banner_y + bh > content_y0 && banner_y < clip_bottom {
+                    let col = if crypto.is_warning() {
+                        c_err
+                    } else if crypto.signature.as_ref().is_some_and(|sig| {
+                        sig.status == vexel_mail_core::model::SignatureStatus::Valid
+                    }) || crypto.encrypted && !crypto.wrapped
+                    {
+                        c_ok
+                    } else {
+                        c_info
+                    };
+                    canvas.fill_rounded_rect(
+                        rx,
+                        banner_y,
+                        body_max_w as f32,
+                        bh,
+                        5.0 * s,
+                        col.with_alpha(22),
+                    );
+                    canvas.stroke_rounded_rect(
+                        rx,
+                        banner_y,
+                        body_max_w as f32,
+                        bh,
+                        5.0 * s,
+                        1.0,
+                        col.with_alpha(70),
+                    );
+                    let btn_w = if crypto.wrapped { 112.0 * s } else { 0.0 };
+                    let label = if crypto.wrapped {
+                        if crypto.encrypted {
+                            tf("mail.ui.reader.encrypted", &[("kind", crypto.kind.label())])
+                        } else {
+                            tf(
+                                "mail.ui.reader.signed_wrapped",
+                                &[("kind", crypto.kind.label())],
+                            )
+                        }
+                    } else {
+                        crypto.summary(&msg.sender_email)
+                    };
+                    text.draw_text_ellipsized(
+                        canvas,
+                        &label,
+                        (rx + 10.0 * s) as i32,
+                        banner_y as i32,
+                        (body_max_w as f32 - btn_w - 20.0 * s).max(60.0) as i32,
+                        bh as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 11.0 * s,
+                            color: col,
+                            ..TextStyle::default()
+                        },
+                    );
+                    if crypto.wrapped {
+                        let br = UiRect::new(
+                            rx + body_max_w as f32 - btn_w - 6.0 * s,
+                            banner_y + 4.0 * s,
+                            btn_w,
+                            22.0 * s,
+                        );
+                        draw_subtle_button(
+                            canvas,
+                            text,
+                            br,
+                            &if crypto.encrypted {
+                                t("mail.ui.reader.decrypt")
+                            } else {
+                                t("mail.ui.reader.open_content")
+                            },
+                            br.contains(mx, my),
+                            c_bg,
+                            col.with_alpha(36),
+                            c_border_soft,
+                            col,
+                            ui_font,
+                            10.4 * s,
+                            s,
+                        );
+                        self.hits.push((br, UiHit::OpenEncrypted));
+                    }
+                }
+                banner_y += bh + 10.0 * s;
+            }
+
+            // Blocked External Images Privacy Banner
+            let blocked_imgs = self.reader_cache.as_ref().map_or(0, |c| c.external_images);
+            if blocked_imgs > 0 {
+                let bh = 30.0 * s;
+                if banner_y + bh > content_y0 && banner_y < clip_bottom {
+                    canvas.fill_rounded_rect(
+                        rx,
+                        banner_y,
+                        body_max_w as f32,
+                        bh,
+                        5.0 * s,
+                        c_info.with_alpha(22),
+                    );
+                    canvas.stroke_rounded_rect(
+                        rx,
+                        banner_y,
+                        body_max_w as f32,
+                        bh,
+                        5.0 * s,
+                        1.0,
+                        c_info.with_alpha(70),
+                    );
+                    let open_w = 124.0 * s;
+                    let label = tn("mail.ui.reader.blocked_images", blocked_imgs);
+                    text.draw_text_ellipsized(
+                        canvas,
+                        &label,
+                        (rx + 10.0 * s) as i32,
+                        banner_y as i32,
+                        (body_max_w as f32 - open_w - 20.0 * s).max(60.0) as i32,
+                        bh as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 11.0 * s,
+                            color: c_info,
+                            ..TextStyle::default()
+                        },
+                    );
+                    let br = UiRect::new(
+                        rx + body_max_w as f32 - open_w - 6.0 * s,
+                        banner_y + 4.0 * s,
+                        open_w,
+                        22.0 * s,
+                    );
+                    draw_subtle_button(
+                        canvas,
+                        text,
+                        br,
+                        &t("mail.ui.reader.load_in_browser"),
+                        br.contains(mx, my),
+                        c_bg,
+                        c_info.with_alpha(36),
+                        c_border_soft,
+                        c_info,
+                        ui_font,
+                        10.4 * s,
+                        s,
+                    );
+                    self.hits.push((br, UiHit::OpenHtmlInBrowser));
+                }
+            }
+
+            // Draw ONLY visible rich blocks
+            for entry in &layout.blocks {
+                let ry = content_y0 + entry.y_off - r_scroll;
+                if ry + entry.height <= content_y0 {
+                    continue;
+                }
+                if ry >= clip_bottom {
+                    break;
+                }
+                if let Some((hit_rect, url)) = draw_rich_block(
+                    canvas,
+                    text,
+                    &entry.block,
+                    rx,
+                    ry,
+                    body_max_w as f32,
+                    entry.height,
+                    entry.join_top,
+                    entry.join_bottom,
+                    content_y0,
+                    clip_bottom,
+                    (mx, my),
+                    ui_font,
+                    mono_font,
+                    c_surface,
+                    c_crust,
+                    c_border_soft,
+                    c_accent,
+                    c_info,
+                    c_warn,
+                    c_text,
+                    c_text_sec,
+                    s,
+                ) {
+                    self.hits.push((hit_rect, UiHit::OpenUrl(url)));
+                }
+            }
+
+            let mut ry = content_y0 + layout.attachments_y - r_scroll;
+
+            // Attachments chips
+            if !msg.attachments.is_empty() && ry < clip_bottom {
+                canvas.fill_rect(rx, ry, body_max_w as f32, 1.0, c_border_soft);
+                ry += 10.0 * s;
+                let mut ax = rx;
+                let chip_style = TextStyle {
+                    font_family: ui_font,
+                    size: 11.2 * s,
+                    ..TextStyle::default()
+                };
+                let save_w = 26.0 * s;
+                let local_count = msg
+                    .attachments
+                    .iter()
+                    .filter(|a| a.local_path.is_some())
+                    .count();
+                let mut chips: Vec<(String, Option<usize>)> = msg
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, att)| {
+                        (
+                            format!("📎 {} ({})", att.filename, att.formatted_size()),
+                            Some(i),
+                        )
+                    })
+                    .collect();
+                if local_count >= 2 {
+                    chips.push((t("mail.ui.reader.save_all"), None));
+                }
+                for (lbl, idx) in chips {
+                    let local = idx
+                        .and_then(|i| msg.attachments.get(i))
+                        .and_then(|a| a.local_path.as_ref());
+                    let extra = if local.is_some() { save_w } else { 0.0 };
+                    let aw = (text.measure_width(&lbl, chip_style) + 20.0 * s + extra)
+                        .min(body_max_w as f32);
+                    if ax + aw > rx + body_max_w as f32 {
+                        ax = rx;
+                        ry += 30.0 * s;
+                    }
+                    if ry + 25.0 * s > content_y0 && ry < clip_bottom {
+                        let chip_r = UiRect::new(ax, ry, aw, 25.0 * s);
+                        let hovered = chip_r.contains(mx, my);
+                        canvas.fill_rounded_rect(
+                            ax,
+                            ry,
+                            aw,
+                            25.0 * s,
+                            6.0 * s,
+                            if hovered { c_hover } else { c_surface },
+                        );
+                        canvas.stroke_rounded_rect(
+                            ax,
+                            ry,
+                            aw,
+                            25.0 * s,
+                            6.0 * s,
+                            1.0,
+                            if hovered { c_accent } else { c_border_soft },
+                        );
+                        text.draw_text_ellipsized(
+                            canvas,
+                            &lbl,
+                            (ax + 9.0 * s) as i32,
+                            ry as i32,
+                            (aw - 18.0 * s - extra) as i32,
+                            (25.0 * s) as i32,
+                            TextStyle {
+                                color: if idx.is_none() { c_accent } else { c_text },
+                                ..chip_style
+                            },
+                        );
+                        match (idx, local) {
+                            (Some(i), Some(lp)) => {
+                                // Chip body opens, the ↓ at its end saves ("Speichern
+                                // unter").
+                                let save_r = UiRect::new(ax + aw - save_w, ry, save_w, 25.0 * s);
+                                canvas.fill_rect(
+                                    save_r.x,
+                                    ry + 5.0 * s,
+                                    1.0,
+                                    15.0 * s,
+                                    c_border_soft,
+                                );
+                                if save_r.contains(mx, my) {
+                                    canvas.fill_rounded_rect(
+                                        save_r.x + 2.0 * s,
+                                        ry + 3.0 * s,
+                                        save_r.w - 5.0 * s,
+                                        19.0 * s,
+                                        4.0 * s,
+                                        c_accent_soft,
+                                    );
+                                }
+                                text.draw_text(
+                                    canvas,
+                                    "↓",
+                                    save_r.x as i32,
+                                    ry as i32,
+                                    save_r.w as i32,
+                                    (25.0 * s) as i32,
+                                    TextStyle {
+                                        font_family: ui_font,
+                                        size: 12.0 * s,
+                                        bold: true,
+                                        color: c_accent,
+                                        align: TextAlign::Center,
+                                        ..TextStyle::default()
+                                    },
+                                );
+                                self.hits.push((
+                                    UiRect::new(ax, ry, aw - save_w, 25.0 * s),
+                                    UiHit::OpenAttachment(lp.clone()),
+                                ));
+                                self.hits.push((save_r, UiHit::SaveAttachment(i)));
+                            }
+                            (None, _) => {
+                                self.hits.push((chip_r, UiHit::SaveAllAttachments));
+                            }
+                            _ => {}
+                        }
+                    }
+                    ax += aw + 8.0 * s;
+                }
+            }
+
+            // Conversation: the other mails of this thread, oldest first.
+            if !input.conversation.is_empty() {
+                let mut cy = content_y0 + conv_y - r_scroll;
+                canvas.fill_rect(rx, cy, body_max_w as f32, 1.0, c_border_soft);
+                cy += 8.0 * s;
+                if cy + 22.0 * s > content_y0 && cy < clip_bottom {
+                    text.draw_text(
+                        canvas,
+                        &tn("mail.ui.reader.conversation", input.conversation.len()),
+                        rx as i32,
+                        cy as i32,
+                        body_max_w,
+                        (20.0 * s) as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 10.0 * s,
+                            bold: true,
+                            color: c_text_muted,
+                            ..TextStyle::default()
+                        },
+                    );
+                }
+                cy += 26.0 * s;
+                for other in input.conversation {
+                    if cy > clip_bottom {
+                        break;
+                    }
+                    let r = UiRect::new(rx, cy, body_max_w as f32, conv_row_h - 4.0 * s);
+                    if r.y + r.h > content_y0 {
+                        let hov = r.contains(mx, my);
+                        canvas.fill_rounded_rect(
+                            r.x,
+                            r.y,
+                            r.w,
+                            r.h,
+                            5.0 * s,
+                            if hov { c_hover } else { c_surface },
+                        );
+                        let own = other.folder_role == FolderRole::Sent;
+                        let who = if own {
+                            tf(
+                                "mail.ui.reader.you_to",
+                                &[("recipients", &other.recipients.join(", "))],
+                            )
+                        } else {
+                            other.sender_name.clone()
+                        };
+                        let when = other.formatted_time();
+                        let when_w = 70.0 * s;
+                        text.draw_text_ellipsized(
+                            canvas,
+                            &who,
+                            (r.x + 10.0 * s) as i32,
+                            (r.y + 2.0 * s) as i32,
+                            (r.w * 0.45) as i32,
+                            (16.0 * s) as i32,
+                            TextStyle {
+                                font_family: ui_font,
+                                size: 11.4 * s,
+                                bold: other.unread,
+                                color: if own { c_accent } else { c_text },
+                                ..TextStyle::default()
+                            },
+                        );
+                        text.draw_text(
+                            canvas,
+                            &when,
+                            (r.x + r.w - when_w - 8.0 * s) as i32,
+                            (r.y + 2.0 * s) as i32,
+                            when_w as i32,
+                            (16.0 * s) as i32,
+                            TextStyle {
+                                font_family: ui_font,
+                                size: 10.4 * s,
+                                color: c_text_muted,
+                                align: TextAlign::Right,
+                                ..TextStyle::default()
+                            },
+                        );
+                        text.draw_text_ellipsized(
+                            canvas,
+                            &other.snippet,
+                            (r.x + 10.0 * s) as i32,
+                            (r.y + 17.0 * s) as i32,
+                            (r.w - 20.0 * s) as i32,
+                            (16.0 * s) as i32,
+                            TextStyle {
+                                font_family: ui_font,
+                                size: 10.6 * s,
+                                color: c_text_sec,
+                                ..TextStyle::default()
+                            },
+                        );
+                        self.hits
+                            .push((r, UiHit::OpenConversationMessage(other.id.clone())));
+                    }
+                    cy += conv_row_h;
+                }
+            }
+
+            // Reader scrollbar
+            if let Some(sb) = ScrollbarMetrics::compute(
+                reader_x + reader_w - 8.0 * s,
+                content_y0 + 4.0 * s,
+                5.0 * s,
+                content_h_avail - 8.0 * s,
+                total_h as usize,
+                content_h_avail as usize,
+                r_scroll as usize,
+                24.0 * s,
+            ) {
+                sb.render(canvas, false, false, theme);
+            }
+
+            // Links/RSVP buttons scrolled under the header or the quick-reply bar must not be
+            // clickable through them.
+            clip_hits_to(
+                &mut self.hits,
+                reader_hits_start,
+                UiRect::new(reader_x, content_y0, reader_w, content_h_avail),
+            );
+
+            // Opaque Reader Header drawn AFTER scrolled body (clips top scroll overflow cleanly!)
+            canvas.fill_rect(reader_x, body_y, reader_w, header_h, c_bg);
+            canvas.fill_rect(
+                reader_x,
+                body_y + header_h - 1.0,
+                reader_w,
+                1.0,
+                c_border_soft,
+            );
+
+            // Row 1: Full-width Subject
+            let subj_max_w = (reader_w - pad * 2.0).max(80.0 * s);
+            text.draw_text_ellipsized(
+                canvas,
+                &msg.subject,
+                (reader_x + pad) as i32,
+                (body_y + 10.0 * s) as i32,
+                subj_max_w as i32,
+                (26.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 15.0 * s,
+                    bold: true,
+                    color: c_text,
+                    ..TextStyle::default()
+                },
+            );
+
+            // Row 2: Action buttons bar (Antworten, Allen antworten, Weiterleiten, Stern,
+            // Ungelesen, Archivieren, Verschieben, Löschen). In a narrow reader the buttons that don't fit are left out by
+            // priority (all stay reachable via shortcuts) instead of running off the edge.
+            let act_h = (23.0 * s).round();
+            let act_y = body_y + 40.0 * s;
+            let gap = 4.0 * s;
+            // (label, width, priority: lower = kept longer, hit, label color, font size)
+            // The widths fit the German labels; the English ones are all shorter.
+            let actions: [(String, f32, u8, UiHit, Color, f32); 10] = [
+                if msg.folder_role == FolderRole::Drafts {
+                    (
+                        t("mail.ui.reader.edit"),
+                        72.0,
+                        0,
+                        UiHit::EditDraft,
+                        c_accent,
+                        10.8,
+                    )
+                } else {
+                    (
+                        t("mail.ui.reader.reply"),
+                        68.0,
+                        0,
+                        UiHit::ReplyBtn,
+                        c_text,
+                        10.8,
+                    )
+                },
+                (
+                    t("mail.ui.reader.reply_all"),
+                    96.0,
+                    6,
+                    UiHit::ReplyAllBtn,
+                    c_text,
+                    10.8,
+                ),
+                (
+                    t("mail.ui.reader.forward"),
+                    78.0,
+                    4,
+                    UiHit::ForwardBtn,
+                    c_text,
+                    10.8,
+                ),
+                (
+                    if msg.flagged { "★" } else { "☆" }.to_string(),
+                    24.0,
+                    3,
+                    UiHit::FlagBtn,
+                    if msg.flagged { c_warn } else { c_text_sec },
+                    12.2,
+                ),
+                (
+                    if msg.unread {
+                        t("mail.ui.reader.mark_read")
+                    } else {
+                        t("mail.ui.reader.mark_unread")
+                    },
+                    64.0,
+                    7,
+                    UiHit::ToggleUnreadBtn,
+                    c_text_sec,
+                    10.5,
+                ),
+                (
+                    t("mail.ui.reader.archive"),
+                    72.0,
+                    1,
+                    UiHit::ArchiveBtn,
+                    c_text_sec,
+                    10.5,
+                ),
+                (
+                    t("mail.ui.reader.move"),
+                    88.0,
+                    5,
+                    UiHit::MoveBtn,
+                    c_text_sec,
+                    10.5,
+                ),
+                (
+                    t("mail.ui.reader.delete"),
+                    52.0,
+                    2,
+                    UiHit::DeleteBtn,
+                    c_text_sec,
+                    10.5,
+                ),
+                if msg.folder_role == FolderRole::Spam {
+                    (
+                        t("mail.ui.reader.not_spam"),
+                        66.0,
+                        3,
+                        UiHit::SpamBtn,
+                        c_text_sec,
+                        10.5,
+                    )
+                } else {
+                    (
+                        t("mail.ui.reader.spam"),
+                        44.0,
+                        8,
+                        UiHit::SpamBtn,
+                        c_text_sec,
+                        10.5,
+                    )
+                },
+                (
+                    t("mail.ui.reader.print"),
+                    58.0,
+                    9,
+                    UiHit::PrintBtn,
+                    c_text_sec,
+                    10.5,
+                ),
+            ];
+            // Not offered: answering/reading state/spam for a draft, spam for sent mail.
+            let offered = |hit: &UiHit| match msg.folder_role {
+                FolderRole::Drafts => !matches!(
+                    hit,
+                    UiHit::ReplyAllBtn | UiHit::ToggleUnreadBtn | UiHit::SpamBtn
+                ),
+                FolderRole::Sent => !matches!(hit, UiHit::SpamBtn),
+                _ => true,
+            };
+            let avail_w = reader_w - pad * 2.0;
+            let mut by_priority: Vec<usize> = (0..actions.len())
+                .filter(|&i| offered(&actions[i].3))
+                .collect();
+            by_priority.sort_by_key(|&i| actions[i].2);
+            let mut shown = [false; 10];
+            let mut used_w = 0.0;
+            for i in by_priority {
+                let w = (actions[i].1 * s).round() + gap;
+                if used_w + w - gap <= avail_w {
+                    used_w += w;
+                    shown[i] = true;
+                }
+            }
+            let mut ax = reader_x + pad;
+            for (i, (label, w, _, hit, fg, size)) in actions.iter().enumerate() {
+                if !shown[i] {
+                    continue;
+                }
+                let r = UiRect::new(ax, act_y, (w * s).round(), act_h);
+                ax += r.w + gap;
+                let hovered = r.contains(mx, my);
+                let is_delete = matches!(hit, UiHit::DeleteBtn);
+                draw_subtle_button(
+                    canvas,
+                    text,
+                    r,
+                    label,
+                    hovered,
+                    c_surface,
+                    if is_delete {
+                        c_err.with_alpha(36)
+                    } else {
+                        c_hover
+                    },
+                    c_border_soft,
+                    if is_delete && hovered { c_err } else { *fg },
+                    ui_font,
+                    size * s,
+                    s,
+                );
+                self.hits.push((r, hit.clone()));
+            }
+            let actions_end_x = ax - gap;
+
+            if msg.body_html.is_some() {
+                let html_w = (72.0 * s).round();
+                let html_r = UiRect::new(reader_x + reader_w - pad - html_w, act_y, html_w, act_h);
+                if html_r.x > actions_end_x + 6.0 * s {
+                    draw_subtle_button(
+                        canvas,
+                        text,
+                        html_r,
+                        &t("mail.ui.reader.browser"),
+                        html_r.contains(mx, my),
+                        c_surface,
+                        c_info.with_alpha(36),
+                        c_border_soft,
+                        c_info,
+                        ui_font,
+                        10.6 * s,
+                        s,
+                    );
+                    self.hits.push((html_r, UiHit::OpenHtmlInBrowser));
+                }
+            }
+
+            // Row 3: Sender avatar + metadata row
+            let meta_y = body_y + 72.0 * s;
+            let av_sz = 30.0 * s;
+            let proto_col = account_color(
+                input.accounts,
+                input.account_colors,
+                &msg.account_id,
+                &acc_palette,
+            );
+            canvas.fill_rounded_rect(
+                reader_x + pad,
+                meta_y,
+                av_sz,
+                av_sz,
+                7.0 * s,
+                proto_col.with_alpha(40),
+            );
+            text.draw_text(
+                canvas,
+                &msg.sender_initials(),
+                (reader_x + pad) as i32,
+                meta_y as i32,
+                av_sz as i32,
+                av_sz as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.2 * s,
+                    bold: true,
+                    color: proto_col,
+                    align: TextAlign::Center,
+                    ..TextStyle::default()
+                },
+            );
+
+            let sender_x = reader_x + pad + av_sz + 10.0 * s;
+            let sender_w = (reader_w - pad * 2.0 - av_sz - 100.0 * s).max(80.0 * s);
+            text.draw_text_ellipsized(
+                canvas,
+                &msg.sender_name,
+                sender_x as i32,
+                meta_y as i32,
+                sender_w as i32,
+                (15.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.2 * s,
+                    bold: true,
+                    color: c_text,
+                    ..TextStyle::default()
+                },
+            );
+            // Long recipient lists (mailing lists, all-hands) were joined and shaped in full
+            // every frame; show the first few and a count.
+            let to_str = if msg.recipients.len() > 3 {
+                tnf(
+                    "mail.ui.reader.recipients_more",
+                    msg.recipients.len() - 3,
+                    &[("recipients", &msg.recipients[..3].join(", "))],
+                )
+            } else {
+                msg.recipients.join(", ")
+            };
+            let addr_line = format!("{}  →  {}", msg.sender_email, to_str);
+            text.draw_text_ellipsized(
+                canvas,
+                &addr_line,
+                sender_x as i32,
+                (meta_y + 15.0 * s) as i32,
+                (reader_w - pad * 2.0 - av_sz - 124.0 * s).max(80.0 * s) as i32,
+                (15.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 10.8 * s,
+                    color: c_text_muted,
+                    ..TextStyle::default()
+                },
+            );
+
+            let ts = msg.formatted_reader_time();
+            // Which account the mail came in on (only worth saying with several).
+            if let Some(acc) = input
+                .accounts
+                .iter()
+                .find(|a| a.id == msg.account_id)
+                .filter(|_| input.accounts.len() > 1)
+            {
+                let acc_style = TextStyle {
+                    font_family: ui_font,
+                    size: 10.8 * s,
+                    color: c_text_muted,
+                    align: TextAlign::Right,
+                    ..TextStyle::default()
+                };
+                let name_w = text
+                    .measure_width(acc.display_name(), acc_style)
+                    .min(104.0 * s);
+                let right = reader_x + reader_w - pad;
+                text.draw_text_ellipsized(
+                    canvas,
+                    acc.display_name(),
+                    (right - name_w - 1.0 * s) as i32,
+                    meta_y as i32,
+                    (name_w + 1.0 * s) as i32,
+                    (15.0 * s) as i32,
+                    acc_style,
+                );
+                let dot = 6.0 * s;
+                canvas.fill_rounded_rect(
+                    right - name_w - dot - 6.0 * s,
+                    meta_y + (15.0 * s - dot) * 0.5,
+                    dot,
+                    dot,
+                    dot * 0.5,
+                    account_color(input.accounts, input.account_colors, &acc.id, &acc_palette),
+                );
+            }
+            text.draw_text(
+                canvas,
+                &ts,
+                (reader_x + reader_w - pad - 110.0 * s) as i32,
+                (meta_y + 16.0 * s) as i32,
+                (110.0 * s) as i32,
+                (15.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 10.8 * s,
+                    color: c_text_muted,
+                    align: TextAlign::Right,
+                    ..TextStyle::default()
+                },
+            );
+
+            // Quick Reply Bar docked at bottom of Reader
+            if quick_h > 0.0 {
+                let qr_y = body_y + reader_top_h;
+                canvas.fill_rect(reader_x, qr_y, reader_w, quick_h, c_surface);
+                canvas.fill_rect(reader_x, qr_y, reader_w, 1.0, c_border_soft);
+
+                let send_w = (76.0 * s).round();
+                let input_h = (28.0 * s).round();
+                let input_y = qr_y + (quick_h - input_h) * 0.5;
+                let input_w = (reader_w - pad * 2.0 - send_w - 8.0 * s).max(80.0 * s);
+
+                quick_reply_input.focused = input.focus == FocusTarget::QuickReply;
+                let qr_placeholder = tf(
+                    "mail.ui.reader.quick_reply",
+                    &[("name", &quick_reply_party(msg))],
+                );
+                let qr_res = quick_reply_input.render(
+                    canvas,
+                    text,
+                    reader_x + pad,
+                    input_y,
+                    input_w,
+                    input_h,
+                    s,
+                    theme,
+                    &qr_placeholder,
+                    12.0 * s,
+                    None,
+                );
+                self.hits.push((qr_res.box_rect, UiHit::QuickReplyBox));
+
+                let send_r =
+                    UiRect::new(reader_x + pad + input_w + 8.0 * s, input_y, send_w, input_h);
+                canvas.fill_rounded_rect(send_r.x, send_r.y, send_r.w, send_r.h, 5.0 * s, c_accent);
+                text.draw_text(
+                    canvas,
+                    &t("mail.ui.reader.send"),
+                    send_r.x as i32,
+                    send_r.y as i32,
+                    send_r.w as i32,
+                    send_r.h as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 12.0 * s,
+                        bold: true,
+                        color: c_accent_text,
+                        align: TextAlign::Center,
+                        ..TextStyle::default()
+                    },
+                );
+                self.hits.push((send_r, UiHit::QuickReplySend));
+            }
+        } else {
+            self.reader_max_scroll = 0.0;
+            text.draw_text(
+                canvas,
+                &t("mail.ui.reader.nothing_selected"),
+                reader_x as i32,
+                (body_y + body_h * 0.45) as i32,
+                reader_w as i32,
+                (26.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 13.0 * s,
+                    color: c_text_muted,
+                    align: TextAlign::Center,
+                    ..TextStyle::default()
+                },
+            );
+        }
+    }
+}
+
+/// Number of chip rows the reader's attachment list needs (same wrapping as when drawing).
+fn attachment_chip_rows(
+    text: &mut TextEngine,
+    attachments: &[vexel_mail_core::model::Attachment],
+    max_w: f32,
+    ui_font: Option<&str>,
+    s: f32,
+) -> usize {
+    let mut rows = 1;
+    let mut ax = 0.0;
+    for att in attachments {
+        let lbl = format!("📎 {} ({})", att.filename, att.formatted_size());
+        let aw = (text.measure_width(
+            &lbl,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.2 * s,
+                ..TextStyle::default()
+            },
+        ) + 20.0 * s)
+            .min(max_w);
+        if ax > 0.0 && ax + aw > max_w {
+            rows += 1;
+            ax = 0.0;
+        }
+        ax += aw + 8.0 * s;
+    }
+    rows
+}
+
+fn quick_reply_party(msg: &Message) -> String {
+    if !msg.is_own_mail() || msg.recipients.is_empty() {
+        return msg.sender_name.clone();
+    }
+    let first = msg.recipients[0].trim();
+    let first = match first.find('<') {
+        Some(pos) if pos > 0 => first[..pos].trim().trim_matches('"'),
+        _ => first,
+    };
+    match msg.recipients.len() {
+        1 => first.to_string(),
+        n => format!("{first} +{}", n - 1),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_rich_block(
+    text: &mut TextEngine,
+    block: &RichBlock,
+    body_max_w: i32,
+    ui_font: Option<&str>,
+    mono_font: Option<&str>,
+    c_text: Color,
+    c_text_sec: Color,
+    s: f32,
+) -> (f32, f32) {
+    match block {
+        RichBlock::Heading { level, text: t } => {
+            let size = match level {
+                1 => 16.0 * s,
+                2 => 14.4 * s,
+                _ => 13.0 * s,
+            };
+            let h = text.measure_wrapped_height(
+                t,
+                body_max_w,
+                1.32,
+                TextStyle {
+                    font_family: ui_font,
+                    size,
+                    bold: true,
+                    color: c_text,
+                    ..TextStyle::default()
+                },
+            ) as f32;
+            (h + 4.0 * s, 9.0 * s)
+        }
+        RichBlock::Paragraph { text: t, bold } => {
+            let h = text.measure_wrapped_height(
+                t,
+                body_max_w,
+                1.46,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.8 * s,
+                    bold: *bold,
+                    color: c_text,
+                    ..TextStyle::default()
+                },
+            ) as f32;
+            (h, 11.0 * s)
+        }
+        RichBlock::Quote { depth, text: t } => {
+            let indent = ((*depth).saturating_sub(1) as f32) * 10.0 * s;
+            let inner_w = (body_max_w as f32 - indent - 22.0 * s).max(80.0) as i32;
+            let h = text.measure_wrapped_height(
+                t,
+                inner_w,
+                1.42,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.1 * s,
+                    color: c_text_sec,
+                    ..TextStyle::default()
+                },
+            ) as f32;
+            (h + 14.0 * s, 10.0 * s)
+        }
+        RichBlock::ListItem { text: t } => {
+            let inner_w = (body_max_w as f32 - 18.0 * s).max(80.0) as i32;
+            let h = text.measure_wrapped_height(
+                t,
+                inner_w,
+                1.42,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.5 * s,
+                    color: c_text,
+                    ..TextStyle::default()
+                },
+            ) as f32;
+            (h, 6.0 * s)
+        }
+        RichBlock::Code { text: t } => {
+            let inner_w = (body_max_w - (20.0 * s) as i32).max(80);
+            let h = text.measure_wrapped_height(
+                t,
+                inner_w,
+                1.45,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 11.4 * s,
+                    color: c_text_sec,
+                    ..TextStyle::default()
+                },
+            ) as f32;
+            (h + 18.0 * s, 11.0 * s)
+        }
+        RichBlock::Link { .. } => (25.0 * s, 7.0 * s),
+        RichBlock::TableRow { .. } => (28.0 * s, 4.0 * s),
+        RichBlock::Divider => (12.0 * s, 8.0 * s),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rich_block(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    block: &RichBlock,
+    rx: f32,
+    ry: f32,
+    max_w: f32,
+    block_h: f32,
+    join_top: bool,
+    join_bottom: bool,
+    clip_top: f32,
+    clip_bottom: f32,
+    pointer: (f32, f32),
+    ui_font: Option<&str>,
+    mono_font: Option<&str>,
+    c_surface: Color,
+    c_crust: Color,
+    c_border_soft: Color,
+    c_accent: Color,
+    c_info: Color,
+    c_warn: Color,
+    c_text: Color,
+    c_text_sec: Color,
+    s: f32,
+) -> Option<(UiRect, String)> {
+    let (mx, my) = pointer;
+    match block {
+        RichBlock::Heading { level, text: t } => {
+            let avail_h = (clip_bottom - ry).max(0.0) as i32;
+            if avail_h <= 4 {
+                return None;
+            }
+            let (size, color) = match level {
+                1 => (16.0 * s, c_text),
+                2 => (14.4 * s, c_text),
+                _ => (13.0 * s, c_accent),
+            };
+            text.draw_text_wrapped(
+                canvas,
+                t,
+                rx as i32,
+                ry as i32,
+                max_w as i32,
+                avail_h,
+                1.32,
+                TextStyle {
+                    font_family: ui_font,
+                    size,
+                    bold: true,
+                    color,
+                    ..TextStyle::default()
+                },
+            );
+            None
+        }
+        RichBlock::Paragraph { text: t, bold } => {
+            let avail_h = (clip_bottom - ry).max(0.0) as i32;
+            if avail_h <= 4 {
+                return None;
+            }
+            text.draw_text_wrapped(
+                canvas,
+                t,
+                rx as i32,
+                ry as i32,
+                max_w as i32,
+                avail_h,
+                1.46,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.8 * s,
+                    bold: *bold,
+                    color: c_text,
+                    ..TextStyle::default()
+                },
+            );
+            None
+        }
+        RichBlock::Quote { depth, text: t } => {
+            let indent = ((*depth).saturating_sub(1) as f32) * 10.0 * s;
+            let qx = rx + indent;
+            let qw = (max_w - indent).max(80.0);
+            let bar_col = match depth {
+                1 => c_accent,
+                2 => c_info,
+                _ => c_warn,
+            };
+            let vis_y0 = ry.max(clip_top);
+            let vis_y1 = (ry + block_h).min(clip_bottom);
+            if vis_y1 > vis_y0 {
+                let r_top = if join_top { 0.0 } else { 5.0 * s };
+                let r_bot = if join_bottom { 0.0 } else { 5.0 * s };
+                canvas.fill_rounded_rect_corners(
+                    qx,
+                    vis_y0,
+                    qw,
+                    vis_y1 - vis_y0,
+                    r_top,
+                    r_top,
+                    r_bot,
+                    r_bot,
+                    c_surface.with_alpha(140),
+                );
+                canvas.fill_rounded_rect_corners(
+                    qx,
+                    vis_y0,
+                    3.0 * s,
+                    vis_y1 - vis_y0,
+                    if join_top { 0.0 } else { 1.5 * s },
+                    0.0,
+                    0.0,
+                    if join_bottom { 0.0 } else { 1.5 * s },
+                    bar_col,
+                );
+            }
+            let pad_top = if join_top { 4.0 * s } else { 7.0 * s };
+            let avail_h = (clip_bottom - (ry + pad_top)).max(0.0) as i32;
+            if avail_h > 4 {
+                text.draw_text_wrapped(
+                    canvas,
+                    t,
+                    (qx + 12.0 * s) as i32,
+                    (ry + pad_top) as i32,
+                    // Same width as measure_rich_block, or wrapping (and thus height) differs.
+                    (max_w - indent - 22.0 * s).max(80.0) as i32,
+                    avail_h,
+                    1.42,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 12.1 * s,
+                        color: c_text_sec,
+                        ..TextStyle::default()
+                    },
+                );
+            }
+            None
+        }
+        RichBlock::ListItem { text: t } => {
+            let avail_h = (clip_bottom - ry).max(0.0) as i32;
+            if avail_h <= 4 {
+                return None;
+            }
+            let dot_sz = 4.5 * s;
+            canvas.fill_rounded_rect(
+                rx + 4.0 * s,
+                ry + 6.5 * s,
+                dot_sz,
+                dot_sz,
+                dot_sz * 0.5,
+                c_accent,
+            );
+            text.draw_text_wrapped(
+                canvas,
+                t,
+                (rx + 16.0 * s) as i32,
+                ry as i32,
+                (max_w - 18.0 * s).max(60.0) as i32,
+                avail_h,
+                1.42,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.5 * s,
+                    color: c_text,
+                    ..TextStyle::default()
+                },
+            );
+            None
+        }
+        RichBlock::Code { text: t } => {
+            let vis_y0 = ry.max(clip_top);
+            let vis_y1 = (ry + block_h).min(clip_bottom);
+            if vis_y1 > vis_y0 {
+                canvas.fill_rounded_rect(rx, vis_y0, max_w, vis_y1 - vis_y0, 6.0 * s, c_crust);
+                canvas.stroke_rounded_rect(
+                    rx,
+                    vis_y0,
+                    max_w,
+                    vis_y1 - vis_y0,
+                    6.0 * s,
+                    1.0,
+                    c_border_soft,
+                );
+            }
+            let avail_h = (clip_bottom - (ry + 9.0 * s)).max(0.0) as i32;
+            if avail_h > 4 {
+                text.draw_text_wrapped(
+                    canvas,
+                    t,
+                    (rx + 10.0 * s) as i32,
+                    (ry + 9.0 * s) as i32,
+                    (max_w - 20.0 * s).max(60.0) as i32,
+                    avail_h,
+                    1.45,
+                    TextStyle {
+                        font_family: mono_font,
+                        monospace: true,
+                        size: 11.4 * s,
+                        color: c_text_sec,
+                        ..TextStyle::default()
+                    },
+                );
+            }
+            None
+        }
+        RichBlock::Link { label, url } => {
+            if ry < clip_top || ry + block_h > clip_bottom {
+                return None;
+            }
+            // Deceptive label ("www.bank.de" linking elsewhere): show the real target, in warn
+            // colours.
+            let mismatch = vexel_mail_core::link_label_mismatch(label, url);
+            let display = match &mismatch {
+                Some(real) => format!("⚠  {label}  →  {real}"),
+                None => format!("↗  {label}"),
+            };
+            let link_col = if mismatch.is_some() { c_warn } else { c_info };
+            let measured = text.measure_width(
+                &display,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.8 * s,
+                    ..TextStyle::default()
+                },
+            );
+            let pill_w = (measured + 20.0 * s).min(max_w);
+            let rect = UiRect::new(rx, ry, pill_w, block_h);
+            let hovered = rect.contains(mx, my);
+            canvas.fill_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                5.0 * s,
+                link_col.with_alpha(if hovered { 48 } else { 24 }),
+            );
+            canvas.stroke_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                5.0 * s,
+                1.0,
+                link_col.with_alpha(if hovered { 150 } else { 65 }),
+            );
+            text.draw_text_ellipsized(
+                canvas,
+                &display,
+                (rect.x + 9.0 * s) as i32,
+                rect.y as i32,
+                (rect.w - 18.0 * s) as i32,
+                rect.h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.8 * s,
+                    bold: hovered,
+                    color: link_col,
+                    ..TextStyle::default()
+                },
+            );
+            Some((rect, url.clone()))
+        }
+        RichBlock::TableRow { cells } => {
+            if ry < clip_top || ry + block_h > clip_bottom || cells.is_empty() {
+                return None;
+            }
+            canvas.fill_rounded_rect(rx, ry, max_w, block_h, 5.0 * s, c_surface.with_alpha(150));
+            canvas.stroke_rounded_rect(rx, ry, max_w, block_h, 5.0 * s, 1.0, c_border_soft);
+            let cols = cells.len() as f32;
+            let col_w = max_w / cols;
+            for (idx, cell) in cells.iter().enumerate() {
+                let cx = rx + (idx as f32) * col_w;
+                if idx > 0 {
+                    canvas.fill_rect(cx, ry + 5.0 * s, 1.0, block_h - 10.0 * s, c_border_soft);
+                }
+                text.draw_text_ellipsized(
+                    canvas,
+                    cell,
+                    (cx + 8.0 * s) as i32,
+                    ry as i32,
+                    (col_w - 16.0 * s).max(20.0) as i32,
+                    block_h as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.5 * s,
+                        bold: idx == 0,
+                        color: if idx == 0 { c_text } else { c_text_sec },
+                        ..TextStyle::default()
+                    },
+                );
+            }
+            None
+        }
+        RichBlock::Divider => {
+            let ly = ry + block_h * 0.5;
+            if ly >= clip_top && ly <= clip_bottom {
+                canvas.fill_rect(rx, ly, max_w, 1.0, c_border_soft);
+            }
+            None
+        }
+    }
+}

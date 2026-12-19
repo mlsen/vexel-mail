@@ -1,0 +1,1019 @@
+mod chrome;
+mod compose;
+mod list;
+mod reader;
+mod sidebar;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub use compose::MultiLineBody;
+pub use compose::{autocomplete_matches, ComposeState};
+use reader::ReaderLayoutCache;
+
+use std::collections::{HashMap, HashSet};
+
+use vexel_mail_core::discover::Discovery;
+use vexel_mail_core::{
+    Account, AccountConfig, AutoReplyStatus, CalendarEvent, Contact, EventResponseStatus, Folder,
+    FolderSelection, ListFilter, MailboxCounts, Message, OutboxItem,
+};
+use vexel_protocol::Theme;
+use vexel_ui::{
+    ui_layout_scale, Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect,
+};
+
+use crate::settings::{
+    render_settings, CryptoChoice, SettingsChange, SettingsPage, SettingsState, SettingsView,
+};
+use crate::views::{
+    render_auto_reply_modal, render_calendar_view, render_contacts_view, render_folder_modal,
+    render_move_folder_modal, render_new_contact_modal, render_new_event_modal,
+    render_outbox_modal, AppMode, AutoReplyModalState, ContactFilter, FolderModalState,
+    MoveFolderModalState, NewContactModalState, NewEventModalState, ViewPalette,
+};
+use crate::wizard::{render_account_wizard, WizardStep};
+
+pub(super) struct RenderCtx<'a> {
+    pub theme: &'a Theme,
+    pub w: f32,
+    pub h: f32,
+    pub s: f32,
+    pub toolbar_h: f32,
+    pub status_h: f32,
+    pub body_y: f32,
+    pub body_h: f32,
+    pub sidebar_w: f32,
+    pub list_w: f32,
+    pub reader_x: f32,
+    pub reader_w: f32,
+    pub mx: f32,
+    pub my: f32,
+    pub c_bg: Color,
+    pub c_surface: Color,
+    pub c_titlebar: Color,
+    pub c_crust: Color,
+    pub c_border: Color,
+    pub c_border_soft: Color,
+    pub c_hover: Color,
+    pub c_accent: Color,
+    pub c_accent_soft: Color,
+    pub c_accent_border: Color,
+    pub c_accent_text: Color,
+    pub c_text: Color,
+    pub c_text_sec: Color,
+    pub c_text_muted: Color,
+    pub c_ok: Color,
+    pub c_warn: Color,
+    pub c_err: Color,
+    pub c_info: Color,
+    pub acc_palette: [Color; 5],
+    pub ui_font: Option<&'a str>,
+    pub mono_font: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTarget {
+    None,
+    Search,
+    FolderName,
+    AutoReplyStart,
+    AutoReplyEnd,
+    AutoReplyInternal,
+    AutoReplyExternal,
+    QuickReply,
+    ComposeTo,
+    ComposeCc,
+    ComposeBcc,
+    ComposeSubject,
+    ComposeAttachPath,
+    ComposeBody,
+    AccountName,
+    AccountEmail,
+    AccountImapHost,
+    AccountSmtpHost,
+    AccountPassword,
+    AccountM365ClientId,
+    AccountM365TenantId,
+    /// "Konto hinzufügen", last step: the account's name.
+    AccountLabel,
+    AccountManageName,
+    AccountManageSender,
+    AccountManageSignature,
+    AccountManageReplyTo,
+    AccountManageCrypto,
+    AccountManageSigHtml,
+    AccountManageCalDav,
+    AccountManageCardDav,
+    EventTitle,
+    EventDate,
+    EventStart,
+    EventEnd,
+    EventLocation,
+    EventAttendees,
+    EventNotes,
+    ContactName,
+    ContactEmail,
+    ContactPhone,
+    ContactCompany,
+    ContactJobTitle,
+    ContactNotes,
+}
+
+impl FocusTarget {
+    /// A field of Einstellungen › Konten.
+    pub fn is_account_form(self) -> bool {
+        matches!(
+            self,
+            Self::AccountManageName
+                | Self::AccountManageSender
+                | Self::AccountManageSignature
+                | Self::AccountManageReplyTo
+                | Self::AccountManageCrypto
+                | Self::AccountManageSigHtml
+                | Self::AccountManageCalDav
+                | Self::AccountManageCardDav
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountModalTab {
+    Imap,
+    Exchange365,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeFormat {
+    Bold,
+    Italic,
+    Code,
+    List,
+    Quote,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiHit {
+    /// Settings window: open (on a page), close, switch page, change a value.
+    SettingsOpen(SettingsPage),
+    SettingsClose,
+    SettingsPage(SettingsPage),
+    SettingsSet(SettingsChange),
+    /// Settings › Konten: add an account, pick a colour / crypto method, choose or drop the
+    /// HTML signature file, remove the account (asks first).
+    SettingsAddAccount,
+    SettingsAccountColor(usize),
+    SettingsCrypto(CryptoChoice),
+    SettingsPickSigHtml,
+    SettingsClearSigHtml,
+    SettingsRemoveAccount,
+    SettingsRemoveConfirm,
+    SettingsRemoveCancel,
+    /// Compose: sign / encrypt this mail (OpenPGP or S/MIME of the account).
+    ComposeToggleSign,
+    ComposeToggleEncrypt,
+    /// Reader: decrypt / unpack the open mail.
+    OpenEncrypted,
+    /// Spell checking in compose on/off.
+    SpellToggle,
+    /// Replace the misspelled word at the caret with this suggestion.
+    SpellReplace(String),
+    /// Accept the word at the caret (personal dictionary).
+    SpellAddWord,
+    /// "Drucken / PDF" for the open mail.
+    PrintBtn,
+    /// Report the selected mail(s) as spam, or – in the spam folder – as not spam.
+    SpamBtn,
+    SetMode(AppMode),
+    ComposeBtn,
+    NewEventBtn,
+    NewContactBtn,
+    SyncBtn,
+    AddAccountBtn,
+    SearchBox,
+    SelectFolder(FolderSelection),
+    SetFilter(ListFilter),
+    SelectMessage(String),
+    /// "Ältere Nachrichten laden" at the end of the mail list.
+    LoadOlder,
+    /// "Auf dem Server suchen" at the end of a search result list (also Enter in the search box).
+    SearchServer,
+    ReplyBtn,
+    ReplyAllBtn,
+    ForwardBtn,
+    FlagBtn,
+    ToggleUnreadBtn,
+    ArchiveBtn,
+    /// Toast button: bring back the last deleted/archived/moved mails.
+    Undo,
+    /// Leave the multi-selection.
+    ClearSelection,
+    /// Click target that intentionally does nothing (e.g. the undo toast's body).
+    ToastBody,
+    MoveBtn,
+    MoveModalClose,
+    MoveToFolder(String),
+    DeleteBtn,
+    OpenHtmlInBrowser,
+    OpenUrl(String),
+    OpenAttachment(String),
+    /// "Speichern unter" for the open mail's attachment at this index.
+    SaveAttachment(usize),
+    /// Save all locally available attachments of the open mail into a folder.
+    SaveAllAttachments,
+    QuickReplyBox,
+    QuickReplySend,
+    ComposeClose,
+    ComposeCycleAccount,
+    ComposeFieldTo,
+    ComposeFieldCc,
+    ComposeFieldBcc,
+    ComposeFieldSubject,
+    ComposeFieldBody,
+    ComposeClearField(FocusTarget),
+    ComposeFormatBtn(ComposeFormat),
+    ComposeAddAttachment,
+    ComposeRemoveAttachment(usize),
+    ComposeAttachPathField,
+    ComposeAttachPathConfirm,
+    ComposePickAutocomplete(FocusTarget, String),
+    ComposeSend,
+    ComposeDiscard,
+    /// Footer "Speichern": keep the mail as a draft and close the window.
+    ComposeSaveDraft,
+    /// "Bearbeiten" on a mail in a Drafts folder.
+    EditDraft,
+    AccountClose,
+    /// "Konto hinzufügen": next/previous step, show the servers or app registration, IMAP
+    /// instead of Microsoft 365 (and back), the name and colour at the end.
+    AccountWizardNext,
+    AccountWizardBack,
+    AccountToggleAdvanced,
+    AccountSwitchKind,
+    AccountFieldLabel,
+    AccountColor(usize),
+    AccountFinish,
+    AccountFieldName,
+    AccountFieldEmail,
+    AccountFieldImap,
+    AccountFieldSmtp,
+    AccountFieldPassword,
+    AccountFieldM365ClientId,
+    AccountFieldM365TenantId,
+    AccountTogglePasswordReveal,
+    AccountClearField(FocusTarget),
+    AccountM365PkceLogin,
+    AccountM365DeviceCodeLogin,
+    AccountM365CopyCode,
+    AccountM365OpenUrl,
+    AccountManageSelect(String),
+    AccountManageFieldName,
+    AccountManageFieldSender,
+    AccountManageFieldSignature,
+    AccountManageFieldReplyTo,
+    AccountManageFieldCrypto,
+    /// Pick an image and put it into the text (`![name](path)`, embedded when sent).
+    ComposeInsertImage,
+    AccountManageFieldSigHtml,
+    AccountManageFieldCalDav,
+    AccountManageFieldCardDav,
+    AccountManageSave,
+    AccountSave,
+    AccountCancel,
+    CalendarPrevMonth,
+    CalendarNextMonth,
+    /// A day in the mini month grid: scroll the agenda there.
+    CalendarDay(chrono::NaiveDate),
+    SelectEvent(String),
+    RespondEvent(String, EventResponseStatus),
+    NewEventClose,
+    NewEventCycleAccount,
+    NewEventSave,
+    EventFieldTitle,
+    EventFieldDate,
+    EventFieldStart,
+    EventFieldEnd,
+    EventFieldLocation,
+    EventFieldAttendees,
+    EventFieldNotes,
+    SetContactFilter(ContactFilter),
+    SelectContact(String),
+    ComposeToContact(String),
+    DeleteContact(String),
+    NewContactClose,
+    NewContactSave,
+    ContactFieldName,
+    ContactFieldEmail,
+    ContactFieldPhone,
+    ContactFieldCompany,
+    ContactFieldJobTitle,
+    ContactFieldNotes,
+    /// Full-window catcher pushed under every modal so clicks on the scrim never reach the
+    /// (dimmed) UI underneath, e.g. "Löschen" in the reader while composing.
+    ModalBackdrop,
+    /// Sidebar "Verwalten" next to ORDNER: opens the folder dialog.
+    ManageFolders,
+    FolderModalClose,
+    FolderModalCycleAccount,
+    FolderFieldName,
+    FolderSubmit,
+    FolderRenameStart(String),
+    FolderDelete(String),
+    OpenOutbox,
+    AutoReplyOpen,
+    AutoReplyClose,
+    AutoReplySetStatus(AutoReplyStatus),
+    AutoReplyCycleAudience,
+    AutoReplyField(FocusTarget),
+    AutoReplySave,
+    /// Open another mail of the conversation shown under the current one.
+    OpenConversationMessage(String),
+    OutboxClose,
+    OutboxSendNow,
+    OutboxEdit(String),
+    OutboxDelete(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct M365AuthUiPrompt {
+    pub url: String,
+    pub code: Option<String>,
+}
+
+pub struct AccountModalState {
+    pub open: bool,
+    pub step: WizardStep,
+    /// Account type being added (from the address; can be switched).
+    pub tab: AccountModalTab,
+    /// What the address told us (provider, servers).
+    pub discovery: Option<Discovery>,
+    /// Looking the address up.
+    pub detecting: bool,
+    /// Server fields (IMAP) or app registration (Microsoft 365) shown.
+    pub advanced: bool,
+    /// Connecting / waiting for the Microsoft login.
+    pub busy: bool,
+    /// VEXEL Mail has a Microsoft app registration of its own (config or build).
+    pub has_default_client_id: bool,
+    /// The account just added (last step).
+    pub added: Option<AccountConfig>,
+    pub label: TextInput,
+    pub color: Option<usize>,
+    pub name: TextInput,
+    pub email: TextInput,
+    pub imap_host: TextInput,
+    pub smtp_host: TextInput,
+    pub password: TextInput,
+    pub m365_client_id: TextInput,
+    pub m365_tenant_id: TextInput,
+    pub m365_prompt: Option<M365AuthUiPrompt>,
+    /// Out-of-office dialog of the Microsoft 365 account edited in the settings.
+    pub auto_reply: AutoReplyModalState,
+    pub error_msg: Option<String>,
+}
+
+impl AccountModalState {
+    pub fn new() -> Self {
+        let mut name = TextInput::new();
+        name.focused = false;
+        let mut email = TextInput::new();
+        email.focused = false;
+        let mut imap_host = TextInput::new();
+        imap_host.focused = false;
+        let mut smtp_host = TextInput::new();
+        smtp_host.focused = false;
+        let mut password = TextInput::new_password();
+        password.focused = false;
+        let mut m365_client_id = TextInput::new();
+        m365_client_id.focused = false;
+        let mut m365_tenant_id = TextInput::new();
+        m365_tenant_id.focused = false;
+        Self {
+            open: false,
+            step: WizardStep::Address,
+            tab: AccountModalTab::Imap,
+            discovery: None,
+            detecting: false,
+            advanced: false,
+            busy: false,
+            has_default_client_id: false,
+            added: None,
+            label: TextInput::new(),
+            color: None,
+            name,
+            email,
+            imap_host,
+            smtp_host,
+            password,
+            m365_client_id,
+            m365_tenant_id,
+            m365_prompt: None,
+            auto_reply: AutoReplyModalState::new(),
+            error_msg: None,
+        }
+    }
+
+    pub fn open_fresh(&mut self) {
+        self.name.clear();
+        self.email.clear();
+        self.imap_host.clear();
+        self.smtp_host.clear();
+        self.password.clear();
+        self.m365_client_id.clear();
+        self.m365_tenant_id.clear();
+        self.label.clear();
+        self.color = None;
+        self.step = WizardStep::Address;
+        self.tab = AccountModalTab::Imap;
+        self.discovery = None;
+        self.detecting = false;
+        self.advanced = false;
+        self.busy = false;
+        self.added = None;
+        self.m365_prompt = None;
+        self.error_msg = None;
+        self.open = true;
+    }
+}
+
+pub struct MailRenderInput<'a> {
+    pub mode: AppMode,
+    pub theme: &'a Theme,
+    pub accounts: &'a [Account],
+    /// Account colours chosen in the settings (palette slot by account id).
+    pub account_colors: &'a HashMap<String, usize>,
+    pub account_unread: &'a HashMap<String, usize>,
+    pub folders: &'a [Folder],
+    pub counts: &'a MailboxCounts,
+    pub selection: &'a FolderSelection,
+    /// Offer "Ältere Nachrichten laden" below the list.
+    pub can_load_older: bool,
+    pub filter: ListFilter,
+    pub messages: &'a [(Message, usize)],
+    pub selected_id: Option<&'a str>,
+    pub selected_message: Option<&'a Message>,
+    /// Ctrl/Shift multi-selection; when it holds 2+ mails the reader shows bulk actions.
+    pub multi_selected: &'a HashSet<String>,
+    /// Text of the undo toast while a move can still be undone.
+    pub undo_label: Option<&'a str>,
+    /// Mails waiting to be sent (no connection); the dialog lists them when `outbox_open`.
+    pub outbox: &'a [OutboxItem],
+    pub outbox_open: bool,
+    /// "OpenPGP" / "S/MIME" when the compose account can sign/encrypt.
+    pub compose_crypto: Option<&'a str>,
+    /// Spell check results for the compose body (`None`: checking off).
+    pub spell: Option<&'a crate::spell::SpellCache>,
+    /// Label of the compose "ABC" toggle (language or state).
+    pub spell_label: &'a str,
+    /// Other mails of the open mail's conversation (oldest first).
+    pub conversation: &'a [Message],
+    pub events: &'a [CalendarEvent],
+    pub selected_event_id: Option<&'a str>,
+    pub cal_year: i32,
+    pub cal_month: u32,
+    pub cal_scroll: f32,
+    pub contacts: &'a [Contact],
+    pub contact_filter: ContactFilter,
+    pub selected_contact_id: Option<&'a str>,
+    /// Hit of a destructive button that was clicked once and now waits for confirmation.
+    pub armed_delete: Option<&'a UiHit>,
+    pub contacts_scroll: f32,
+    pub compact: bool,
+    pub syncing: bool,
+    /// Time of the last finished sync ("10:14"), shown on the sync button.
+    pub last_sync: Option<&'a str>,
+    pub status_msg: &'a str,
+    pub hovered_url: Option<&'a str>,
+    pub list_scroll: f32,
+    pub reader_scroll: f32,
+    pub focus: FocusTarget,
+    pub pointer_pos: (f32, f32),
+}
+
+pub struct MailRenderer {
+    hits: Vec<(UiRect, UiHit)>,
+    pub list_viewport: UiRect,
+    pub reader_viewport: UiRect,
+    pub list_max_scroll: f32,
+    pub reader_max_scroll: f32,
+    reader_cache: Option<ReaderLayoutCache>,
+    compose_body_rect: UiRect,
+    /// First visible *visual* (wrapped) row of the compose body.
+    compose_first_line: usize,
+    compose_line_h: f32,
+    compose_pad: f32,
+    /// Soft-wrapped visual rows of the compose body: `(logical row, byte start, byte end)`.
+    compose_vrows: Vec<(usize, usize, usize)>,
+    compose_wrap_key: Option<(u64, i32)>,
+}
+
+impl MailRenderer {
+    pub fn new() -> Self {
+        Self {
+            hits: Vec::with_capacity(96),
+            list_viewport: UiRect::default(),
+            reader_viewport: UiRect::default(),
+            list_max_scroll: 0.0,
+            reader_max_scroll: 0.0,
+            reader_cache: None,
+            compose_body_rect: UiRect::default(),
+            compose_first_line: 0,
+            compose_line_h: 18.0,
+            compose_pad: 10.0,
+            compose_vrows: Vec::new(),
+            compose_wrap_key: None,
+        }
+    }
+
+    pub fn hit_test(&self, px: f32, py: f32) -> Option<UiHit> {
+        for (rect, hit) in self.hits.iter().rev() {
+            if rect.contains(px, py) {
+                return Some(hit.clone());
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        input: &MailRenderInput<'_>,
+        search_input: &mut TextInput,
+        quick_reply_input: &mut TextInput,
+        compose: &mut ComposeState,
+        account_modal: &mut AccountModalState,
+        move_modal: &MoveFolderModalState,
+        folder_modal: &mut FolderModalState,
+        event_modal: &mut NewEventModalState,
+        contact_modal: &mut NewContactModalState,
+        settings: &mut SettingsState,
+        settings_view: &SettingsView<'_>,
+        buf_scale: f32,
+    ) {
+        self.hits.clear();
+
+        let w = canvas.width() as f32;
+        let h = canvas.height() as f32;
+        let s = ui_layout_scale(buf_scale);
+        let theme = input.theme;
+
+        let c_bg = Color::from_hex_or(&theme.colors.bg, Color::rgba(48, 52, 70, 255));
+        let c_surface = Color::from_hex_or(&theme.colors.surface, Color::rgba(56, 60, 78, 255));
+        let c_titlebar = Color::from_hex_or(&theme.colors.titlebar, Color::rgba(41, 44, 60, 255));
+        let c_crust = Color::from_hex_or(
+            &theme.colors.titlebar_inactive,
+            Color::rgba(35, 38, 52, 255),
+        );
+        let c_border = Color::from_hex_or(&theme.colors.border, Color::rgba(81, 87, 109, 255));
+        let c_accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(202, 158, 230, 255));
+        let c_accent_text =
+            Color::from_hex_or(&theme.colors.accent_text, Color::rgba(35, 38, 52, 255));
+        let c_text =
+            Color::from_hex_or(&theme.colors.text_primary, Color::rgba(198, 208, 245, 255));
+        let c_text_sec = Color::from_hex_or(
+            &theme.colors.text_secondary,
+            Color::rgba(181, 189, 227, 255),
+        );
+        let c_text_muted =
+            Color::from_hex_or(&theme.colors.text_muted, Color::rgba(140, 148, 181, 255));
+        let c_ok = Color::from_hex_or(&theme.colors.ok, Color::rgba(166, 209, 137, 255));
+        let c_warn = Color::from_hex_or(&theme.colors.warn, Color::rgba(229, 200, 144, 255));
+        let c_err = Color::from_hex_or(&theme.colors.err, Color::rgba(242, 143, 145, 255));
+        let c_info = Color::from_hex_or(&theme.colors.info, Color::rgba(133, 193, 220, 255));
+
+        let acc_palette = [c_accent, c_info, c_warn, c_ok, c_err];
+        let c_border_soft = c_border.with_alpha(120);
+        let c_hover = c_text.with_alpha(18);
+        let c_accent_soft = c_accent.with_alpha(38);
+        let c_accent_border = c_accent.with_alpha(115);
+
+        let ui_font = Some(theme.typography.ui_font.as_str());
+        let mono_font = Some(theme.typography.mono_font.as_str());
+
+        let (mx, my) = input.pointer_pos;
+
+        canvas.clear(c_bg);
+
+        // Layout metrics
+        let toolbar_h = (40.0 * s).round();
+        let status_h = (25.0 * s).round();
+        let body_y = toolbar_h;
+        let body_h = (h - toolbar_h - status_h).max(1.0);
+
+        let sidebar_w = (212.0 * s).min(w * 0.24).max(150.0 * s).round();
+        let list_w = (324.0 * s)
+            .min((w - sidebar_w) * 0.44)
+            .max(220.0 * s)
+            .round();
+        let reader_x = sidebar_w + list_w;
+        let reader_w = (w - reader_x).max(1.0);
+
+        let pal = ViewPalette {
+            theme,
+            ui_font,
+            mono_font,
+            bg: c_bg,
+            surface: c_surface,
+            titlebar: c_titlebar,
+            hover: c_hover,
+            border_soft: c_border_soft,
+            accent: c_accent,
+            accent_soft: c_accent_soft,
+            accent_border: c_accent_border,
+            accent_text: c_accent_text,
+            text: c_text,
+            text_sec: c_text_sec,
+            text_muted: c_text_muted,
+            ok: c_ok,
+            warn: c_warn,
+            err: c_err,
+            info: c_info,
+        };
+
+        let ctx = RenderCtx {
+            theme,
+            w,
+            h,
+            s,
+            toolbar_h,
+            status_h,
+            body_y,
+            body_h,
+            sidebar_w,
+            list_w,
+            reader_x,
+            reader_w,
+            mx,
+            my,
+            c_bg,
+            c_surface,
+            c_titlebar,
+            c_crust,
+            c_border,
+            c_border_soft,
+            c_hover,
+            c_accent,
+            c_accent_soft,
+            c_accent_border,
+            c_accent_text,
+            c_text,
+            c_text_sec,
+            c_text_muted,
+            c_ok,
+            c_warn,
+            c_err,
+            c_info,
+            acc_palette,
+            ui_font,
+            mono_font,
+        };
+
+        if input.mode == AppMode::Calendar {
+            let (lv, ms) = render_calendar_view(
+                canvas,
+                text,
+                &pal,
+                input.events,
+                input.selected_event_id,
+                input.cal_year,
+                input.cal_month,
+                input.cal_scroll,
+                input.pointer_pos,
+                body_y,
+                w,
+                body_h,
+                s,
+                &mut self.hits,
+            );
+            self.list_viewport = lv;
+            self.list_max_scroll = ms;
+            self.reader_viewport = UiRect::default();
+            self.reader_max_scroll = 0.0;
+        } else if input.mode == AppMode::Contacts {
+            let (lv, ms) = render_contacts_view(
+                canvas,
+                text,
+                &pal,
+                input.contacts,
+                input.contact_filter,
+                input.selected_contact_id,
+                input.armed_delete,
+                input.contacts_scroll,
+                input.pointer_pos,
+                body_y,
+                w,
+                body_h,
+                s,
+                &mut self.hits,
+            );
+            self.list_viewport = lv;
+            self.list_max_scroll = ms;
+            self.reader_viewport = UiRect::default();
+            self.reader_max_scroll = 0.0;
+        } else {
+            self.render_sidebar(canvas, text, input, &ctx);
+            self.render_mail_list(canvas, text, input, search_input, &ctx);
+            self.render_reader_pane(canvas, text, input, quick_reply_input, &ctx);
+        }
+
+        self.render_toolbar(canvas, text, input, search_input, &ctx);
+        self.render_statusbar_and_toasts(canvas, text, input, &ctx);
+        self.render_compose_modal(canvas, text, input, compose, &ctx);
+
+        // ===================================================================
+        // 7. ADD ACCOUNT WIZARD
+        // ===================================================================
+        if account_modal.open {
+            render_account_wizard(
+                canvas,
+                text,
+                &pal,
+                account_modal,
+                input.focus,
+                input.accounts,
+                (mx, my),
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
+
+        // ===================================================================
+        // 8. MOVE-TO-FOLDER, NEW EVENT & NEW CONTACT MODALS
+        // ===================================================================
+        if move_modal.open
+            || folder_modal.open
+            || input.outbox_open
+            || event_modal.open
+            || contact_modal.open
+        {
+            self.hits
+                .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
+        }
+        if input.outbox_open {
+            render_outbox_modal(
+                canvas,
+                text,
+                &pal,
+                input.outbox,
+                input.armed_delete,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
+        if folder_modal.open {
+            render_folder_modal(
+                canvas,
+                text,
+                &pal,
+                folder_modal,
+                input.accounts,
+                input.folders,
+                input.armed_delete,
+                input.focus,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
+        if move_modal.open {
+            render_move_folder_modal(
+                canvas,
+                text,
+                &pal,
+                move_modal,
+                input.folders,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
+        if event_modal.open {
+            render_new_event_modal(
+                canvas,
+                text,
+                &pal,
+                event_modal,
+                input.accounts,
+                input.focus,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
+        if contact_modal.open {
+            render_new_contact_modal(
+                canvas,
+                text,
+                &pal,
+                contact_modal,
+                input.focus,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
+        if settings.open {
+            render_settings(
+                canvas,
+                text,
+                &pal,
+                settings,
+                settings_view,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
+        // Opened from Einstellungen › Konten: on top of the settings window.
+        if account_modal.auto_reply.open {
+            self.hits
+                .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
+            let name = input
+                .accounts
+                .iter()
+                .find(|a| a.id == account_modal.auto_reply.account_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            render_auto_reply_modal(
+                canvas,
+                text,
+                &pal,
+                &mut account_modal.auto_reply,
+                &name,
+                input.focus,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
+    }
+}
+
+pub(crate) fn wrap_line_segments(
+    text: &mut TextEngine,
+    line: &str,
+    max_w: f32,
+    style: TextStyle<'_>,
+) -> Vec<(usize, usize)> {
+    if line.is_empty() {
+        return vec![(0, 0)];
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < line.len() {
+        let rest = &line[start..];
+        let mut fit = text.byte_offset_for_x(rest, max_w, style).min(rest.len());
+        while fit > 0 && !rest.is_char_boundary(fit) {
+            fit -= 1;
+        }
+        if fit >= rest.len() {
+            out.push((start, line.len()));
+            break;
+        }
+        let cut = if fit == 0 {
+            rest.chars().next().map_or(rest.len(), char::len_utf8)
+        } else {
+            match rest[..fit].rfind(' ') {
+                Some(sp) if sp > 0 => sp + 1,
+                _ => fit,
+            }
+        };
+        out.push((start, start + cut));
+        start += cut;
+    }
+    out
+}
+
+/// Unread badge text; four digits don't fit a sidebar pill.
+pub(crate) fn badge_label(n: u64) -> String {
+    if n > 999 {
+        "999+".into()
+    } else {
+        n.to_string()
+    }
+}
+
+/// Pill width for a badge label (monospace digits), never narrower than `min` (unscaled px).
+pub(crate) fn badge_width(label: &str, min: f32, s: f32) -> f32 {
+    ((label.chars().count() as f32 * 7.0 + 8.0).max(min) * s).round()
+}
+
+pub(crate) fn clip_hits_to(hits: &mut Vec<(UiRect, UiHit)>, start: usize, viewport: UiRect) {
+    let tail = hits.split_off(start.min(hits.len()));
+    hits.extend(tail.into_iter().filter_map(|(r, hit)| {
+        let x0 = r.x.max(viewport.x);
+        let y0 = r.y.max(viewport.y);
+        let x1 = (r.x + r.w).min(viewport.x + viewport.w);
+        let y1 = (r.y + r.h).min(viewport.y + viewport.h);
+        (x1 > x0 && y1 > y0).then(|| (UiRect::new(x0, y0, x1 - x0, y1 - y0), hit))
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_subtle_button(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    rect: UiRect,
+    label: &str,
+    hovered: bool,
+    bg: Color,
+    hover_bg: Color,
+    border: Color,
+    fg: Color,
+    font: Option<&str>,
+    size: f32,
+    scale: f32,
+) {
+    canvas.fill_rounded_rect(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        5.0 * scale,
+        if hovered { hover_bg } else { bg },
+    );
+    canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5.0 * scale, 1.0, border);
+    text.draw_text(
+        canvas,
+        label,
+        rect.x as i32,
+        rect.y as i32,
+        rect.w as i32,
+        rect.h as i32,
+        TextStyle {
+            font_family: font,
+            size,
+            color: fg,
+            align: TextAlign::Center,
+            ..TextStyle::default()
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_section_label(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    label: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    color: Color,
+    font: Option<&str>,
+    s: f32,
+) -> f32 {
+    let h = 18.0 * s;
+    text.draw_text(
+        canvas,
+        label,
+        (x + 8.0 * s) as i32,
+        y as i32,
+        (w - 12.0 * s) as i32,
+        h as i32,
+        TextStyle {
+            font_family: font,
+            size: 10.0 * s,
+            bold: true,
+            color,
+            ..TextStyle::default()
+        },
+    );
+    y + h + 2.0 * s
+}
+
+/// Colour of an account: chosen in the settings, else by its position in the account list,
+/// so two accounts of the same kind are still told apart (the protocol used to decide, and
+/// was printed on every mail).
+pub(crate) fn account_color(
+    accounts: &[Account],
+    chosen: &HashMap<String, usize>,
+    account_id: &str,
+    palette: &[Color; 5],
+) -> Color {
+    let idx = chosen.get(account_id).copied().unwrap_or_else(|| {
+        accounts
+            .iter()
+            .position(|a| a.id == account_id)
+            .unwrap_or(0)
+    });
+    palette[idx % palette.len()]
+}

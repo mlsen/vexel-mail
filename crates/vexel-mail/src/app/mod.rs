@@ -1,0 +1,1156 @@
+mod actions;
+mod input;
+mod wayland;
+
+#[cfg(test)]
+pub(crate) use input::keysym_to_input_key;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+use smithay_client_toolkit::{
+    compositor::CompositorState,
+    output::OutputState,
+    registry::RegistryState,
+    seat::{
+        keyboard::{Keysym, Modifiers},
+        SeatState,
+    },
+    shell::{
+        xdg::{window::Window, XdgShell},
+        WaylandSurface,
+    },
+    shm::{slot::SlotPool, Shm},
+};
+use tracing::warn;
+use vexel_mail_core::i18n::{format_date, format_time, t, tf, tn, tnf};
+use vexel_mail_core::{
+    Account, AccountConfig, AppConfig, CalendarEvent, Contact, Folder, FolderSelection, ListFilter,
+    MailStore, MailboxCounts, Message, OutboxItem, OutgoingDraft,
+};
+use vexel_protocol::Theme;
+use vexel_ui::{
+    send_desktop_notification, ui_layout_scale, write_clipboard_text, AppearanceWatcher, Canvas,
+    KeyRepeater, SurfaceScale, TextEngine, TextInput,
+};
+use wayland_client::{
+    protocol::{wl_keyboard, wl_pointer, wl_shm},
+    QueueHandle,
+};
+
+use crate::settings::{
+    account_color_slot, SettingsChange, SettingsPage, SettingsState, SettingsView,
+};
+use crate::spell;
+use crate::theme::load_builtin_theme;
+use crate::ui::{
+    AccountModalState, ComposeState, FocusTarget, M365AuthUiPrompt, MailRenderInput, MailRenderer,
+    UiHit,
+};
+use crate::views::{
+    self, AppMode, ContactFilter, FolderModalState, MoveFolderModalState, NewContactModalState,
+    NewEventModalState,
+};
+use crate::waker::Waker;
+use crate::wizard::{default_label, explain_error, WizardStep};
+use crate::worker::{SyncWorker, WorkerCmd, WorkerEvent};
+
+pub(super) const BTN_LEFT: u32 = 0x110;
+pub(crate) const REMINDER_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const OUTBOX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a delete/archive/move can be undone before it is carried out on the server.
+pub(super) const UNDO_WINDOW: Duration = Duration::from_secs(7);
+pub(super) const COMPOSE_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Moves staged for the undo window: `(message id, target folder id)`.
+pub(super) struct UndoBatch {
+    pub(super) moves: Vec<(String, String)>,
+    pub(super) label: String,
+    pub(super) deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RepeatKey {
+    pub(super) keysym: Keysym,
+    pub(super) utf8: Option<String>,
+}
+
+pub(crate) struct MailApp {
+    pub(crate) registry_state: RegistryState,
+    #[allow(dead_code)]
+    pub(crate) compositor_state: CompositorState,
+    pub(crate) output_state: OutputState,
+    pub(crate) seat_state: SeatState,
+    pub(crate) shm: Shm,
+    #[allow(dead_code)]
+    pub(crate) xdg_shell: XdgShell,
+
+    pub(crate) window: Window,
+    pub(crate) pool: SlotPool,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) scale: SurfaceScale,
+    pub(crate) configured: bool,
+    pub(crate) dirty: bool,
+    pub(crate) exit: bool,
+    pub(crate) frame_pending_since: Option<Instant>,
+
+    pub(crate) theme: Theme,
+    pub(crate) follow_wm_theme: bool,
+    pub(crate) appearance: AppearanceWatcher,
+
+    pub(crate) store: MailStore,
+    pub(crate) worker: SyncWorker,
+    pub(crate) waker: Option<Waker>,
+    pub(crate) syncing: bool,
+    /// "10:14" of the last finished sync, for the sync button.
+    pub(crate) last_sync: Option<String>,
+
+    pub(crate) accounts: Vec<Account>,
+    pub(crate) account_configs: Vec<AccountConfig>,
+    /// Account colours chosen in the settings (palette slot by account id).
+    pub(crate) account_colors: HashMap<String, usize>,
+    /// File picker for the HTML signature (Einstellungen › Konten), runs on its own thread.
+    pub(crate) sig_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
+    /// "Konto hinzufügen": provider lookup of the address, runs on its own thread.
+    pub(crate) discover_rx: Option<std::sync::mpsc::Receiver<vexel_mail_core::discover::Discovery>>,
+    pub(crate) account_unread: HashMap<String, usize>,
+    pub(crate) folders: Vec<Folder>,
+    pub(crate) counts: MailboxCounts,
+    pub(crate) mode: AppMode,
+    pub(crate) selection: FolderSelection,
+    pub(crate) filter: ListFilter,
+    pub(crate) messages: Vec<(Message, usize)>,
+    /// Rows the mail list loads from the cache; "Ältere laden" raises it.
+    pub(crate) list_limit: usize,
+    /// Server folders where "Ältere Nachrichten laden" found nothing more (this session).
+    pub(crate) older_exhausted: HashSet<String>,
+    /// Whether the list footer still offers "Ältere Nachrichten laden".
+    pub(crate) older_available: bool,
+    pub(crate) selected_id: Option<String>,
+    pub(crate) selected_message: Option<Message>,
+    /// List index of the selection when it was last seen in `messages`; used to pick the
+    /// neighbour after the selected mail left the list (deleted, archived, filtered out).
+    pub(crate) selected_idx: usize,
+    /// Mails picked with Ctrl/Shift-click, Shift+↑/↓ or Ctrl+A; actions apply to all of them.
+    pub(crate) multi_selected: HashSet<String>,
+    /// Range start (list index) of a Shift selection, and its moving end.
+    pub(crate) multi_anchor: Option<usize>,
+    pub(crate) multi_cursor: Option<usize>,
+    /// Delete/archive/move that can still be undone: hidden from the list, not yet moved.
+    pub(crate) undo: Option<UndoBatch>,
+    /// Drafts whose sending failed, waiting to be reopened in compose.
+    pub(crate) failed_drafts: std::collections::VecDeque<Box<OutgoingDraft>>,
+    /// Last crash-protection snapshot of the open compose window (time, content hash).
+    pub(crate) compose_autosave: Option<(Instant, u64)>,
+    /// Horizontal caret position kept across consecutive Up/Down presses in the compose body.
+    pub(crate) compose_goal_x: Option<f32>,
+    /// Destructive button waiting for its confirming second click.
+    pub(crate) armed_delete: Option<UiHit>,
+    /// Result channel of a running native file picker.
+    pub(crate) attach_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
+    /// The open picker inserts images into the text instead of attaching files.
+    pub(crate) attach_picker_inline: bool,
+    /// Default reminder lead time in minutes (config `reminder_minutes`; negative = off).
+    pub(crate) reminder_default: i64,
+    pub(crate) next_reminder_check: Instant,
+    /// Status line of a running "Anhang speichern unter" job.
+    pub(crate) save_job: Option<std::sync::mpsc::Receiver<String>>,
+    /// Running "Drucken / PDF" conversion (status line when done).
+    pub(crate) print_job: Option<std::sync::mpsc::Receiver<String>>,
+    /// Spell checker for compose, started when compose first opens.
+    pub(crate) spell: Option<spell::SpellChecker>,
+    pub(crate) spell_enabled: bool,
+    pub(crate) spell_lang: String,
+    pub(crate) spell_error_shown: bool,
+    /// Opened (decrypted) mails of this session, by id: only in memory, never stored.
+    pub(crate) decrypted: HashMap<String, Message>,
+    pub(crate) decrypt_job: Option<std::sync::mpsc::Receiver<std::result::Result<Message, String>>>,
+    pub(crate) events: Vec<CalendarEvent>,
+    pub(crate) selected_event_id: Option<String>,
+    pub(crate) cal_year: i32,
+    pub(crate) cal_month: u32,
+    pub(crate) cal_scroll: f32,
+    /// Day the agenda should scroll to on the next frame (view switch, month navigation, a
+    /// click in the mini month). Kept until events are loaded so a first sync still lands there.
+    pub(crate) cal_scroll_target: Option<NaiveDate>,
+    /// Day last clicked in the mini month: "+ Termin" proposes it.
+    pub(crate) cal_picked_day: Option<NaiveDate>,
+    pub(crate) contacts: Vec<Contact>,
+    pub(crate) contact_filter: ContactFilter,
+    pub(crate) selected_contact_id: Option<String>,
+    pub(crate) contacts_scroll: f32,
+    pub(crate) compact: bool,
+    pub(crate) settings: SettingsState,
+    /// Desktop notification for new mail (config `notify_new_mail`).
+    pub(crate) notify_new_mail: bool,
+    /// Mails fetched per folder (config `sync_limit`).
+    pub(crate) sync_limit: usize,
+
+    pub(crate) search_input: TextInput,
+    pub(crate) quick_reply_input: TextInput,
+    pub(crate) compose: ComposeState,
+    pub(crate) account_modal: AccountModalState,
+    pub(crate) move_modal: MoveFolderModalState,
+    pub(crate) folder_modal: FolderModalState,
+    /// Mails waiting in the outbox, and whether its dialog is open.
+    pub(crate) outbox: Vec<OutboxItem>,
+    pub(crate) outbox_open: bool,
+    pub(crate) next_outbox_flush: Instant,
+    /// Other mails of the open mail's thread, and the mail (and its cache revision) they
+    /// were looked up for.
+    pub(crate) conversation: Vec<Message>,
+    pub(crate) conversation_for: Option<(String, u64)>,
+    pub(crate) store_revision: u64,
+    pub(crate) event_modal: NewEventModalState,
+    pub(crate) contact_modal: NewContactModalState,
+    pub(crate) focus: FocusTarget,
+
+    pub(crate) list_scroll: f32,
+    pub(crate) reader_scroll: f32,
+    pub(crate) status_msg: String,
+    pub(crate) status_until: Option<Instant>,
+    pub(crate) last_title: String,
+
+    pub(crate) text_engine: TextEngine,
+    pub(crate) renderer: MailRenderer,
+    pub(crate) canvas: Option<Canvas>,
+    pub(crate) shm_argb: Vec<u8>,
+
+    pub(crate) pointer: Option<wl_pointer::WlPointer>,
+    pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
+    pub(crate) modifiers: Modifiers,
+    pub(crate) key_repeater: KeyRepeater<RepeatKey>,
+    pub(crate) nav_repeater: KeyRepeater<Keysym>,
+    pub(crate) pointer_pos: (f32, f32),
+    pub(crate) hovered_hit: Option<UiHit>,
+}
+
+impl MailApp {
+    pub(super) fn any_modal_open(&self) -> bool {
+        self.compose.open
+            || self.account_modal.open
+            || self.move_modal.open
+            || self.folder_modal.open
+            || self.outbox_open
+            || self.event_modal.open
+            || self.contact_modal.open
+            || self.settings.open
+    }
+
+    pub(crate) fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_msg = msg.into();
+        self.status_until = Some(Instant::now() + Duration::from_secs(5));
+        self.dirty = true;
+    }
+
+    pub(crate) fn reload_from_store(&mut self) {
+        self.accounts = self.store.list_accounts().unwrap_or_default();
+        self.account_configs = AppConfig::load_or_default().accounts;
+        self.account_colors = self
+            .account_configs
+            .iter()
+            .filter_map(|c| Some((c.id.clone(), account_color_slot(c.color.as_deref())?)))
+            .collect();
+        self.account_unread = self.store.account_unread_counts().unwrap_or_default();
+        self.folders = self.store.list_folders().unwrap_or_default();
+        self.counts = self.store.counts().unwrap_or_default();
+        self.outbox = self.store.outbox_list().unwrap_or_default();
+        // A sync may have brought new replies: look the conversation up again.
+        self.store_revision += 1;
+        if self.outbox.is_empty() {
+            self.outbox_open = false;
+        }
+        if let Some(idx) = self.selected_list_position() {
+            self.selected_idx = idx;
+        }
+        self.messages = self
+            .store
+            .query_message_headers_limited(
+                &self.selection,
+                self.filter,
+                self.search_input.text(),
+                self.list_limit,
+            )
+            .unwrap_or_default();
+        if let Some(undo) = &self.undo {
+            let hidden: HashSet<&str> = undo.moves.iter().map(|(id, _)| id.as_str()).collect();
+            self.messages
+                .retain(|(m, _)| !hidden.contains(m.id.as_str()));
+        }
+        self.update_older_available();
+        if !self.multi_selected.is_empty() {
+            let listed: HashSet<&str> = self.messages.iter().map(|(m, _)| m.id.as_str()).collect();
+            self.multi_selected
+                .retain(|id| listed.contains(id.as_str()));
+        }
+
+        let had_selection = self.selected_id.is_some();
+        let fresh = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| self.load_full(id));
+        match self.selected_list_position() {
+            Some(idx) => {
+                self.selected_idx = idx;
+                self.selected_message = fresh;
+            }
+            None => {
+                // The selected mail left the list. If it still sits in the same folder it was
+                // merely filtered out (e.g. read under the "Ungelesen" filter by a background
+                // sync): keep showing it instead of silently switching the reader to another
+                // mail. Otherwise (deleted, archived, moved) select its neighbour, not the top.
+                let staged = self.undo.as_ref().is_some_and(|u| {
+                    self.selected_id
+                        .as_deref()
+                        .is_some_and(|id| u.moves.iter().any(|(m, _)| m == id))
+                });
+                let gone = staged
+                    || match (&fresh, &self.selected_message) {
+                        (Some(new), Some(old)) => new.folder_id != old.folder_id,
+                        _ => true,
+                    };
+                if !gone && self.search_input.text().is_empty() {
+                    self.selected_message = fresh;
+                } else {
+                    // Search narrowed the list: start at its top; a removed mail: neighbour.
+                    let idx = if gone { self.selected_idx } else { 0 }
+                        .min(self.messages.len().saturating_sub(1));
+                    self.selected_id = self.messages.get(idx).map(|(m, _)| m.id.clone());
+                    self.selected_idx = idx;
+                    self.reader_scroll = 0.0;
+                    self.quick_reply_input.clear();
+                    self.selected_message = self
+                        .selected_id
+                        .as_deref()
+                        .and_then(|id| self.load_full(id));
+                    if had_selection && gone {
+                        // Moving on to the neighbour after delete/archive reads it, like a
+                        // click would; the initial auto-selection on a view switch does not.
+                        self.mark_selected_read();
+                    }
+                }
+            }
+        }
+
+        let search_q = self.search_input.text();
+        self.events = self
+            .store
+            .list_events(if self.mode == AppMode::Calendar {
+                search_q
+            } else {
+                ""
+            })
+            .unwrap_or_default();
+        if !self
+            .selected_event_id
+            .as_deref()
+            .is_some_and(|id| self.events.iter().any(|e| e.id == id))
+        {
+            self.selected_event_id = self.events.first().map(|e| e.id.clone());
+        }
+
+        self.contacts = self
+            .store
+            .list_contacts(if self.mode == AppMode::Contacts {
+                search_q
+            } else {
+                ""
+            })
+            .unwrap_or_default();
+        if !self
+            .selected_contact_id
+            .as_deref()
+            .is_some_and(|id| self.contacts.iter().any(|c| c.id == id))
+        {
+            self.selected_contact_id = self.contacts.first().map(|c| c.id.clone());
+        }
+
+        self.dirty = true;
+    }
+
+    /// Text compose inserts as signature: the plain rendering of the HTML signature (swapped
+    /// back for the HTML when the mail is built), else the text signature.
+    pub(super) fn signature_for(&self, account_id: &str) -> Option<String> {
+        let cfg = self.account_configs.iter().find(|a| a.id == account_id)?;
+        if let Some(path) = cfg.signature_html_file.as_deref() {
+            match vexel_mail_core::outgoing_html::load_html_signature(path) {
+                Ok(sig) if !sig.plain.is_empty() => return Some(sig.plain),
+                Ok(_) => {}
+                Err(err) => warn!(error = %err, "HTML signature unavailable"),
+            }
+        }
+        cfg.signature.clone()
+    }
+
+    pub(super) fn html_signature_for(&self, account_id: &str) -> Option<String> {
+        self.account_configs
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|a| a.signature_html_file.clone())
+    }
+
+    pub(crate) fn drain_worker_events(&mut self) {
+        for ev in self.worker.poll_events() {
+            match ev {
+                WorkerEvent::SyncStarted(msg) => {
+                    self.syncing = true;
+                    self.set_status(msg);
+                }
+                WorkerEvent::SyncFinished { summary, fetched } => {
+                    self.syncing = false;
+                    let now = Local::now();
+                    self.last_sync = Some(format_time(now.hour(), now.minute()));
+                    self.reload_from_store();
+                    if !self.outbox.is_empty() {
+                        // A sync got through, so the connection is back: don't wait for the
+                        // back-off.
+                        self.worker.send(WorkerCmd::FlushOutbox {
+                            force: true,
+                            report: false,
+                        });
+                        self.next_outbox_flush = Instant::now() + OUTBOX_RETRY_INTERVAL;
+                    }
+                    self.set_status(summary);
+                    if fetched > 0 && self.notify_new_mail {
+                        let body = tn("mail.app.notify.new_mail", fetched);
+                        send_desktop_notification(
+                            &t("mail.common.app_name"),
+                            &t("mail.app.notify.new_mail_title"),
+                            &body,
+                        );
+                    }
+                }
+                WorkerEvent::MailSent(msg) => {
+                    self.syncing = false;
+                    self.reload_from_store();
+                    self.set_status(msg);
+                }
+                WorkerEvent::SendFailed { draft, error } => {
+                    self.syncing = false;
+                    // Reopened by `restore_failed_draft` as soon as compose is free (the user
+                    // may already be writing another mail, which must not be clobbered).
+                    self.failed_drafts.push_back(draft);
+                    self.set_status(tf(
+                        "mail.app.compose.send_failed_reopen",
+                        &[("error", &error)],
+                    ));
+                }
+                WorkerEvent::Info(msg) => {
+                    self.syncing = false;
+                    self.set_status(msg);
+                }
+                WorkerEvent::M365AuthPrompt { url, code } => {
+                    if let Some(ref c) = code {
+                        let _ = write_clipboard_text(c);
+                    }
+                    let status = if let Some(ref c) = code {
+                        tf(
+                            "mail.app.account.m365_code_copied",
+                            &[("code", c), ("url", &url)],
+                        )
+                    } else {
+                        tf("mail.app.account.m365_browser_opened", &[("url", &url)])
+                    };
+                    self.account_modal.m365_prompt = Some(M365AuthUiPrompt { url, code });
+                    self.account_modal.error_msg = None;
+                    self.set_status(status);
+                }
+                WorkerEvent::AccountAdded { cfg, summary } => {
+                    self.syncing = false;
+                    let m = &mut self.account_modal;
+                    m.m365_prompt = None;
+                    m.error_msg = None;
+                    m.busy = false;
+                    if m.open {
+                        // Last step: name and colour.
+                        m.step = WizardStep::Name;
+                        m.label
+                            .set_text(default_label(&cfg.email, m.discovery.as_ref()));
+                        m.color = None;
+                        m.added = Some((*cfg).clone());
+                        self.focus = FocusTarget::AccountLabel;
+                    } else {
+                        self.focus = FocusTarget::None;
+                    }
+                    self.selection = FolderSelection::AccountInbox(cfg.id);
+                    self.reset_selection();
+                    self.reload_from_store();
+                    self.set_status(summary);
+                }
+                WorkerEvent::AccountRemoved(acc_id) => {
+                    self.syncing = false;
+                    let name = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == acc_id)
+                        .map(|a| a.display_name().to_string())
+                        .unwrap_or(acc_id.clone());
+                    if self.settings.form.account_id.as_deref() == Some(acc_id.as_str()) {
+                        self.settings.form.clear();
+                        if self.focus.is_account_form() {
+                            self.focus = FocusTarget::None;
+                        }
+                    }
+                    self.selection = FolderSelection::UnifiedInbox;
+                    self.reset_selection();
+                    self.reload_from_store();
+                    self.ensure_settings_account();
+                    self.set_status(tf("mail.app.status.account_removed", &[("name", &name)]));
+                }
+                WorkerEvent::AutoReplyLoaded {
+                    account_id,
+                    settings,
+                } => {
+                    let ar = &mut self.account_modal.auto_reply;
+                    if ar.open && ar.account_id == account_id {
+                        ar.loading = false;
+                        ar.status = settings.status;
+                        ar.audience = settings.external_audience;
+                        let show = |t: &str| t.replace('\n', "\\n");
+                        ar.internal.set_text(show(&settings.internal_message));
+                        ar.external.set_text(show(&settings.external_message));
+                        let fmt = |d: chrono::DateTime<Utc>| {
+                            datetime_field_text(d.with_timezone(&Local).naive_local())
+                        };
+                        ar.start
+                            .set_text(settings.start.map(fmt).unwrap_or_default());
+                        ar.end.set_text(settings.end.map(fmt).unwrap_or_default());
+                        self.focus = FocusTarget::AutoReplyInternal;
+                        self.dirty = true;
+                    }
+                }
+                WorkerEvent::Error(err) => {
+                    self.syncing = false;
+                    if self.account_modal.auto_reply.open && self.account_modal.auto_reply.loading {
+                        self.account_modal.auto_reply.loading = false;
+                        self.account_modal.auto_reply.error_msg = Some(err.clone());
+                    }
+                    if self.account_modal.open {
+                        self.account_modal.m365_prompt = None;
+                        self.account_modal.busy = false;
+                        let msg = explain_error(&err, &self.account_modal);
+                        if points_at_server_addresses(&err) {
+                            self.account_modal.advanced = true;
+                        }
+                        self.account_modal.error_msg = Some(msg);
+                    }
+                    self.set_status(err);
+                }
+                WorkerEvent::StoreChanged => {
+                    self.reload_from_store();
+                }
+                WorkerEvent::OlderExhausted(folder_ids) => {
+                    self.older_exhausted.extend(folder_ids);
+                    self.update_older_available();
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    pub(super) fn selected_message(&self) -> Option<&Message> {
+        self.selected_message.as_ref()
+    }
+
+    /// The full mail for the reader: from the store, or its opened (decrypted) version.
+    pub(super) fn load_full(&self, id: &str) -> Option<Message> {
+        let fresh = self.store.get_message(id).ok().flatten()?;
+        Some(match self.decrypted.get(id) {
+            Some(d) => Message {
+                unread: fresh.unread,
+                flagged: fresh.flagged,
+                folder_id: fresh.folder_id,
+                folder_role: fresh.folder_role,
+                ..d.clone()
+            },
+            None => fresh,
+        })
+    }
+
+    pub(super) fn open_encrypted(&mut self) {
+        if self.decrypt_job.is_some() {
+            self.set_status(t("mail.app.decrypt.running"));
+            return;
+        }
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let res = vexel_mail_core::crypto::open_wrapped(&msg)
+                .map(|o| o.message)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.decrypt_job = Some(rx);
+        self.set_status(t("mail.app.decrypt.started"));
+    }
+
+    pub(crate) fn poll_decrypt_job(&mut self) {
+        let Some(rx) = self.decrypt_job.as_ref() else {
+            return;
+        };
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(t("mail.app.decrypt.failed")),
+        };
+        self.decrypt_job = None;
+        match res {
+            Ok(m) => {
+                let id = m.id.clone();
+                let summary = m
+                    .crypto
+                    .as_ref()
+                    .map(|c| c.summary(&m.sender_email))
+                    .unwrap_or_default();
+                self.decrypted.insert(id.clone(), m);
+                if self.selected_id.as_deref() == Some(id.as_str()) {
+                    self.selected_message = self.load_full(&id);
+                    self.reader_scroll = 0.0;
+                }
+                self.set_status(tf("mail.app.decrypt.done", &[("summary", &summary)]));
+            }
+            Err(err) => self.set_status(err),
+        }
+    }
+
+    /// The account's crypto kind label if it can sign/encrypt.
+    pub(super) fn crypto_label_for(&self, account_id: &str) -> Option<&'static str> {
+        self.account_configs
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(vexel_mail_core::crypto::account_crypto)
+            .map(|(k, _)| k.label())
+    }
+
+    /// Replying to an encrypted mail: encrypt the answer too, if the account can.
+    pub(super) fn inherit_encryption(&mut self, msg: &Message) {
+        if msg.crypto.as_ref().is_some_and(|c| c.encrypted)
+            && self.crypto_label_for(&msg.account_id).is_some()
+        {
+            self.compose.encrypt = true;
+            self.compose.sign = true;
+        }
+    }
+
+    pub(super) fn folder_remote_name(&self, folder_id: &str) -> String {
+        self.folders
+            .iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| {
+                if f.remote_name.is_empty() {
+                    f.name.clone()
+                } else {
+                    f.remote_name.clone()
+                }
+            })
+            .unwrap_or_else(|| "INBOX".into())
+    }
+
+    /// Forget the current selection on an explicit view change (folder, filter, account) so
+    /// the reload shows the first mail of the new list.
+    pub(super) fn reset_selection(&mut self) {
+        self.selected_id = None;
+        self.selected_message = None;
+        self.selected_idx = 0;
+        self.quick_reply_input.clear();
+    }
+
+    pub(super) fn selected_list_position(&self) -> Option<usize> {
+        let id = self.selected_id.as_deref()?;
+        self.messages.iter().position(|(m, _)| m.id == id)
+    }
+
+    pub(crate) fn update_title(&mut self) {
+        let title = match self.mode {
+            AppMode::Mail => format!(
+                "VEXEL Mail — {}",
+                self.selection.title(&self.accounts, &self.folders)
+            ),
+            AppMode::Calendar => t("mail.app.title_calendar"),
+            AppMode::Contacts => t("mail.app.title_contacts"),
+        };
+        if title != self.last_title {
+            self.window.set_title(&title);
+            self.last_title = title;
+        }
+    }
+
+    pub(super) fn open_settings(&mut self, page: SettingsPage) {
+        let desktop = vexel_ui::query_wm_theme();
+        self.settings.open_at(page, desktop.as_ref());
+        self.ensure_settings_account();
+        if !self.compose.open {
+            self.focus = FocusTarget::None;
+        }
+        self.dirty = true;
+    }
+
+    /// Applies a value changed in the settings window and writes it to `config.toml`.
+    pub(super) fn apply_setting(&mut self, change: SettingsChange) {
+        match &change {
+            SettingsChange::Theme(None) => {
+                let Some(t) = vexel_ui::query_wm_theme() else {
+                    self.set_status(t("mail.app.status.desktop_unreachable"));
+                    return;
+                };
+                self.theme = t;
+                self.follow_wm_theme = true;
+            }
+            SettingsChange::Theme(Some(id)) => {
+                let Some(t) = load_builtin_theme(id) else {
+                    return;
+                };
+                self.theme = t;
+                self.follow_wm_theme = false;
+            }
+            SettingsChange::Compact(c) => self.compact = *c,
+            SettingsChange::SpellLang(lang) if lang == "off" => self.spell_enabled = false,
+            SettingsChange::SpellLang(lang) => {
+                self.spell_enabled = true;
+                if *lang != self.spell_lang {
+                    // Restarted with the new dictionary on the next check.
+                    self.spell_lang = lang.clone();
+                    self.spell = None;
+                    self.spell_error_shown = false;
+                }
+            }
+            SettingsChange::ReminderMinutes(m) => self.reminder_default = *m,
+            SettingsChange::NotifyNewMail(on) => self.notify_new_mail = *on,
+            SettingsChange::SyncLimit(n) => {
+                self.sync_limit = *n;
+                self.worker.set_sync_limit(*n);
+            }
+        }
+        self.dirty = true;
+        let saved = AppConfig::load_for_update().and_then(|mut cfg| {
+            match change {
+                SettingsChange::Theme(t) => cfg.theme = t,
+                SettingsChange::Compact(c) => {
+                    cfg.density = if c { "compact" } else { "comfortable" }.to_string();
+                }
+                SettingsChange::SpellLang(lang) => cfg.spell_lang = Some(lang),
+                SettingsChange::ReminderMinutes(m) => cfg.reminder_minutes = m,
+                SettingsChange::NotifyNewMail(on) => cfg.notify_new_mail = on,
+                SettingsChange::SyncLimit(n) => cfg.sync_limit = n,
+            }
+            cfg.save_default()
+        });
+        if let Err(err) = saved {
+            self.set_status(tf(
+                "mail.app.status.setting_not_saved",
+                &[("err", &err.to_string())],
+            ));
+        }
+    }
+
+    pub(crate) fn sync_theme_from_wm(&mut self) {
+        if !self.follow_wm_theme {
+            return;
+        }
+        if let Some(t) = vexel_ui::query_wm_theme() {
+            self.theme = t;
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn can_draw_now(&self) -> bool {
+        if !self.configured {
+            return false;
+        }
+        match self.frame_pending_since {
+            None => true,
+            Some(t) => t.elapsed() > Duration::from_millis(250),
+        }
+    }
+
+    pub(crate) fn draw(&mut self, qh: &QueueHandle<Self>) {
+        if !self.configured {
+            return;
+        }
+        let spell_label = self.spell_label();
+        let compose_crypto = if self.compose.open {
+            self.crypto_label_for(&self.compose.account_id)
+        } else {
+            None
+        };
+        let scale = self.scale.factor() as f32;
+        let (phys_w, phys_h) = self.scale.buffer_size(self.width, self.height);
+        let stride = (phys_w * 4) as i32;
+        let byte_len = (phys_w * phys_h * 4) as usize;
+
+        if self.pool.len() < byte_len * 2 {
+            let _ = self.pool.resize(byte_len * 2);
+        }
+
+        let (buffer, shm_canvas) = match self.pool.create_buffer(
+            phys_w as i32,
+            phys_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(error = ?err, "failed to allocate wl_shm buffer");
+                return;
+            }
+        };
+
+        let need_new_canvas = self
+            .canvas
+            .as_ref()
+            .is_none_or(|c| c.width() != phys_w || c.height() != phys_h);
+        if need_new_canvas {
+            self.canvas = Canvas::new(phys_w, phys_h);
+            self.shm_argb.resize(byte_len, 0);
+        }
+
+        if self.mode == AppMode::Calendar && !self.events.is_empty() {
+            if let Some(day) = self.cal_scroll_target.take() {
+                let s = ui_layout_scale(self.scale.factor() as f32);
+                self.cal_scroll = views::agenda_offset_for_day(&self.events, day, s);
+            }
+        }
+        if let Some(ref mut canvas) = self.canvas {
+            let hovered_url = match self.hovered_hit {
+                Some(UiHit::OpenUrl(ref u)) => Some(u.as_str()),
+                _ => None,
+            };
+            let settings_view = SettingsView {
+                accounts: &self.accounts,
+                account_colors: &self.account_colors,
+                focus: self.focus,
+                theme_id: (!self.follow_wm_theme).then_some(self.theme.meta.id.as_str()),
+                compact: self.compact,
+                spell_lang: if self.spell_enabled {
+                    &self.spell_lang
+                } else {
+                    "off"
+                },
+                reminder_minutes: self.reminder_default,
+                notify_new_mail: self.notify_new_mail,
+                sync_limit: self.sync_limit,
+            };
+            let render_in = MailRenderInput {
+                mode: self.mode,
+                theme: &self.theme,
+                accounts: &self.accounts,
+                account_colors: &self.account_colors,
+                account_unread: &self.account_unread,
+                folders: &self.folders,
+                counts: &self.counts,
+                selection: &self.selection,
+                can_load_older: self.older_available,
+                filter: self.filter,
+                messages: &self.messages,
+                selected_id: self.selected_id.as_deref(),
+                selected_message: self.selected_message.as_ref(),
+                multi_selected: &self.multi_selected,
+                undo_label: self.undo.as_ref().map(|u| u.label.as_str()),
+                outbox: &self.outbox,
+                outbox_open: self.outbox_open,
+                spell: self
+                    .spell
+                    .as_ref()
+                    .filter(|s| self.spell_enabled && s.failed.is_none())
+                    .map(|s| &s.cache),
+                spell_label: &spell_label,
+                compose_crypto,
+                conversation: &self.conversation,
+                events: &self.events,
+                selected_event_id: self.selected_event_id.as_deref(),
+                cal_year: self.cal_year,
+                cal_month: self.cal_month,
+                cal_scroll: self.cal_scroll,
+                contacts: &self.contacts,
+                contact_filter: self.contact_filter,
+                selected_contact_id: self.selected_contact_id.as_deref(),
+                armed_delete: self.armed_delete.as_ref(),
+                contacts_scroll: self.contacts_scroll,
+                compact: self.compact,
+                syncing: self.syncing,
+                last_sync: self.last_sync.as_deref(),
+                status_msg: &self.status_msg,
+                hovered_url,
+                list_scroll: self.list_scroll,
+                reader_scroll: self.reader_scroll,
+                focus: self.focus,
+                pointer_pos: self.pointer_pos,
+            };
+            self.renderer.render(
+                canvas,
+                &mut self.text_engine,
+                &render_in,
+                &mut self.search_input,
+                &mut self.quick_reply_input,
+                &mut self.compose,
+                &mut self.account_modal,
+                &self.move_modal,
+                &mut self.folder_modal,
+                &mut self.event_modal,
+                &mut self.contact_modal,
+                &mut self.settings,
+                &settings_view,
+                scale,
+            );
+            if self.mode == AppMode::Calendar {
+                self.cal_scroll = self.cal_scroll.min(self.renderer.list_max_scroll);
+            }
+            canvas.write_wl_shm_argb8888(&mut self.shm_argb);
+            let copy_len = shm_canvas.len().min(self.shm_argb.len());
+            shm_canvas[..copy_len].copy_from_slice(&self.shm_argb[..copy_len]);
+        }
+
+        let surface = self.window.wl_surface();
+        self.scale.apply(surface, self.width, self.height);
+        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surface.frame(qh, surface.clone());
+        if let Err(err) = buffer.attach_to(surface) {
+            warn!(error = ?err, "failed to attach buffer");
+            return;
+        }
+        surface.commit();
+        self.frame_pending_since = Some(Instant::now());
+        self.dirty = false;
+    }
+
+    pub(crate) fn poll_timeout_ms(&self) -> i32 {
+        let mut timeout = self
+            .appearance
+            .max_sleep_ms()
+            .unwrap_or(5_000)
+            .min(REMINDER_CHECK_INTERVAL.as_millis() as i32);
+        if self.compose.open {
+            timeout = timeout.min(COMPOSE_AUTOSAVE_INTERVAL.as_millis() as i32);
+        }
+        if let Some(until) = self.status_until {
+            let rem = until.saturating_duration_since(Instant::now()).as_millis() as i32;
+            timeout = timeout.min(rem.max(16));
+        }
+        if let Some(undo) = &self.undo {
+            let rem = undo
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32;
+            timeout = timeout.min(rem.max(16));
+        }
+        let t1 = self.key_repeater.poll_timeout_ms(timeout);
+        self.nav_repeater.poll_timeout_ms(t1)
+    }
+}
+
+pub(crate) fn parse_local_date(raw: &str) -> Option<NaiveDate> {
+    let raw = raw.trim();
+    // `%Y` would read the "26" of "24.12.26" as the year 26.
+    let short_year = raw.rsplit('.').next().is_some_and(|y| y.len() == 2) && raw.contains('.');
+    let fmt = if short_year {
+        "%d.%m.%y"
+    } else if raw.contains('-') {
+        "%Y-%m-%d"
+    } else {
+        "%d.%m.%Y"
+    };
+    NaiveDate::parse_from_str(raw, fmt).ok()
+}
+
+/// A date and time as the user's language writes it in a text field ("24.12.2026 08:00",
+/// "2026-12-24 08:00"); `parse_local_datetime` reads it back.
+pub(crate) fn datetime_field_text(ndt: NaiveDateTime) -> String {
+    format!(
+        "{} {}",
+        format_date(ndt.year(), ndt.month(), ndt.day()),
+        ndt.format("%H:%M")
+    )
+}
+
+/// "24.12.2026 08:00", "2026-12-24 08:00" or a bare date (midnight).
+pub(crate) fn parse_local_datetime(raw: &str) -> Option<NaiveDateTime> {
+    let raw = raw.trim();
+    for fmt in ["%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M", "%d.%m.%y %H:%M"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(raw, fmt) {
+            return Some(dt);
+        }
+    }
+    ["%d.%m.%Y", "%Y-%m-%d"]
+        .iter()
+        .find_map(|fmt| NaiveDate::parse_from_str(raw, fmt).ok())
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+}
+
+/// Local wall-clock time → UTC, DST-safe. The old fallback treated times that are ambiguous
+/// (autumn: 02:30 exists twice) or skipped (spring: 02:30 doesn't exist) as *UTC*, i.e. one or
+/// two hours off. Ambiguous → the first occurrence; skipped → shifted past the gap.
+pub(crate) fn local_to_utc(ndt: NaiveDateTime) -> chrono::DateTime<Utc> {
+    use chrono::offset::LocalResult;
+    match Local.from_local_datetime(&ndt) {
+        LocalResult::Single(d) => d.with_timezone(&Utc),
+        LocalResult::Ambiguous(first, _) => first.with_timezone(&Utc),
+        LocalResult::None => Local
+            .from_local_datetime(&(ndt + chrono::Duration::hours(1)))
+            .earliest()
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|| chrono::DateTime::from_naive_utc_and_offset(ndt, Utc)),
+    }
+}
+
+pub(super) enum PickerResult {
+    Picked(Vec<String>),
+    Cancelled,
+    Unavailable,
+}
+
+/// Runs zenity or kdialog (whichever exists) and returns the chosen files. Blocks: call it off
+/// the UI thread.
+pub(super) fn run_native_file_picker(title: &str, multiple: bool) -> PickerResult {
+    let zenity_title = format!("--title={title}");
+    let mut zenity = vec!["--file-selection", "--separator=\n", zenity_title.as_str()];
+    let mut kdialog = vec!["--getopenfilename", ".", "--title", title];
+    if multiple {
+        zenity.push("--multiple");
+        kdialog.extend(["--multiple", "--separate-output"]);
+    }
+    let attempts: [(&str, &[&str]); 2] = [("zenity", &zenity), ("kdialog", &kdialog)];
+    for (program, args) in attempts {
+        let out = match Command::new(program)
+            .args(args)
+            .current_dir(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) => out,
+            // Not installed: try the next one.
+            Err(_) => continue,
+        };
+        if !out.status.success() {
+            return PickerResult::Cancelled;
+        }
+        let paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        return if paths.is_empty() {
+            PickerResult::Cancelled
+        } else {
+            PickerResult::Picked(paths)
+        };
+    }
+    PickerResult::Unavailable
+}
+
+/// Whether a connection error is one the wizard explains with "check the server addresses"
+/// (`wizard::explain_error`): then the server fields are opened. Looks at the raw error, not at
+/// the translated explanation.
+pub(crate) fn points_at_server_addresses(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let auth_failed = lower.contains("authenticationfailed")
+        || lower.contains("invalid credentials")
+        || lower.contains("login failed")
+        || lower.contains("authentication failed");
+    !auth_failed
+        && (lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("lookup")
+            || lower.contains("resolve")
+            || lower.contains("name or service not known"))
+}
+
+/// Notification title and body of an event reminder.
+pub(crate) fn reminder_text(ev: &CalendarEvent, now: chrono::DateTime<Utc>) -> (String, String) {
+    let mins = ((ev.start_at - now).num_seconds().max(0) + 59) / 60;
+    let summary = if ev.start_at <= now {
+        tf("mail.app.notify.reminder_now", &[("title", &ev.title)])
+    } else {
+        let mins = usize::try_from(mins.max(1)).unwrap_or(1);
+        tnf("mail.app.notify.reminder_in", mins, &[("title", &ev.title)])
+    };
+    let start = ev.start_at.with_timezone(&Local);
+    let end = ev.end_at.with_timezone(&Local);
+    let mut body = format!(
+        "{}–{}",
+        format_time(start.hour(), start.minute()),
+        format_time(end.hour(), end.minute())
+    );
+    if !ev.location.trim().is_empty() {
+        body.push_str(&format!(" · {}", ev.location.trim()));
+    }
+    if ev.meeting_url.is_some() {
+        body.push_str(" · ");
+        body.push_str(&t("mail.app.notify.online_meeting"));
+    }
+    (summary, body)
+}
+
+pub(super) fn compose_autosave_path() -> PathBuf {
+    AppConfig::default_data_dir().join("compose-autosave.json")
+}
+
+/// Private (0600), atomically replaced snapshot of the open compose window.
+pub(super) fn write_compose_autosave(draft: &OutgoingDraft) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = compose_autosave_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_vec(draft).map_err(std::io::Error::other)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(&json)?;
+    f.sync_all()?;
+    std::fs::rename(tmp, path)
+}
+
+pub(crate) fn read_compose_autosave() -> Option<OutgoingDraft> {
+    let raw = std::fs::read(compose_autosave_path()).ok()?;
+    serde_json::from_slice::<OutgoingDraft>(&raw)
+        .ok()
+        .filter(OutgoingDraft::has_content)
+}
+
+pub(super) fn remove_compose_autosave() {
+    let _ = std::fs::remove_file(compose_autosave_path());
+}
+
+/// Writes the browser preview to a fresh, private (0600) file in `$XDG_RUNTIME_DIR` (a 0700
+/// tmpfs) instead of a fixed name in the world-writable /tmp, where other local users could
+/// read it or pre-create it as a symlink.
+pub(super) fn write_private_preview(html: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("vexel-mail");
+    std::fs::create_dir_all(&dir)?;
+    // Previews are one-shot: remove the earlier ones.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let path = dir.join(format!("preview-{}.html", uuid::Uuid::new_v4().simple()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    f.write_all(html.as_bytes())?;
+    Ok(path)
+}

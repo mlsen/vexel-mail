@@ -3,7 +3,7 @@ use chrono::{DateTime, Datelike, Duration, DurationRound, Local, Utc};
 use crate::error::Result;
 use crate::model::{
     Account, Attachment, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder,
-    FolderRole, MeetingInvite, Message, OutgoingDraft, ProtocolKind,
+    FolderRole, MeetingInvite, Message, ProtocolKind,
 };
 use crate::store::MailStore;
 
@@ -22,35 +22,6 @@ pub fn sync_limit_for_role(role: FolderRole, max_per_folder: usize) -> usize {
         FolderRole::Custom => (max_per_folder / 2).clamp(10, 25),
         FolderRole::Spam => 15,
     }
-}
-
-/// Core protocol-agnostic mail backend trait.
-///
-/// Milestone 2 implements `ImapBackend` (IMAP + SMTP),
-/// Milestone 3 implements `GraphBackend` (Microsoft 365 Graph API + OAuth2 PKCE),
-/// Milestone 5 adds `EwsBackend` (On-Premises Exchange).
-pub trait MailBackend: Send + Sync {
-    fn account_id(&self) -> &str;
-    fn protocol(&self) -> ProtocolKind;
-    fn sync_folders(&self) -> Result<Vec<Folder>>;
-    fn sync_messages(&self, folder_id: &str) -> Result<SyncSummary>;
-    fn send_message(&self, draft: &OutgoingDraft) -> Result<String>;
-    fn set_read(&self, remote_uid: &str, read: bool) -> Result<()>;
-    fn set_flagged(&self, remote_uid: &str, flagged: bool) -> Result<()>;
-    fn archive(&self, remote_uid: &str) -> Result<()>;
-    fn delete(&self, remote_uid: &str) -> Result<()>;
-}
-
-/// Future extension point for Calendar sync (M365 Graph Calendar / CalDAV / EWS).
-pub trait CalendarBackend: Send + Sync {
-    fn account_id(&self) -> &str;
-    fn sync_events(&self) -> Result<usize>;
-}
-
-/// Future extension point for Contacts / Autocomplete (M365 Graph People / CardDAV / EWS).
-pub trait ContactsBackend: Send + Sync {
-    fn account_id(&self) -> &str;
-    fn search_contacts(&self, query: &str) -> Result<Vec<(String, String)>>;
 }
 
 /// Seeds realistic multi-account demo data when the SQLite cache is empty so first-run UX
