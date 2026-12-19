@@ -646,6 +646,10 @@ struct MailApp {
     messages: Vec<(Message, usize)>,
     /// Rows the mail list loads from the cache; "Ältere laden" raises it.
     list_limit: usize,
+    /// Server folders where "Ältere Nachrichten laden" found nothing more (this session).
+    older_exhausted: HashSet<String>,
+    /// Whether the list footer still offers "Ältere Nachrichten laden".
+    older_available: bool,
     selected_id: Option<String>,
     selected_message: Option<Message>,
     /// List index of the selection when it was last seen in `messages`; used to pick the
@@ -784,6 +788,7 @@ impl MailApp {
             self.messages
                 .retain(|(m, _)| !hidden.contains(m.id.as_str()));
         }
+        self.update_older_available();
         if !self.multi_selected.is_empty() {
             let listed: HashSet<&str> = self.messages.iter().map(|(m, _)| m.id.as_str()).collect();
             self.multi_selected
@@ -1386,6 +1391,11 @@ impl MailApp {
                 WorkerEvent::StoreChanged => {
                     self.reload_from_store();
                 }
+                WorkerEvent::OlderExhausted(folder_ids) => {
+                    self.older_exhausted.extend(folder_ids);
+                    self.update_older_available();
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -1606,10 +1616,9 @@ impl MailApp {
 
     /// Shows more cached mails and fetches older ones from the servers of the folders the
     /// current view lists.
-    fn load_older_mail(&mut self) {
-        self.list_limit += 100;
-        let folder_ids: Vec<String> = self
-            .store
+    /// The open view's folders that can fetch older mail from a server.
+    fn server_folder_ids_for_selection(&self) -> Vec<String> {
+        self.store
             .folders_for_selection(&self.selection)
             .unwrap_or_default()
             .into_iter()
@@ -1620,7 +1629,22 @@ impl MailApp {
                 })
             })
             .map(|f| f.id)
-            .collect();
+            .collect()
+    }
+
+    /// More mail behind the list: cached beyond the current limit, or on a server that hasn't
+    /// said "nothing older" yet.
+    fn update_older_available(&mut self) {
+        self.older_available = self.messages.len() >= self.list_limit
+            || self
+                .server_folder_ids_for_selection()
+                .iter()
+                .any(|id| !self.older_exhausted.contains(id));
+    }
+
+    fn load_older_mail(&mut self) {
+        self.list_limit += 100;
+        let folder_ids = self.server_folder_ids_for_selection();
         self.reload_from_store();
         if folder_ids.is_empty() {
             self.set_status("Kein Server-Ordner für diese Ansicht");
@@ -3753,6 +3777,7 @@ impl MailApp {
                 folders: &self.folders,
                 counts: &self.counts,
                 selection: &self.selection,
+                can_load_older: self.older_available,
                 filter: self.filter,
                 messages: &self.messages,
                 selected_id: self.selected_id.as_deref(),
@@ -5018,6 +5043,8 @@ fn main() {
         filter: ListFilter::All,
         messages: Vec::new(),
         list_limit: DEFAULT_LIST_LIMIT,
+        older_exhausted: HashSet::new(),
+        older_available: true,
         selected_id: None,
         selected_message: None,
         selected_idx: 0,

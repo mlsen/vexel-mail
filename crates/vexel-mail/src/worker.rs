@@ -160,6 +160,8 @@ pub enum WorkerEvent {
     AccountRemoved(String),
     Error(String),
     StoreChanged,
+    /// "Ältere Nachrichten laden" found nothing more in these folders on the server.
+    OlderExhausted(Vec<String>),
 }
 
 /// One mail to move on the server; the local cache already shows it in the target folder.
@@ -615,8 +617,9 @@ fn run_worker_loop(
                     "Lade ältere Nachrichten...".into(),
                 ));
                 let mut total = 0usize;
-                for folder_id in folder_ids {
-                    let Ok(Some(folder)) = store.folder_by_id(&folder_id) else {
+                let mut failed = false;
+                for folder_id in &folder_ids {
+                    let Ok(Some(folder)) = store.folder_by_id(folder_id) else {
                         continue;
                     };
                     let Some(acc) = accounts.iter().find(|a| a.id == folder.account_id).cloned()
@@ -638,9 +641,13 @@ fn run_worker_loop(
                     match res {
                         Ok(s) => total += s.fetched,
                         Err(err) => {
+                            failed = true;
                             emit(WorkerEvent::Error(format!("{}: {err}", folder.name)));
                         }
                     }
+                }
+                if total == 0 && !failed {
+                    emit(WorkerEvent::OlderExhausted(folder_ids));
                 }
                 // `fetched: 0`: old mail must not trigger a "new mail" notification.
                 emit(WorkerEvent::SyncFinished {

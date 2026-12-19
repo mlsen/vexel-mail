@@ -1139,6 +1139,8 @@ pub struct MailRenderInput<'a> {
     pub folders: &'a [Folder],
     pub counts: &'a MailboxCounts,
     pub selection: &'a FolderSelection,
+    /// Offer "Ältere Nachrichten laden" below the list.
+    pub can_load_older: bool,
     pub filter: ListFilter,
     pub messages: &'a [(Message, usize)],
     pub selected_id: Option<&'a str>,
@@ -1918,7 +1920,7 @@ impl MailRenderer {
             let searching = !search_input.text().trim().is_empty();
             let footer = if searching {
                 Some(("Auf dem Server suchen  ↵", UiHit::SearchServer))
-            } else if *input.selection != FolderSelection::UnifiedFlagged {
+            } else if *input.selection != FolderSelection::UnifiedFlagged && input.can_load_older {
                 Some(("Ältere Nachrichten laden", UiHit::LoadOlder))
             } else {
                 None
@@ -1935,9 +1937,18 @@ impl MailRenderer {
             let scroll = input.list_scroll.clamp(0.0, self.list_max_scroll);
 
             if input.messages.is_empty() {
+                let empty_lbl = if searching {
+                    "Keine Treffer"
+                } else {
+                    match input.filter {
+                        ListFilter::Unread => "Keine ungelesenen Nachrichten",
+                        ListFilter::Flagged => "Keine markierten Nachrichten",
+                        ListFilter::All => "Keine Nachrichten in diesem Ordner",
+                    }
+                };
                 text.draw_text(
                     canvas,
-                    "Keine Nachrichten gefunden",
+                    empty_lbl,
                     list_x as i32,
                     (cards_y + 32.0 * s) as i32,
                     list_w as i32,
@@ -2243,7 +2254,10 @@ impl MailRenderer {
                 fx += pw + 4.0 * s;
             }
 
-            let count_lbl = format!("{} Mails", input.messages.len());
+            let count_lbl = match input.messages.len() {
+                1 => "1 Mail".to_string(),
+                n => format!("{n} Mails"),
+            };
             let count_style = TextStyle {
                 font_family: mono_font,
                 monospace: true,
@@ -6274,6 +6288,7 @@ mod tests {
             folders: &folders,
             counts: &counts,
             selection: &selection,
+            can_load_older: true,
             filter: ListFilter::All,
             messages: &messages,
             selected_id: Some(&messages[0].0.id),
