@@ -44,6 +44,7 @@ pub enum FocusTarget {
     AccountManageName,
     AccountManageSignature,
     AccountManageReplyTo,
+    AccountManageCrypto,
     AccountManageSigHtml,
     AccountManageCalDav,
     AccountManageCardDav,
@@ -80,6 +81,11 @@ pub enum ComposeFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiHit {
+    /// Compose: sign / encrypt this mail (OpenPGP or S/MIME of the account).
+    ComposeToggleSign,
+    ComposeToggleEncrypt,
+    /// Reader: decrypt / unpack the open mail.
+    OpenEncrypted,
     /// Spell checking in compose on/off.
     SpellToggle,
     /// Replace the misspelled word at the caret with this suggestion.
@@ -171,6 +177,7 @@ pub enum UiHit {
     AccountManageFieldName,
     AccountManageFieldSignature,
     AccountManageFieldReplyTo,
+    AccountManageFieldCrypto,
     /// Pick an image and put it into the text (`![name](path)`, embedded when sent).
     ComposeInsertImage,
     AccountManageFieldSigHtml,
@@ -258,6 +265,7 @@ pub struct AccountModalState {
     pub manage_reply_to: TextInput,
     pub manage_caldav: TextInput,
     pub manage_sig_html: TextInput,
+    pub manage_crypto: TextInput,
     pub manage_carddav: TextInput,
     /// Out-of-office sub-dialog of the selected Microsoft 365 account.
     pub auto_reply: AutoReplyModalState,
@@ -290,6 +298,8 @@ impl AccountModalState {
         manage_caldav.focused = false;
         let mut manage_sig_html = TextInput::new();
         manage_sig_html.focused = false;
+        let mut manage_crypto = TextInput::new();
+        manage_crypto.focused = false;
         let mut manage_carddav = TextInput::new();
         manage_carddav.focused = false;
         Self {
@@ -310,6 +320,7 @@ impl AccountModalState {
             manage_caldav,
             manage_carddav,
             manage_sig_html,
+            manage_crypto,
             auto_reply: AutoReplyModalState::new(),
             error_msg: None,
         }
@@ -825,6 +836,9 @@ pub struct ComposeState {
     pub in_reply_to: Option<String>,
     /// The saved draft being continued (replaced on save, deleted on send).
     pub draft_id: Option<String>,
+    /// Sign / encrypt when sending (only offered if the account has OpenPGP/S/MIME).
+    pub sign: bool,
+    pub encrypt: bool,
 }
 
 impl ComposeState {
@@ -854,6 +868,8 @@ impl ComposeState {
             attach_path_open: false,
             attach_path_input,
             in_reply_to: None,
+            sign: false,
+            encrypt: false,
             draft_id: None,
         }
     }
@@ -878,6 +894,8 @@ impl ComposeState {
         self.attach_path_input.clear();
         self.in_reply_to = None;
         self.draft_id = None;
+        self.sign = false;
+        self.encrypt = false;
         if let Some(sig) = signature.map(str::trim).filter(|s| !s.is_empty()) {
             let expanded = sig.replace("\\n", "\n");
             self.body.insert_str(&format!("\n\n-- \n{expanded}"));
@@ -904,6 +922,8 @@ impl ComposeState {
         self.attachments = draft.attachments.clone();
         self.in_reply_to = draft.in_reply_to.clone();
         self.draft_id = draft.draft_id.clone();
+        self.sign = draft.sign;
+        self.encrypt = draft.encrypt;
     }
 
     pub fn open_reply(
@@ -1092,6 +1112,8 @@ pub struct MailRenderInput<'a> {
     /// Mails waiting to be sent (no connection); the dialog lists them when `outbox_open`.
     pub outbox: &'a [OutboxItem],
     pub outbox_open: bool,
+    /// "OpenPGP" / "S/MIME" when the compose account can sign/encrypt.
+    pub compose_crypto: Option<&'a str>,
     /// Spell check results for the compose body (`None`: checking off).
     pub spell: Option<&'a crate::spell::SpellCache>,
     /// Label of the compose "ABC" toggle (language or state).
@@ -2367,6 +2389,9 @@ impl MailRenderer {
                     if external_images > 0 {
                         cur_y += 30.0 * s + 10.0 * s;
                     }
+                    if msg.crypto.is_some() {
+                        cur_y += 30.0 * s + 10.0 * s;
+                    }
                     let block_count = parsed_blocks.len();
                     let mut quote_depths: Vec<Option<u8>> = Vec::with_capacity(block_count);
                     for b in &parsed_blocks {
@@ -2567,6 +2592,95 @@ impl MailRenderer {
                         }
                     }
                     banner_y += card_h + 12.0 * s;
+                }
+
+                // OpenPGP / S/MIME status (and "Entschlüsseln" for wrapped content)
+                if let Some(crypto) = &msg.crypto {
+                    let bh = 30.0 * s;
+                    if banner_y + bh > content_y0 && banner_y < clip_bottom {
+                        let col = if crypto.is_warning() {
+                            c_err
+                        } else if crypto.signature.as_ref().is_some_and(|sig| {
+                            sig.status == vexel_mail_core::model::SignatureStatus::Valid
+                        }) || crypto.encrypted && !crypto.wrapped
+                        {
+                            c_ok
+                        } else {
+                            c_info
+                        };
+                        canvas.fill_rounded_rect(
+                            rx,
+                            banner_y,
+                            body_max_w as f32,
+                            bh,
+                            5.0 * s,
+                            col.with_alpha(22),
+                        );
+                        canvas.stroke_rounded_rect(
+                            rx,
+                            banner_y,
+                            body_max_w as f32,
+                            bh,
+                            5.0 * s,
+                            1.0,
+                            col.with_alpha(70),
+                        );
+                        let btn_w = if crypto.wrapped { 112.0 * s } else { 0.0 };
+                        let label = if crypto.wrapped {
+                            if crypto.encrypted {
+                                format!("🔒 Verschlüsselte Nachricht ({})", crypto.kind.label())
+                            } else {
+                                format!(
+                                    "Signierte Nachricht ({}), Inhalt eingepackt",
+                                    crypto.kind.label()
+                                )
+                            }
+                        } else {
+                            crypto.summary_de(&msg.sender_email)
+                        };
+                        text.draw_text_ellipsized(
+                            canvas,
+                            &label,
+                            (rx + 10.0 * s) as i32,
+                            banner_y as i32,
+                            (body_max_w as f32 - btn_w - 20.0 * s).max(60.0) as i32,
+                            bh as i32,
+                            TextStyle {
+                                font_family: ui_font,
+                                size: 11.0 * s,
+                                color: col,
+                                ..TextStyle::default()
+                            },
+                        );
+                        if crypto.wrapped {
+                            let br = UiRect::new(
+                                rx + body_max_w as f32 - btn_w - 6.0 * s,
+                                banner_y + 4.0 * s,
+                                btn_w,
+                                22.0 * s,
+                            );
+                            draw_subtle_button(
+                                canvas,
+                                text,
+                                br,
+                                if crypto.encrypted {
+                                    "Entschlüsseln"
+                                } else {
+                                    "Inhalt öffnen"
+                                },
+                                br.contains(mx, my),
+                                c_bg,
+                                col.with_alpha(36),
+                                c_border_soft,
+                                col,
+                                ui_font,
+                                10.4 * s,
+                                s,
+                            );
+                            self.hits.push((br, UiHit::OpenEncrypted));
+                        }
+                    }
+                    banner_y += bh + 10.0 * s;
                 }
 
                 // Blocked External Images Privacy Banner
@@ -4406,6 +4520,55 @@ impl MailRenderer {
             );
             self.hits.push((disc_r, UiHit::ComposeDiscard));
             self.hits.push((send_r, UiHit::ComposeSend));
+            if let Some(kind) = input.compose_crypto {
+                let mut tx = mx0 + 12.0 * s;
+                for (label, on, hit) in [
+                    ("🔏 Signieren", compose.sign, UiHit::ComposeToggleSign),
+                    (
+                        "🔒 Verschlüsseln",
+                        compose.encrypt,
+                        UiHit::ComposeToggleEncrypt,
+                    ),
+                ] {
+                    let w = 104.0 * s;
+                    if tx + w > disc_r.x - 8.0 * s {
+                        break;
+                    }
+                    let r = UiRect::new(tx, b_y, w, 26.0 * s);
+                    draw_subtle_button(
+                        canvas,
+                        text,
+                        r,
+                        label,
+                        r.contains(mx, my),
+                        if on { c_accent_soft } else { c_bg },
+                        c_hover,
+                        if on { c_accent } else { c_border_soft },
+                        if on { c_accent } else { c_text_sec },
+                        ui_font,
+                        11.0 * s,
+                        s,
+                    );
+                    self.hits.push((r, hit));
+                    tx += w + 6.0 * s;
+                }
+                if compose.sign || compose.encrypt {
+                    text.draw_text_ellipsized(
+                        canvas,
+                        kind,
+                        tx as i32,
+                        b_y as i32,
+                        (disc_r.x - 8.0 * s - tx).max(0.0) as i32,
+                        (26.0 * s) as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 10.4 * s,
+                            color: c_text_muted,
+                            ..TextStyle::default()
+                        },
+                    );
+                }
+            }
 
             // Contact Autocomplete Popover (drawn LAST inside Compose so it floats over fields!)
             let ac_target = match input.focus {
@@ -4545,7 +4708,7 @@ impl MailRenderer {
                         Some(ProtocolKind::Exchange365) => 33.0,
                         _ => 0.0,
                     };
-                    (414.0 + extra) * s
+                    (447.0 + extra) * s
                         + (input.accounts.len().clamp(4, MAX_MANAGED_ACCOUNTS_SHOWN) - 4) as f32
                             * 34.0
                             * s
@@ -4997,6 +5160,7 @@ impl MailRenderer {
                         &mut account_modal.manage_signature,
                         &mut account_modal.manage_sig_html,
                         &mut account_modal.manage_reply_to,
+                        &mut account_modal.manage_crypto,
                         &mut account_modal.manage_caldav,
                         &mut account_modal.manage_carddav,
                         input.focus,
@@ -6031,6 +6195,7 @@ mod tests {
             outbox_open: false,
             spell: None,
             spell_label: "ABC",
+            compose_crypto: None,
             conversation: &[],
             events: &events,
             selected_event_id: events.first().map(|e| e.id.as_str()),

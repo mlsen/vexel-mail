@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod config;
+pub mod crypto;
 pub mod dav;
 pub mod error;
 pub mod graph_auth;

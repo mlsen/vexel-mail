@@ -50,6 +50,10 @@ pub struct AccountConfig {
     /// `https://cloud.example.de/remote.php/dav/`; same login as IMAP.
     #[serde(default)]
     pub caldav_url: Option<String>,
+    /// OpenPGP / S/MIME for this account: `pgp` or `smime`, optionally `:<key id>` (default:
+    /// the account address). Keys/certificates come from GnuPG (`gpg` / `gpgsm`).
+    #[serde(default)]
+    pub crypto: Option<String>,
     /// HTML signature file (images next to it or with absolute paths are embedded).
     #[serde(default)]
     pub signature_html_file: Option<String>,
@@ -98,6 +102,7 @@ impl AccountConfig {
             reply_to: None,
             caldav_url: None,
             signature_html_file: None,
+            crypto: None,
             carddav_url: None,
         }
     }
@@ -134,6 +139,7 @@ impl AccountConfig {
             reply_to: None,
             caldav_url: None,
             signature_html_file: None,
+            crypto: None,
             carddav_url: None,
         }
     }

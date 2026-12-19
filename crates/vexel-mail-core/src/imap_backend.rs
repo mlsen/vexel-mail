@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use imap::extensions::idle::WaitOutcome;
 use imap::types::{Flag, NameAttribute};
-use lettre::message::header::ContentType;
+use lettre::message::header::{ContentDisposition, ContentTransferEncoding, ContentType};
 use lettre::message::{Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message as LettreMessage, SmtpTransport, Transport};
@@ -20,6 +20,7 @@ use crate::backend::{sync_limit_for_role, SyncSummary};
 use crate::config::{AccountConfig, TlsMode};
 use crate::error::{CoreError, Result};
 use crate::mime::{parse_rfc822, sanitize_filename};
+use crate::model::CryptoKind;
 use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, ProtocolKind};
 use crate::outgoing_html::{build_outgoing_body, OutgoingBody};
 use crate::secrets::CredentialStore;
@@ -371,6 +372,9 @@ impl ImapBackend {
                 // BODY.PEEK[] leaves \Seen untouched, so these flags reflect the server state.
                 let (unread, flagged) = parse_imap_flags(fetch.flags());
                 let parsed = parse_rfc822(raw_body);
+                // Signatures are checked once, here (no secret key needed); encrypted mails
+                // are only marked and opened on request.
+                let crypto = crate::crypto::analyze_incoming(raw_body);
                 let msg_id = format!("{}:{}:{}", self.cfg.id, folder.id, uid);
 
                 let mut saved_attachments = Vec::new();
@@ -426,6 +430,7 @@ impl ImapBackend {
                     attachments: saved_attachments,
                     invite: parsed.invite,
                     reply_to: parsed.reply_to,
+                    crypto,
                 };
                 store.upsert_message(&msg)?;
                 if let Some((mid, refs)) = thread_ids {
@@ -731,157 +736,13 @@ impl ImapBackend {
         res
     }
 
-    /// Builds the RFC 5322 message for `draft` (From, Message-ID, threading headers, text or
-    /// Markdown→HTML alternative, attachments).
     fn build_message(
         &self,
         draft: &OutgoingDraft,
         thread: Option<(&str, &str)>,
         for_draft: bool,
     ) -> Result<LettreMessage> {
-        let from_addr = self
-            .cfg
-            .email
-            .trim()
-            .parse()
-            .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
-        // Mailbox::new quotes/encodes the display name, so names with `,`, `"` or umlauts work.
-        let display = self.cfg.name.trim();
-        let from_mb = Mailbox::new(
-            (!display.is_empty()).then(|| display.to_string()),
-            from_addr,
-        );
-
-        let domain = self
-            .cfg
-            .email
-            .split('@')
-            .nth(1)
-            .filter(|d| d.contains('.'))
-            .unwrap_or("localhost.localdomain");
-        let msg_id = format!("<{}@{domain}>", Uuid::new_v4());
-
-        let mut builder = LettreMessage::builder()
-            .from(from_mb)
-            .message_id(Some(msg_id))
-            .user_agent("VEXEL Mail/0.1".into())
-            .subject(draft.subject.trim());
-        if let Some((parent_id, parent_refs)) = thread {
-            let mut refs: Vec<String> = parent_refs
-                .split_whitespace()
-                .map(|r| format!("<{r}>"))
-                .collect();
-            // Keep the header bounded on very long threads (first + most recent ids).
-            if refs.len() > 20 {
-                refs.drain(1..refs.len() - 19);
-            }
-            refs.push(format!("<{parent_id}>"));
-            builder = builder
-                .in_reply_to(format!("<{parent_id}>"))
-                .references(refs.join(" "));
-        }
-
-        if draft.to.is_empty() && !for_draft {
-            return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
-        }
-        let mut any_rcpt = false;
-        for (kind, list) in [
-            ("Empfänger", &draft.to),
-            ("CC", &draft.cc),
-            ("BCC", &draft.bcc),
-        ] {
-            for rcpt in list {
-                let mb: Mailbox = match rcpt.parse() {
-                    Ok(mb) => mb,
-                    // A draft may hold a half-typed address; it is not sent anywhere.
-                    Err(_) if for_draft => continue,
-                    Err(e) => {
-                        return Err(CoreError::Backend(format!(
-                            "Ungültige {kind}-Adresse '{rcpt}': {e}"
-                        )))
-                    }
-                };
-                any_rcpt = true;
-                builder = match kind {
-                    "CC" => builder.cc(mb),
-                    "BCC" => builder.bcc(mb),
-                    _ => builder.to(mb),
-                };
-            }
-        }
-        if let Some(rt) = draft
-            .reply_to
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-        {
-            let mb: Mailbox = rt.parse().map_err(|e| {
-                CoreError::Backend(format!("Ungültige Antwort-an-Adresse '{rt}': {e}"))
-            })?;
-            builder = builder.reply_to(mb);
-        }
-        if for_draft {
-            // A saved draft must still show its BCC list when it is reopened.
-            builder = builder.keep_bcc();
-        }
-        if !any_rcpt {
-            // lettre derives the SMTP envelope from the recipients and refuses an empty one;
-            // a draft without recipients gets an explicit (never used) envelope instead.
-            let me: lettre::Address = self
-                .cfg
-                .email
-                .trim()
-                .parse()
-                .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
-            let env = lettre::address::Envelope::new(Some(me.clone()), vec![me])
-                .map_err(|e| CoreError::Backend(format!("Envelope: {e}")))?;
-            builder = builder.envelope(env);
-        }
-
-        let body = build_outgoing_body(draft, for_draft)?;
-        let alternative = body_alternative(&body);
-        let email = if draft.attachments.is_empty() {
-            match alternative {
-                Some(alt) => builder.multipart(alt).map_err(|e| {
-                    CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
-                })?,
-                None => builder
-                    .header(ContentType::TEXT_PLAIN)
-                    .body(body.plain.clone())
-                    .map_err(|e| {
-                        CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}"))
-                    })?,
-            }
-        } else {
-            let mut mixed = match alternative {
-                Some(alt) => MultiPart::mixed().multipart(alt),
-                None => MultiPart::mixed().singlepart(SinglePart::plain(body.plain.clone())),
-            };
-            for path_str in &draft.attachments {
-                let p = Path::new(path_str);
-                let data = fs::read(p).map_err(|e| {
-                    CoreError::Backend(format!(
-                        "Anhang '{path_str}' konnte nicht gelesen werden: {e}"
-                    ))
-                })?;
-                let fname = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(sanitize_filename)
-                    .unwrap_or_else(|| "anhang.bin".into());
-                let ct_str = guess_mime_from_filename(&fname);
-                let ct = ContentType::parse(ct_str)
-                    .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
-                mixed = mixed.singlepart(LettreAttachment::new(fname).body(data, ct));
-            }
-            builder.multipart(mixed).map_err(|e| {
-                CoreError::Backend(format!(
-                    "E-Mail mit Anhang konnte nicht erstellt werden: {e}"
-                ))
-            })?
-        };
-
-        Ok(email)
+        build_mime_message(&self.cfg, draft, thread, for_draft)
     }
 
     /// Stores `draft` in the server's Drafts folder (`IMAP APPEND` with `\\Draft`), so it can
@@ -1113,6 +974,285 @@ fn imap_quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Builds the RFC 5322 message for `draft` (From, Message-ID, threading headers, text or
+/// Markdown→HTML alternative, attachments), signed/encrypted if the draft asks for it.
+pub(crate) fn build_mime_message(
+    cfg: &AccountConfig,
+    draft: &OutgoingDraft,
+    thread: Option<(&str, &str)>,
+    for_draft: bool,
+) -> Result<LettreMessage> {
+    let from_addr = cfg
+        .email
+        .trim()
+        .parse()
+        .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
+    // Mailbox::new quotes/encodes the display name, so names with `,`, `"` or umlauts work.
+    let display = cfg.name.trim();
+    let from_mb = Mailbox::new(
+        (!display.is_empty()).then(|| display.to_string()),
+        from_addr,
+    );
+
+    let domain = cfg
+        .email
+        .split('@')
+        .nth(1)
+        .filter(|d| d.contains('.'))
+        .unwrap_or("localhost.localdomain");
+    let msg_id = format!("<{}@{domain}>", Uuid::new_v4());
+
+    let mut builder = LettreMessage::builder()
+        .from(from_mb)
+        .message_id(Some(msg_id))
+        .user_agent("VEXEL Mail/0.1".into())
+        .subject(draft.subject.trim());
+    if let Some((parent_id, parent_refs)) = thread {
+        let mut refs: Vec<String> = parent_refs
+            .split_whitespace()
+            .map(|r| format!("<{r}>"))
+            .collect();
+        // Keep the header bounded on very long threads (first + most recent ids).
+        if refs.len() > 20 {
+            refs.drain(1..refs.len() - 19);
+        }
+        refs.push(format!("<{parent_id}>"));
+        builder = builder
+            .in_reply_to(format!("<{parent_id}>"))
+            .references(refs.join(" "));
+    }
+
+    if draft.to.is_empty() && !for_draft {
+        return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
+    }
+    let mut any_rcpt = false;
+    for (kind, list) in [
+        ("Empfänger", &draft.to),
+        ("CC", &draft.cc),
+        ("BCC", &draft.bcc),
+    ] {
+        for rcpt in list {
+            let mb: Mailbox = match rcpt.parse() {
+                Ok(mb) => mb,
+                // A draft may hold a half-typed address; it is not sent anywhere.
+                Err(_) if for_draft => continue,
+                Err(e) => {
+                    return Err(CoreError::Backend(format!(
+                        "Ungültige {kind}-Adresse '{rcpt}': {e}"
+                    )))
+                }
+            };
+            any_rcpt = true;
+            builder = match kind {
+                "CC" => builder.cc(mb),
+                "BCC" => builder.bcc(mb),
+                _ => builder.to(mb),
+            };
+        }
+    }
+    if let Some(rt) = draft
+        .reply_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        let mb: Mailbox = rt
+            .parse()
+            .map_err(|e| CoreError::Backend(format!("Ungültige Antwort-an-Adresse '{rt}': {e}")))?;
+        builder = builder.reply_to(mb);
+    }
+    if for_draft {
+        // A saved draft must still show its BCC list when it is reopened.
+        builder = builder.keep_bcc();
+    }
+    if !any_rcpt {
+        // lettre derives the SMTP envelope from the recipients and refuses an empty one;
+        // a draft without recipients gets an explicit (never used) envelope instead.
+        let me: lettre::Address = cfg
+            .email
+            .trim()
+            .parse()
+            .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
+        let env = lettre::address::Envelope::new(Some(me.clone()), vec![me])
+            .map_err(|e| CoreError::Backend(format!("Envelope: {e}")))?;
+        builder = builder.envelope(env);
+    }
+
+    let body = build_outgoing_body(draft, for_draft)?;
+    let alternative = body_alternative(&body);
+    let content = if draft.attachments.is_empty() {
+        match alternative {
+            Some(alt) => Content::Multi(alt),
+            None => Content::Single(SinglePart::plain(body.plain.clone())),
+        }
+    } else {
+        let mut mixed = match alternative {
+            Some(alt) => MultiPart::mixed().multipart(alt),
+            None => MultiPart::mixed().singlepart(SinglePart::plain(body.plain.clone())),
+        };
+        for path_str in &draft.attachments {
+            let p = Path::new(path_str);
+            let data = fs::read(p).map_err(|e| {
+                CoreError::Backend(format!(
+                    "Anhang '{path_str}' konnte nicht gelesen werden: {e}"
+                ))
+            })?;
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(sanitize_filename)
+                .unwrap_or_else(|| "anhang.bin".into());
+            let ct_str = guess_mime_from_filename(&fname);
+            let ct = ContentType::parse(ct_str)
+                .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
+            mixed = mixed.singlepart(LettreAttachment::new(fname).body(data, ct));
+        }
+        Content::Multi(mixed)
+    };
+    // Saved drafts stay plain: they are re-opened and edited, and sent protected later.
+    let content = if !for_draft && (draft.sign || draft.encrypt) {
+        protect_content(cfg, draft, content)?
+    } else {
+        content
+    };
+    let email = match content {
+        Content::Single(part) => builder.singlepart(part),
+        Content::Multi(mp) => builder.multipart(mp),
+    }
+    .map_err(|e| CoreError::Backend(format!("E-Mail konnte nicht erstellt werden: {e}")))?;
+
+    Ok(email)
+}
+
+/// The body of an outgoing mail: one part or a multipart tree.
+enum Content {
+    Single(SinglePart),
+    Multi(MultiPart),
+}
+
+impl Content {
+    /// Exactly the bytes lettre writes for this entity (headers + body, CRLF).
+    fn formatted(&self) -> Vec<u8> {
+        match self {
+            Content::Single(p) => p.formatted(),
+            Content::Multi(m) => m.formatted(),
+        }
+    }
+}
+
+/// Wraps `content` in PGP/MIME (RFC 3156) or S/MIME (RFC 8551) signing/encryption.
+fn protect_content(
+    cfg: &AccountConfig,
+    draft: &OutgoingDraft,
+    content: Content,
+) -> Result<Content> {
+    let Some((kind, key)) = crate::crypto::account_crypto(cfg) else {
+        return Err(CoreError::Backend(
+            "Für dieses Konto ist kein OpenPGP/S/MIME eingerichtet (Konten → Verwalten)".into(),
+        ));
+    };
+    let ct = |v: &str| ContentType::parse(v).map_err(|e| CoreError::Backend(e.to_string()));
+    let addr = |s: &String| -> String {
+        s.parse::<Mailbox>()
+            .map(|m| m.email.to_string())
+            .unwrap_or_else(|_| s.trim().to_string())
+    };
+    let visible: Vec<String> = draft.to.iter().chain(&draft.cc).map(addr).collect();
+    let hidden: Vec<String> = draft.bcc.iter().map(addr).collect();
+    let signed = |content: Content| -> Result<MultiPart> {
+        // lettre writes the part, then the boundary line: the CRLF the part ends with belongs
+        // to the delimiter (RFC 2046), so it is not part of the signed content.
+        let mut entity = content.formatted();
+        if entity.ends_with(b"\r\n") {
+            entity.truncate(entity.len() - 2);
+        }
+        let sig = crate::crypto::sign_detached(kind, &key, &entity)?;
+        let (protocol, micalg, sig_part) = match kind {
+            CryptoKind::Pgp => (
+                "application/pgp-signature",
+                "pgp-sha256",
+                SinglePart::builder()
+                    .header(ct("application/pgp-signature; name=\"signature.asc\"")?)
+                    .header(ContentDisposition::attachment("signature.asc"))
+                    .header(ContentTransferEncoding::SevenBit)
+                    .body(
+                        String::from_utf8_lossy(&sig)
+                            .replace("\r\n", "\n")
+                            .replace('\n', "\r\n"),
+                    ),
+            ),
+            CryptoKind::Smime => (
+                "application/pkcs7-signature",
+                "sha-256",
+                SinglePart::builder()
+                    .header(ct("application/pkcs7-signature; name=\"smime.p7s\"")?)
+                    .header(ContentDisposition::attachment("smime.p7s"))
+                    .header(ContentTransferEncoding::Base64)
+                    .body(sig),
+            ),
+        };
+        let mp = MultiPart::signed(protocol.into(), micalg.into());
+        let mp = match content {
+            Content::Single(p) => mp.singlepart(p),
+            Content::Multi(m) => mp.multipart(m),
+        };
+        Ok(mp.singlepart(sig_part))
+    };
+    if !draft.encrypt {
+        return Ok(Content::Multi(signed(content)?));
+    }
+    match kind {
+        CryptoKind::Pgp => {
+            let armored = crate::crypto::encrypt(
+                kind,
+                &content.formatted(),
+                &visible,
+                &hidden,
+                &key,
+                draft.sign.then_some(key.as_str()),
+            )?;
+            Ok(Content::Multi(
+                MultiPart::encrypted("application/pgp-encrypted".into())
+                    .singlepart(
+                        SinglePart::builder()
+                            .header(ct("application/pgp-encrypted")?)
+                            .header(ContentTransferEncoding::SevenBit)
+                            .body(String::from("Version: 1\r\n")),
+                    )
+                    .singlepart(
+                        SinglePart::builder()
+                            .header(ct("application/octet-stream; name=\"encrypted.asc\"")?)
+                            .header(ContentDisposition::inline_with_name("encrypted.asc"))
+                            .header(ContentTransferEncoding::SevenBit)
+                            .body(
+                                String::from_utf8_lossy(&armored)
+                                    .replace("\r\n", "\n")
+                                    .replace('\n', "\r\n"),
+                            ),
+                    ),
+            ))
+        }
+        CryptoKind::Smime => {
+            // Sign first, then encrypt the signed entity (RFC 8551 §3.7).
+            let inner = if draft.sign {
+                Content::Multi(signed(content)?).formatted()
+            } else {
+                content.formatted()
+            };
+            let der = crate::crypto::encrypt(kind, &inner, &visible, &hidden, &key, None)?;
+            Ok(Content::Single(
+                SinglePart::builder()
+                    .header(ct(
+                        "application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"",
+                    )?)
+                    .header(ContentDisposition::attachment("smime.p7m"))
+                    .header(ContentTransferEncoding::Base64)
+                    .body(der),
+            ))
+        }
+    }
 }
 
 /// `multipart/alternative` (text + HTML, the HTML with its inline images as

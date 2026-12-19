@@ -200,6 +200,113 @@ pub struct Message {
     /// no-reply senders with a support address).
     #[serde(default)]
     pub reply_to: Vec<String>,
+    /// OpenPGP / S/MIME state (signature check, encryption), if the mail uses either.
+    #[serde(default)]
+    pub crypto: Option<CryptoInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CryptoKind {
+    Pgp,
+    Smime,
+}
+
+impl CryptoKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pgp => "OpenPGP",
+            Self::Smime => "S/MIME",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureStatus {
+    /// Good signature by a trusted key/certificate.
+    Valid,
+    /// Mathematically good, but the key is not certified/trusted (or expired).
+    ValidUntrusted,
+    /// The content was changed after signing.
+    Invalid,
+    /// The signer's key/certificate is not available.
+    UnknownKey,
+    /// Could not be checked (gpg missing, error).
+    Unchecked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureCheck {
+    pub status: SignatureStatus,
+    /// User id / certificate subject of the signer (may be empty).
+    #[serde(default)]
+    pub signer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CryptoInfo {
+    pub kind: CryptoKind,
+    /// The content is wrapped (encrypted, or S/MIME opaque-signed) and has to be opened.
+    #[serde(default)]
+    pub wrapped: bool,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub signature: Option<SignatureCheck>,
+}
+
+impl CryptoInfo {
+    /// One-line German summary for the reader, e.g. "🔒 Verschlüsselt · ✔ Signiert von …".
+    pub fn summary_de(&self, sender_email: &str) -> String {
+        let mut parts = Vec::new();
+        if self.encrypted {
+            parts.push(format!("🔒 Verschlüsselt ({})", self.kind.label()));
+        }
+        if let Some(sig) = &self.signature {
+            let who = if sig.signer.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" von {}", sig.signer.trim())
+            };
+            let mismatch = !sender_email.is_empty()
+                && !sig.signer.is_empty()
+                && !sig
+                    .signer
+                    .to_ascii_lowercase()
+                    .contains(&sender_email.to_ascii_lowercase());
+            parts.push(match sig.status {
+                SignatureStatus::Valid if !mismatch => format!("✔ Signiert{who}"),
+                SignatureStatus::Valid | SignatureStatus::ValidUntrusted if mismatch => {
+                    format!("⚠ Signiert{who} – nicht vom Absender")
+                }
+                SignatureStatus::Valid | SignatureStatus::ValidUntrusted => {
+                    format!("✔ Signiert{who} (Schlüssel nicht beglaubigt)")
+                }
+                SignatureStatus::Invalid => "✖ Signatur ungültig – Inhalt verändert".into(),
+                SignatureStatus::UnknownKey => {
+                    format!("Signiert ({}), Schlüssel unbekannt", self.kind.label())
+                }
+                SignatureStatus::Unchecked => {
+                    format!("Signiert ({}), nicht geprüft", self.kind.label())
+                }
+            });
+        }
+        if parts.is_empty() && self.wrapped {
+            parts.push(format!(
+                "Signiert ({}), Inhalt eingepackt",
+                self.kind.label()
+            ));
+        }
+        parts.join(" · ")
+    }
+
+    /// Whether the line should be shown as a warning.
+    pub fn is_warning(&self) -> bool {
+        self.signature
+            .as_ref()
+            .is_some_and(|s| s.status == SignatureStatus::Invalid)
+    }
 }
 
 impl Message {
@@ -435,7 +542,12 @@ pub fn outbox_backoff(attempts: u32) -> chrono::Duration {
 /// rather than a rejection (wrong address, authentication, mail too large).
 pub fn is_transient_send_error(error: &str) -> bool {
     let e = error.to_lowercase();
-    if e.contains("permanent") || e.contains("authentication") || e.contains("ungültig") {
+    // GnuPG problems (missing key, cancelled passphrase) don't go away by retrying later.
+    if e.contains("permanent")
+        || e.contains("authentication")
+        || e.contains("ungültig")
+        || e.contains("gnupg")
+    {
         return false;
     }
     [
@@ -488,6 +600,11 @@ pub struct OutgoingDraft {
     /// `Reply-To` of the outgoing mail (the account's configured reply address).
     #[serde(default)]
     pub reply_to: Option<String>,
+    /// Sign / encrypt with the account's OpenPGP or S/MIME key (never for saved drafts).
+    #[serde(default)]
+    pub sign: bool,
+    #[serde(default)]
+    pub encrypt: bool,
     /// HTML signature file of the account: shown in the HTML part in place of its plain-text
     /// rendering, if that is still in the body.
     #[serde(default)]
@@ -898,6 +1015,9 @@ mod subject_tests {
         assert!(!is_transient_send_error(
             "Konto 'x' ist nicht (mehr) konfiguriert"
         ));
+        assert!(!is_transient_send_error(
+            "gpg (GnuPG): keine Antwort – Passphrase-Dialog abgelaufen?"
+        ));
         assert_eq!(outbox_backoff(1), chrono::Duration::minutes(1));
         assert_eq!(outbox_backoff(9), chrono::Duration::minutes(30));
     }
@@ -924,6 +1044,7 @@ mod subject_tests {
             attachments: vec![],
             invite: None,
             reply_to: vec![],
+            crypto: None,
         };
         assert_eq!(m.reply_addresses(), vec!["noreply@shop.de"]);
         m.reply_to = vec!["support@shop.de".into()];

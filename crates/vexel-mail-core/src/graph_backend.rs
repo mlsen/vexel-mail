@@ -722,6 +722,7 @@ impl GraphBackend {
             received_at,
             unread,
             flagged,
+            crypto: crate::crypto::crypto_hint_from_attachments(&attachments),
             attachments,
             invite,
             reply_to,
@@ -833,6 +834,10 @@ impl GraphBackend {
         if draft.to.is_empty() {
             return Err(CoreError::Backend("Kein Empfänger angegeben".into()));
         }
+        if draft.sign || draft.encrypt {
+            // Graph can't sign/encrypt; it sends a ready-made MIME message as is.
+            return self.send_mime(draft);
+        }
         let (mut msg_obj, graph_attachments) = draft_payload(draft, false)?;
         if let Some(remote_id) = reply_to_remote.filter(|id| !id.is_empty()) {
             match self.send_as_reply(remote_id, &msg_obj, &graph_attachments) {
@@ -859,6 +864,29 @@ impl GraphBackend {
         graph_post_json(&url, &self.access_token, &payload)?;
         info!(account = %self.cfg.id, to = ?draft.to, attachments = draft.attachments.len(), "Exchange 365 Graph mail sent");
         Ok(())
+    }
+
+    /// Sends `draft` as a MIME message built here (OpenPGP / S/MIME): `POST /me/sendMail`
+    /// with the base64 MIME text; Exchange keeps a copy in Sent Items.
+    fn send_mime(&self, draft: &OutgoingDraft) -> Result<()> {
+        let email = crate::imap_backend::build_mime_message(&self.cfg, draft, None, false)?;
+        let b64 = BASE64_STD.encode(email.formatted());
+        let resp = https_agent()?
+            .post(&format!("{GRAPH_BASE}/me/sendMail"))
+            .set("Authorization", &format!("Bearer {}", self.access_token))
+            .set("Content-Type", "text/plain")
+            .send_string(&b64);
+        match resp {
+            Ok(_) => {
+                info!(account = %self.cfg.id, to = ?draft.to, "Exchange 365 MIME mail sent (signed/encrypted)");
+                Ok(())
+            }
+            Err(ureq::Error::Status(code, r)) => Err(CoreError::Backend(format!(
+                "Microsoft Graph POST HTTP {code}: {}",
+                extract_graph_error(&r.into_string().unwrap_or_default())
+            ))),
+            Err(err) => Err(CoreError::Backend(format!("Graph Netzwerkfehler: {err}"))),
+        }
     }
 
     /// Creates `draft` in the mailbox's Drafts folder (`POST /me/messages`), attachments

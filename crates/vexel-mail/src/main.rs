@@ -682,6 +682,9 @@ struct MailApp {
     spell_enabled: bool,
     spell_lang: String,
     spell_error_shown: bool,
+    /// Opened (decrypted) mails of this session, by id: only in memory, never stored.
+    decrypted: HashMap<String, Message>,
+    decrypt_job: Option<std::sync::mpsc::Receiver<std::result::Result<Message, String>>>,
     events: Vec<CalendarEvent>,
     selected_event_id: Option<String>,
     cal_year: i32,
@@ -791,7 +794,7 @@ impl MailApp {
         let fresh = self
             .selected_id
             .as_deref()
-            .and_then(|id| self.store.get_message(id).ok().flatten());
+            .and_then(|id| self.load_full(id));
         match self.selected_list_position() {
             Some(idx) => {
                 self.selected_idx = idx;
@@ -825,7 +828,7 @@ impl MailApp {
                     self.selected_message = self
                         .selected_id
                         .as_deref()
-                        .and_then(|id| self.store.get_message(id).ok().flatten());
+                        .and_then(|id| self.load_full(id));
                     if had_selection && gone {
                         // Moving on to the neighbour after delete/archive reads it, like a
                         // click would; the initial auto-selection on a view switch does not.
@@ -1090,6 +1093,8 @@ impl MailApp {
                 .find(|a| a.id == self.compose.account_id)
                 .and_then(|a| a.reply_to.clone()),
             html_signature: self.html_signature_for(&self.compose.account_id),
+            sign: self.compose.sign,
+            encrypt: self.compose.encrypt,
         }
     }
 
@@ -1144,6 +1149,8 @@ impl MailApp {
             bcc: vec![],
             reply_to: None,
             html_signature: None,
+            sign: false,
+            encrypt: false,
             attachments: msg
                 .attachments
                 .iter()
@@ -1322,6 +1329,94 @@ impl MailApp {
         self.selected_message.as_ref()
     }
 
+    /// The full mail for the reader: from the store, or its opened (decrypted) version.
+    fn load_full(&self, id: &str) -> Option<Message> {
+        let fresh = self.store.get_message(id).ok().flatten()?;
+        Some(match self.decrypted.get(id) {
+            Some(d) => Message {
+                unread: fresh.unread,
+                flagged: fresh.flagged,
+                folder_id: fresh.folder_id,
+                folder_role: fresh.folder_role,
+                ..d.clone()
+            },
+            None => fresh,
+        })
+    }
+
+    fn open_encrypted(&mut self) {
+        if self.decrypt_job.is_some() {
+            self.set_status("Entschlüsselung läuft bereits…");
+            return;
+        }
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let res = vexel_mail_core::crypto::open_wrapped(&msg)
+                .map(|o| o.message)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.decrypt_job = Some(rx);
+        self.set_status("Entschlüssele… (ggf. Passphrase im GnuPG-Dialog eingeben)");
+    }
+
+    fn poll_decrypt_job(&mut self) {
+        let Some(rx) = self.decrypt_job.as_ref() else {
+            return;
+        };
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("Entschlüsseln fehlgeschlagen".into())
+            }
+        };
+        self.decrypt_job = None;
+        match res {
+            Ok(m) => {
+                let id = m.id.clone();
+                let summary = m
+                    .crypto
+                    .as_ref()
+                    .map(|c| c.summary_de(&m.sender_email))
+                    .unwrap_or_default();
+                self.decrypted.insert(id.clone(), m);
+                if self.selected_id.as_deref() == Some(id.as_str()) {
+                    self.selected_message = self.load_full(&id);
+                    self.reader_scroll = 0.0;
+                }
+                self.set_status(format!("{summary} – Klartext nur im Arbeitsspeicher"));
+            }
+            Err(err) => self.set_status(err),
+        }
+    }
+
+    /// The account's crypto kind label if it can sign/encrypt.
+    fn crypto_label_for(&self, account_id: &str) -> Option<&'static str> {
+        self.account_configs
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(vexel_mail_core::crypto::account_crypto)
+            .map(|(k, _)| k.label())
+    }
+
+    /// Replying to an encrypted mail: encrypt the answer too, if the account can.
+    fn inherit_encryption(&mut self, msg: &Message) {
+        if msg.crypto.as_ref().is_some_and(|c| c.encrypted)
+            && self.crypto_label_for(&msg.account_id).is_some()
+        {
+            self.compose.encrypt = true;
+            self.compose.sign = true;
+        }
+    }
+
     fn folder_remote_name(&self, folder_id: &str) -> String {
         self.folders
             .iter()
@@ -1366,7 +1461,7 @@ impl MailApp {
         }
         self.mark_selected_read();
         let id = self.selected_id.clone().unwrap_or_default();
-        self.selected_message = self.store.get_message(&id).ok().flatten();
+        self.selected_message = self.load_full(&id);
         self.dirty = true;
     }
 
@@ -1647,6 +1742,7 @@ impl MailApp {
             .cloned();
         let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
         self.compose.open_reply(&msg, acc.as_ref(), sig.as_deref());
+        self.inherit_encryption(&msg);
         self.focus = FocusTarget::ComposeBody;
         self.dirty = true;
     }
@@ -1664,6 +1760,7 @@ impl MailApp {
         let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
         self.compose
             .open_reply_all(&msg, acc.as_ref(), sig.as_deref());
+        self.inherit_encryption(&msg);
         self.focus = FocusTarget::ComposeBody;
         self.dirty = true;
     }
@@ -1681,6 +1778,7 @@ impl MailApp {
         let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
         self.compose
             .open_forward(&msg, acc.as_ref(), sig.as_deref());
+        self.inherit_encryption(&msg);
         let missing = msg.attachments.len() - self.compose.attachments.len();
         if missing > 0 {
             self.set_status(format!(
@@ -1718,6 +1816,9 @@ impl MailApp {
                 .manage_sig_html
                 .set_text(cfg.signature_html_file.as_deref().unwrap_or(""));
             self.account_modal
+                .manage_crypto
+                .set_text(cfg.crypto.as_deref().unwrap_or(""));
+            self.account_modal
                 .manage_carddav
                 .set_text(cfg.carddav_url.as_deref().unwrap_or(""));
         } else if let Some(acc) = self.accounts.iter().find(|a| a.id == acc_id) {
@@ -1726,6 +1827,7 @@ impl MailApp {
             self.account_modal.manage_reply_to.clear();
             self.account_modal.manage_caldav.clear();
             self.account_modal.manage_sig_html.clear();
+            self.account_modal.manage_crypto.clear();
             self.account_modal.manage_carddav.clear();
         }
     }
@@ -1737,6 +1839,7 @@ impl MailApp {
             FocusTarget::AccountManageSignature,
             FocusTarget::AccountManageSigHtml,
             FocusTarget::AccountManageReplyTo,
+            FocusTarget::AccountManageCrypto,
         ];
         let imap = self
             .account_modal
@@ -2882,6 +2985,24 @@ impl MailApp {
                 }
             }
             UiHit::PrintBtn => self.print_selected(),
+            UiHit::OpenEncrypted => self.open_encrypted(),
+            UiHit::ComposeToggleSign => {
+                self.compose.sign = !self.compose.sign;
+                self.dirty = true;
+            }
+            UiHit::ComposeToggleEncrypt => {
+                self.compose.encrypt = !self.compose.encrypt;
+                if self.compose.encrypt && !self.compose.bcc.text().trim().is_empty() {
+                    self.set_status(
+                        "BCC-Empfänger werden verborgen verschlüsselt (hidden recipient)",
+                    );
+                }
+                self.dirty = true;
+            }
+            UiHit::AccountManageFieldCrypto => {
+                self.focus = FocusTarget::AccountManageCrypto;
+                self.dirty = true;
+            }
             UiHit::SpellToggle => {
                 if self.spell.as_ref().and_then(|s| s.failed.clone()).is_some() {
                     let err = self.spell.as_ref().and_then(|s| s.failed.clone());
@@ -3246,6 +3367,27 @@ impl MailApp {
                             return;
                         }
                     }
+                    let crypto = dav(&self.account_modal.manage_crypto);
+                    if let Some(c) = crypto.as_deref() {
+                        let kind = c
+                            .split(':')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if !matches!(
+                            kind.as_str(),
+                            "pgp" | "openpgp" | "gpg" | "smime" | "s/mime" | "x509"
+                        ) {
+                            self.account_modal.error_msg = Some(
+                                "PGP/S-MIME: „pgp“ oder „smime“, optional mit „:Schlüssel-ID“"
+                                    .into(),
+                            );
+                            self.focus = FocusTarget::AccountManageCrypto;
+                            self.dirty = true;
+                            return;
+                        }
+                    }
                     let caldav_url = dav(&self.account_modal.manage_caldav);
                     let carddav_url = dav(&self.account_modal.manage_carddav);
                     for (url, ft) in [
@@ -3273,6 +3415,7 @@ impl MailApp {
                         signature,
                         reply_to,
                         signature_html_file,
+                        crypto,
                         caldav_url,
                         carddav_url,
                     });
@@ -3463,6 +3606,11 @@ impl MailApp {
             return;
         }
         let spell_label = self.spell_label();
+        let compose_crypto = if self.compose.open {
+            self.crypto_label_for(&self.compose.account_id)
+        } else {
+            None
+        };
         let scale = self.scale.factor() as f32;
         let (phys_w, phys_h) = self.scale.buffer_size(self.width, self.height);
         let stride = (phys_w * 4) as i32;
@@ -3527,6 +3675,7 @@ impl MailApp {
                     .filter(|s| self.spell_enabled && s.failed.is_none())
                     .map(|s| &s.cache),
                 spell_label: &spell_label,
+                compose_crypto,
                 conversation: &self.conversation,
                 events: &self.events,
                 selected_event_id: self.selected_event_id.as_deref(),
@@ -3900,6 +4049,7 @@ impl MailApp {
                     FocusTarget::AccountManageReplyTo => &mut self.account_modal.manage_reply_to,
                     FocusTarget::AccountManageCalDav => &mut self.account_modal.manage_caldav,
                     FocusTarget::AccountManageSigHtml => &mut self.account_modal.manage_sig_html,
+                    FocusTarget::AccountManageCrypto => &mut self.account_modal.manage_crypto,
                     FocusTarget::AccountManageCardDav => &mut self.account_modal.manage_carddav,
                     _ => &mut self.account_modal.manage_name,
                 },
@@ -4786,6 +4936,8 @@ fn main() {
         spell_enabled: !matches!(cfg.spell_lang.as_deref(), Some("off")),
         spell_lang: spell::default_lang(cfg.spell_lang.as_deref()),
         spell_error_shown: false,
+        decrypted: HashMap::new(),
+        decrypt_job: None,
         reminder_default: cfg.reminder_minutes,
         next_reminder_check: Instant::now(),
         events: Vec::new(),
@@ -4880,6 +5032,7 @@ fn main() {
         app.poll_save_job();
         app.poll_print_job();
         app.tick_spell();
+        app.poll_decrypt_job();
         app.check_reminders();
         app.tick_outbox();
         while let Some(rk) = app.key_repeater.poll() {

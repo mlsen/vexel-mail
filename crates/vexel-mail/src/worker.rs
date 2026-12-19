@@ -116,6 +116,7 @@ pub enum WorkerCmd {
         signature: Option<String>,
         reply_to: Option<String>,
         signature_html_file: Option<String>,
+        crypto: Option<String>,
         caldav_url: Option<String>,
         carddav_url: Option<String>,
     },
@@ -690,6 +691,9 @@ fn run_worker_loop(
                     .ok()
                     .flatten();
                 let remote = match (&acc, &drafts_folder) {
+                    // A mail meant to go out encrypted (e.g. the answer to an encrypted mail,
+                    // quoting it) must not be put on the server in plain text.
+                    _ if draft.encrypt => None,
                     (Some(acc), Some(folder)) => match acc.protocol {
                         ProtocolKind::Imap => Some(
                             ImapBackend::from_config(acc, &secrets)
@@ -720,7 +724,14 @@ fn run_worker_loop(
                         .map_err(|e| format!("Entwurf konnte nicht gespeichert werden: {e}")),
                     None => store
                         .record_local_draft(&draft)
-                        .map(|_| "Entwurf lokal gespeichert".to_string())
+                        .map(|_| {
+                            if draft.encrypt {
+                                "Entwurf nur lokal gespeichert (wird verschlüsselt gesendet)"
+                                    .to_string()
+                            } else {
+                                "Entwurf lokal gespeichert".to_string()
+                            }
+                        })
                         .map_err(|e| format!("Entwurf konnte nicht gespeichert werden: {e}")),
                 };
                 match saved {
@@ -1509,6 +1520,7 @@ fn run_worker_loop(
                 signature,
                 reply_to,
                 signature_html_file,
+                crypto,
                 caldav_url,
                 carddav_url,
             } => {
@@ -1526,6 +1538,7 @@ fn run_worker_loop(
                     acc.signature = signature.filter(|s| !s.trim().is_empty());
                     acc.reply_to = reply_to.filter(|s| !s.trim().is_empty());
                     acc.signature_html_file = signature_html_file;
+                    acc.crypto = crypto;
                     if acc.protocol == ProtocolKind::Imap {
                         acc.caldav_url = caldav_url.filter(|s| !s.trim().is_empty());
                         acc.carddav_url = carddav_url.filter(|s| !s.trim().is_empty());
