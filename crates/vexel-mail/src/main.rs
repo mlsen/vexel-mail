@@ -1676,6 +1676,21 @@ impl MailApp {
             self.focus = FocusTarget::ComposeTo;
             return;
         }
+        let fields = [
+            (&draft.to, FocusTarget::ComposeTo),
+            (&draft.cc, FocusTarget::ComposeCc),
+            (&draft.bcc, FocusTarget::ComposeBcc),
+        ];
+        for (list, field) in fields {
+            if let Some(bad) = list
+                .iter()
+                .find(|r| !vexel_mail_core::model::is_plausible_recipient(r))
+            {
+                self.set_status(format!("„{bad}“ ist keine gültige E-Mail-Adresse"));
+                self.focus = field;
+                return;
+            }
+        }
         self.close_compose();
         self.syncing = true;
         self.set_status("Sende Nachricht...");

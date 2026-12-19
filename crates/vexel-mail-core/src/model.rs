@@ -416,6 +416,29 @@ pub fn conversation_subject(subject: &str) -> String {
     s.to_lowercase()
 }
 
+/// Whether a recipient as typed ("a@b.de" or "Name <a@b.de>") holds a usable address:
+/// one `@` with something on both sides and no blanks. Catches typos like "anna" or
+/// "anna@" before the server rejects the mail.
+pub fn is_plausible_recipient(raw: &str) -> bool {
+    let raw = raw.trim();
+    let addr = match (raw.rfind('<'), raw.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &raw[open + 1..close],
+        _ => raw,
+    };
+    let addr = addr.trim();
+    match addr.split_once('@') {
+        Some((local, domain)) => {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.contains('@')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && !addr.chars().any(char::is_whitespace)
+        }
+        None => false,
+    }
+}
+
 /// Subject for a reply: no "Re: AW: Re:" chains; German/Nordic clients use AW:/SV:.
 pub fn reply_subject(subject: &str) -> String {
     if has_prefix_ci(subject, &["re:", "aw:", "antw:", "sv:"]) {
@@ -955,6 +978,28 @@ pub struct MailboxCounts {
 #[cfg(test)]
 mod subject_tests {
     use super::*;
+
+    #[test]
+    fn plausible_recipients() {
+        for ok in [
+            "a@b.de",
+            " Anna Weber <a.weber@acme-corp.de> ",
+            "root@localhost",
+        ] {
+            assert!(is_plausible_recipient(ok), "{ok}");
+        }
+        for bad in [
+            "an",
+            "anna@",
+            "@b.de",
+            "a b@c.de",
+            "a@b@c",
+            "Anna <anna>",
+            "a@b.",
+        ] {
+            assert!(!is_plausible_recipient(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn multi_day_and_all_day_event_spans() {
