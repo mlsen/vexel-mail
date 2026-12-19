@@ -136,6 +136,8 @@ pub enum UiHit {
     AccountCancel,
     CalendarPrevMonth,
     CalendarNextMonth,
+    /// A day in the mini month grid: scroll the agenda there.
+    CalendarDay(chrono::NaiveDate),
     SelectEvent(String),
     RespondEvent(String, EventResponseStatus),
     NewEventClose,

@@ -646,6 +646,9 @@ struct MailApp {
     cal_year: i32,
     cal_month: u32,
     cal_scroll: f32,
+    /// Day the agenda should scroll to on the next frame (view switch, month navigation, a
+    /// click in the mini month). Kept until events are loaded so a first sync still lands there.
+    cal_scroll_target: Option<NaiveDate>,
     contacts: Vec<Contact>,
     contact_filter: ContactFilter,
     selected_contact_id: Option<String>,
@@ -817,6 +820,18 @@ impl MailApp {
 
     /// Esc / ✕: a stray Esc must not throw away a half-written mail, so a compose window with
     /// content needs a second Esc (the explicit "Verwerfen" button closes immediately).
+    /// Month navigation in the mini calendar also moves the agenda: to today in the current
+    /// month, otherwise to the first of the shown month.
+    fn scroll_calendar_to_month(&mut self) {
+        let today = Local::now().date_naive();
+        self.cal_scroll_target = if today.year() == self.cal_year && today.month() == self.cal_month
+        {
+            Some(today)
+        } else {
+            NaiveDate::from_ymd_opt(self.cal_year, self.cal_month, 1)
+        };
+    }
+
     fn request_close_compose(&mut self) {
         let has_content = !self.compose.to.text().trim().is_empty()
             || !self.compose.cc.text().trim().is_empty()
@@ -1620,6 +1635,12 @@ impl MailApp {
         match hit {
             UiHit::ModalBackdrop => {}
             UiHit::SetMode(m) => {
+                if m == AppMode::Calendar && self.mode != AppMode::Calendar {
+                    let today = Local::now().date_naive();
+                    self.cal_year = today.year();
+                    self.cal_month = today.month();
+                    self.cal_scroll_target = Some(today);
+                }
                 self.mode = m;
                 self.focus = FocusTarget::None;
                 self.reload_from_store();
@@ -2092,6 +2113,7 @@ impl MailApp {
                 } else {
                     self.cal_month -= 1;
                 }
+                self.scroll_calendar_to_month();
                 self.dirty = true;
             }
             UiHit::CalendarNextMonth => {
@@ -2100,6 +2122,14 @@ impl MailApp {
                     self.cal_year += 1;
                 } else {
                     self.cal_month += 1;
+                }
+                self.scroll_calendar_to_month();
+                self.dirty = true;
+            }
+            UiHit::CalendarDay(day) => {
+                self.cal_scroll_target = Some(day);
+                if let Some(ev) = self.events.iter().find(|e| e.covers_day(day)) {
+                    self.selected_event_id = Some(ev.id.clone());
                 }
                 self.dirty = true;
             }
@@ -2281,6 +2311,12 @@ impl MailApp {
             self.shm_argb.resize(byte_len, 0);
         }
 
+        if self.mode == AppMode::Calendar && !self.events.is_empty() {
+            if let Some(day) = self.cal_scroll_target.take() {
+                let s = ui_layout_scale(self.scale.factor() as f32);
+                self.cal_scroll = views::agenda_offset_for_day(&self.events, day, s);
+            }
+        }
         if let Some(ref mut canvas) = self.canvas {
             let hovered_url = match self.hovered_hit {
                 Some(UiHit::OpenUrl(ref u)) => Some(u.as_str()),
@@ -2331,6 +2367,9 @@ impl MailApp {
                 &mut self.contact_modal,
                 scale,
             );
+            if self.mode == AppMode::Calendar {
+                self.cal_scroll = self.cal_scroll.min(self.renderer.list_max_scroll);
+            }
             canvas.write_wl_shm_argb8888(&mut self.shm_argb);
             let copy_len = shm_canvas.len().min(self.shm_argb.len());
             shm_canvas[..copy_len].copy_from_slice(&self.shm_argb[..copy_len]);
@@ -3197,6 +3236,7 @@ impl PointerHandler for MailApp {
                                     .clamp(0.0, self.renderer.list_max_scroll);
                             }
                             AppMode::Calendar => {
+                                self.cal_scroll_target = None;
                                 self.cal_scroll = (self.cal_scroll + delta)
                                     .clamp(0.0, self.renderer.list_max_scroll);
                             }
@@ -3391,6 +3431,7 @@ fn main() {
         cal_year: today_now.year(),
         cal_month: today_now.month(),
         cal_scroll: 0.0,
+        cal_scroll_target: Some(today_now),
         contacts: Vec::new(),
         contact_filter: ContactFilter::All,
         selected_contact_id: None,

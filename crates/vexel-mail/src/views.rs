@@ -169,6 +169,32 @@ pub struct ViewPalette<'a> {
     pub info: Color,
 }
 
+/// Agenda layout metrics shared by the renderer and [`agenda_offset_for_day`].
+fn agenda_metrics(s: f32) -> (f32, f32) {
+    ((68.0 * s).round(), (24.0 * s).round())
+}
+
+/// Scroll offset in the calendar agenda that brings the first event still running on or after
+/// `day` to the top (its day header included). Past the last event this is the end of the list.
+pub fn agenda_offset_for_day(events: &[CalendarEvent], day: NaiveDate, s: f32) -> f32 {
+    let (card_h, day_hdr_h) = agenda_metrics(s);
+    let mut y = 8.0 * s;
+    let mut prev_day: Option<NaiveDate> = None;
+    for ev in events {
+        let d = ev.start_at.with_timezone(&Local).date_naive();
+        let new_day = prev_day != Some(d);
+        if ev.day_span().1 >= day {
+            return (y - 4.0 * s).max(0.0);
+        }
+        if new_day {
+            y += day_hdr_h + 4.0 * s;
+            prev_day = Some(d);
+        }
+        y += card_h + 6.0 * s;
+    }
+    y
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_calendar_view(
     canvas: &mut Canvas,
@@ -304,6 +330,18 @@ pub fn render_calendar_view(
             let cy = sy + (row as f32) * cell_h;
             let this_date = NaiveDate::from_ymd_opt(cal_year, cal_month, d);
             let is_today = this_date == Some(today);
+            let cell = UiRect::new(
+                cx + 2.0 * s,
+                cy + 1.0 * s,
+                cell_w - 4.0 * s,
+                cell_h - 2.0 * s,
+            );
+            if let Some(td) = this_date {
+                hits.push((cell, UiHit::CalendarDay(td)));
+                if !is_today && cell.contains(mx, my) {
+                    canvas.fill_rounded_rect(cell.x, cell.y, cell.w, cell.h, 5.0 * s, pal.hover);
+                }
+            }
             let has_event = this_date.is_some_and(|td| events.iter().any(|e| e.covers_day(td)));
 
             if is_today {
@@ -430,8 +468,7 @@ pub fn render_calendar_view(
     let head_h = (32.0 * s).round();
     let list_viewport = UiRect::new(list_x, body_y + head_h, list_w, (body_h - head_h).max(1.0));
 
-    let card_h = (68.0 * s).round();
-    let day_hdr_h = (24.0 * s).round();
+    let (card_h, day_hdr_h) = agenda_metrics(s);
     let mut total_h = 8.0 * s;
     let mut prev_day: Option<NaiveDate> = None;
     for ev in events {
@@ -2273,4 +2310,46 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     let first_this = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
     let first_next = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap();
     first_next.signed_duration_since(first_this).num_days() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use vexel_mail_core::EventResponseStatus;
+
+    fn ev(id: &str, day: u32, hour: u32) -> CalendarEvent {
+        let start = Local
+            .with_ymd_and_hms(2026, 12, day, hour, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        CalendarEvent {
+            id: id.into(),
+            account_id: "a".into(),
+            remote_id: String::new(),
+            title: id.into(),
+            start_at: start,
+            end_at: start + chrono::Duration::hours(1),
+            location: String::new(),
+            organizer_name: String::new(),
+            organizer_email: String::new(),
+            is_all_day: false,
+            response_status: EventResponseStatus::None,
+            body_preview: String::new(),
+            meeting_url: None,
+        }
+    }
+
+    #[test]
+    fn agenda_offset_lands_on_the_first_event_of_the_day() {
+        let events = [ev("a", 1, 9), ev("b", 1, 11), ev("c", 3, 9), ev("d", 5, 9)];
+        let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        let (card, hdr) = agenda_metrics(1.0);
+        assert_eq!(agenda_offset_for_day(&events, d(1), 1.0), 4.0);
+        // Day 2 has nothing: the next day with events (3rd) is the target.
+        let third = 8.0 + (hdr + 4.0) + 2.0 * (card + 6.0) - 4.0;
+        assert_eq!(agenda_offset_for_day(&events, d(2), 1.0), third);
+        assert_eq!(agenda_offset_for_day(&events, d(3), 1.0), third);
+        assert!(agenda_offset_for_day(&events, d(6), 1.0) > third);
+    }
 }
