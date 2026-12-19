@@ -420,6 +420,26 @@ impl ImapBackend {
         Ok(())
     }
 
+    /// Fetches Message-ID/References of one mail (header block only, without setting \\Seen).
+    pub fn fetch_thread_headers(
+        &self,
+        folder_remote: &str,
+        remote_uid: &str,
+    ) -> Result<Option<(String, String)>> {
+        let mut session = self.connect()?;
+        session
+            .examine(folder_remote)
+            .map_err(|e| CoreError::Backend(format!("IMAP EXAMINE {folder_remote}: {e}")))?;
+        let fetches = session
+            .uid_fetch(remote_uid, "(UID BODY.PEEK[HEADER])")
+            .map_err(|e| CoreError::Backend(format!("IMAP UID FETCH failed: {e}")))?;
+        let ids = fetches
+            .iter()
+            .find_map(|f| f.header().and_then(crate::mime::parse_thread_headers));
+        let _ = session.logout();
+        Ok(ids)
+    }
+
     pub fn set_flagged_remote(
         &self,
         folder_remote: &str,

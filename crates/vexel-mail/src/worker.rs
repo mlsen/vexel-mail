@@ -571,12 +571,28 @@ fn run_worker_loop(
                             acc.email
                         )));
                         let sent_remote = sent_folder.as_ref().map(|f| f.remote_name.clone());
-                        let thread = draft
-                            .in_reply_to
-                            .as_deref()
-                            .and_then(|id| store.thread_headers(id).ok().flatten());
+                        let backend = ImapBackend::from_config(&acc, &secrets);
+                        let thread = draft.in_reply_to.as_deref().and_then(|id| {
+                            store.thread_headers(id).ok().flatten().or_else(|| {
+                                // Cached before thread headers were stored: fetch them once.
+                                let b = backend.as_ref().ok()?;
+                                let orig = store.get_message(id).ok().flatten()?;
+                                if orig.account_id != acc.id || is_local_only_uid(&orig.remote_uid)
+                                {
+                                    return None;
+                                }
+                                let folder = store.folder_by_id(&orig.folder_id).ok().flatten()?;
+                                let ids = b
+                                    .fetch_thread_headers(&folder.remote_name, &orig.remote_uid)
+                                    .map_err(|err| warn!(%err, "thread header backfill failed"))
+                                    .ok()
+                                    .flatten()?;
+                                let _ = store.set_thread_headers(id, &ids.0, &ids.1);
+                                Some(ids)
+                            })
+                        });
                         (
-                            ImapBackend::from_config(&acc, &secrets).and_then(|b| {
+                            backend.and_then(|b| {
                                 b.send_smtp(
                                     &draft,
                                     sent_remote.as_deref(),

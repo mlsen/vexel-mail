@@ -135,18 +135,7 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         });
     }
 
-    let message_id = parsed
-        .message_id()
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>']));
-    let references = parsed
-        .references()
-        .as_text_list()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>', ' ']))
-        .collect();
+    let (message_id, references) = thread_ids_of(&parsed);
 
     ParsedMail {
         sender_name,
@@ -162,6 +151,30 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         message_id,
         references,
     }
+}
+
+fn thread_ids_of(parsed: &mail_parser::Message<'_>) -> (Option<String>, Vec<String>) {
+    let message_id = parsed
+        .message_id()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>']));
+    let references = parsed
+        .references()
+        .as_text_list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>', ' ']))
+        .collect();
+    (message_id, references)
+}
+
+/// Message-ID and References (space-joined) from a raw header block, for replying to mails
+/// cached before thread headers were stored.
+pub fn parse_thread_headers(raw_headers: &[u8]) -> Option<(String, String)> {
+    let parsed = mail_parser::MessageParser::default().parse_headers(raw_headers)?;
+    let (mid, refs) = thread_ids_of(&parsed);
+    mid.map(|mid| (mid, refs.join(" ")))
 }
 
 pub fn sanitize_filename(name: &str) -> String {
@@ -482,6 +495,12 @@ mod review_tests {
         let p = parse_rfc822(raw);
         assert_eq!(p.message_id.as_deref(), Some("m3@b.de"));
         assert_eq!(p.references, vec!["m1@b.de", "m2@b.de"]);
+        let head =
+            b"Message-ID: <x1@b.de>\r\nReferences: <r1@b.de> <r2@b.de>\r\nSubject: s\r\n\r\n";
+        assert_eq!(
+            parse_thread_headers(head),
+            Some(("x1@b.de".into(), "r1@b.de r2@b.de".into()))
+        );
         assert_eq!(p.recipients, vec!["c@d.de", "e@f.de"]);
     }
 
