@@ -1137,6 +1137,279 @@ fn is_tiny_tracking_pixel(attrs: &str) -> bool {
 }
 
 /// Parses an iCalendar (`.ics` / `text/calendar`) payload into a compact `MeetingInvite`.
+/// Splits an ICS content line into (name with parameters, value). The separator is the first
+/// ':' outside a quoted parameter value (`DTSTART;TZID="(UTC+01:00) Berlin":2026…` must not
+/// split inside the quotes).
+fn split_ics_line(line: &str) -> Option<(&str, &str)> {
+    let mut in_quotes = false;
+    let colon = line.char_indices().find_map(|(i, c)| match c {
+        '"' => {
+            in_quotes = !in_quotes;
+            None
+        }
+        ':' if !in_quotes => Some(i),
+        _ => None,
+    })?;
+    Some((&line[..colon], &line[colon + 1..]))
+}
+
+/// Value of parameter `name` in an ICS property name (`DTSTART;TZID="W. Europe":…`).
+fn ics_param(key_raw: &str, name: &str) -> Option<String> {
+    let mut rest = key_raw.split_once(';')?.1;
+    while !rest.is_empty() {
+        let (pname, after) = rest.split_once('=')?;
+        let (value, next) = if let Some(quoted) = after.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            let next = quoted[end + 1..].strip_prefix(';').unwrap_or("");
+            (&quoted[..end], next)
+        } else {
+            after.split_once(';').unwrap_or((after, ""))
+        };
+        if pname.trim().eq_ignore_ascii_case(name) {
+            return Some(value.trim().to_string());
+        }
+        rest = next;
+    }
+    None
+}
+
+/// One STANDARD/DAYLIGHT block of a VTIMEZONE.
+#[derive(Debug, Clone)]
+struct IcsTzRule {
+    /// First onset, in local wall time before the switch.
+    onset: chrono::NaiveDateTime,
+    offset_from: i32,
+    offset_to: i32,
+    /// Yearly recurrence `(month, nth weekday: 1..=5 or -1..=-5, weekday, until)`.
+    yearly: Option<(u32, i32, chrono::Weekday, Option<chrono::NaiveDateTime>)>,
+    rdates: Vec<chrono::NaiveDateTime>,
+}
+
+#[derive(Debug, Clone)]
+struct IcsTimezone {
+    tzid: String,
+    rules: Vec<IcsTzRule>,
+}
+
+impl IcsTimezone {
+    /// UTC offset (seconds) in effect at a local wall-clock time: the rule whose latest onset
+    /// at or before `t` is most recent wins.
+    fn offset_at(&self, t: chrono::NaiveDateTime) -> Option<i32> {
+        use chrono::Datelike;
+        let mut best: Option<(chrono::NaiveDateTime, i32)> = None;
+        let mut consider = |onset: chrono::NaiveDateTime, off: i32| {
+            if onset <= t && best.is_none_or(|(b, _)| onset > b) {
+                best = Some((onset, off));
+            }
+        };
+        for r in &self.rules {
+            consider(r.onset, r.offset_to);
+            for &rd in &r.rdates {
+                consider(rd, r.offset_to);
+            }
+            if let Some((month, nth, wd, until)) = r.yearly {
+                for year in [t.year() - 1, t.year()] {
+                    let Some(day) = nth_weekday_of_month(year, month, nth, wd) else {
+                        continue;
+                    };
+                    let onset = day.and_time(r.onset.time());
+                    if onset >= r.onset && until.is_none_or(|u| onset <= u) {
+                        consider(onset, r.offset_to);
+                    }
+                }
+            }
+        }
+        best.map(|(_, off)| off).or_else(|| {
+            // Before every onset: the earliest rule's "from" offset.
+            self.rules
+                .iter()
+                .min_by_key(|r| r.onset)
+                .map(|r| r.offset_from)
+        })
+    }
+}
+
+fn nth_weekday_of_month(
+    year: i32,
+    month: u32,
+    nth: i32,
+    wd: chrono::Weekday,
+) -> Option<chrono::NaiveDate> {
+    use chrono::{Datelike, NaiveDate};
+    if nth > 0 {
+        let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+        let shift = (7 + wd.num_days_from_monday() - first.weekday().num_days_from_monday()) % 7;
+        let day = 1 + shift + (nth as u32 - 1) * 7;
+        NaiveDate::from_ymd_opt(year, month, day)
+    } else if nth < 0 {
+        let (ny, nm) = if month == 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        };
+        let last = NaiveDate::from_ymd_opt(ny, nm, 1)?.pred_opt()?;
+        let shift = (7 + last.weekday().num_days_from_monday() - wd.num_days_from_monday()) % 7;
+        let day = last.day() as i32 - shift as i32 - (-nth - 1) * 7;
+        u32::try_from(day)
+            .ok()
+            .and_then(|d| NaiveDate::from_ymd_opt(year, month, d))
+    } else {
+        None
+    }
+}
+
+/// `+0100` / `-0430` / `+010000` → seconds east of UTC.
+fn parse_utc_offset(v: &str) -> Option<i32> {
+    let v = v.trim();
+    let (sign, digits) = match v.as_bytes().first()? {
+        b'+' => (1, &v[1..]),
+        b'-' => (-1, &v[1..]),
+        _ => return None,
+    };
+    if !(digits.len() == 4 || digits.len() == 6) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = |a: usize, b: usize| digits.get(a..b).and_then(|x| x.parse::<i32>().ok());
+    Some(sign * (n(0, 2)? * 3600 + n(2, 4)? * 60 + n(4, 6).unwrap_or(0)))
+}
+
+fn parse_ics_naive(v: &str) -> Option<chrono::NaiveDateTime> {
+    let digits: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+    let n = |a: usize, b: usize| digits.get(a..b).and_then(|x| x.parse::<u32>().ok());
+    chrono::NaiveDate::from_ymd_opt(n(0, 4)? as i32, n(4, 6)?, n(6, 8)?)?.and_hms_opt(
+        n(8, 10).unwrap_or(0),
+        n(10, 12).unwrap_or(0),
+        n(12, 14).unwrap_or(0),
+    )
+}
+
+/// `FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU[;UNTIL=…]` → (month, nth, weekday, until).
+fn parse_yearly_rrule(
+    v: &str,
+) -> Option<(u32, i32, chrono::Weekday, Option<chrono::NaiveDateTime>)> {
+    use chrono::Weekday;
+    let (mut yearly, mut month, mut byday, mut until) = (false, None, None, None);
+    for part in v.split(';') {
+        let (k, val) = part.split_once('=')?;
+        match k.trim().to_ascii_uppercase().as_str() {
+            "FREQ" => yearly = val.eq_ignore_ascii_case("YEARLY"),
+            "BYMONTH" => month = val.trim().parse::<u32>().ok(),
+            "BYDAY" => byday = Some(val.trim().to_ascii_uppercase()),
+            "UNTIL" => until = parse_ics_naive(val),
+            "INTERVAL" if val.trim() != "1" => return None,
+            _ => {}
+        }
+    }
+    let byday = byday?;
+    if !yearly || byday.len() < 3 {
+        return None;
+    }
+    let (num, wd) = byday.split_at(byday.len() - 2);
+    let nth = num
+        .parse::<i32>()
+        .ok()
+        .filter(|n| (1..=5).contains(&n.abs()))?;
+    let wd = match wd {
+        "MO" => Weekday::Mon,
+        "TU" => Weekday::Tue,
+        "WE" => Weekday::Wed,
+        "TH" => Weekday::Thu,
+        "FR" => Weekday::Fri,
+        "SA" => Weekday::Sat,
+        "SU" => Weekday::Sun,
+        _ => return None,
+    };
+    Some((month.filter(|m| (1..=12).contains(m))?, nth, wd, until))
+}
+
+#[derive(Default)]
+struct PendingTzRule {
+    onset: Option<chrono::NaiveDateTime>,
+    offset_from: Option<i32>,
+    offset_to: Option<i32>,
+    rrule: Option<String>,
+    rdates: Vec<chrono::NaiveDateTime>,
+}
+
+/// Collects the VTIMEZONE definitions of an (unfolded) calendar.
+fn parse_vtimezones(unfolded: &str) -> Vec<IcsTimezone> {
+    let mut zones = Vec::new();
+    let mut zone: Option<IcsTimezone> = None;
+    let mut rule: Option<PendingTzRule> = None;
+    for raw in unfolded.lines() {
+        let line = raw.trim();
+        let Some((key_raw, val)) = split_ics_line(line) else {
+            continue;
+        };
+        let key = key_raw.split(';').next().unwrap_or("").to_ascii_uppercase();
+        let val_up = val.trim().to_ascii_uppercase();
+        match (key.as_str(), val_up.as_str()) {
+            ("BEGIN", "VTIMEZONE") => {
+                zone = Some(IcsTimezone {
+                    tzid: String::new(),
+                    rules: Vec::new(),
+                })
+            }
+            ("END", "VTIMEZONE") => {
+                if let Some(z) = zone
+                    .take()
+                    .filter(|z| !z.tzid.is_empty() && !z.rules.is_empty())
+                {
+                    zones.push(z);
+                }
+            }
+            ("BEGIN", "STANDARD" | "DAYLIGHT") if zone.is_some() => {
+                rule = Some(PendingTzRule::default())
+            }
+            ("END", "STANDARD" | "DAYLIGHT") => {
+                if let (Some(z), Some(r)) = (zone.as_mut(), rule.take()) {
+                    if let (Some(onset), Some(to)) = (r.onset, r.offset_to) {
+                        z.rules.push(IcsTzRule {
+                            onset,
+                            offset_from: r.offset_from.unwrap_or(to),
+                            offset_to: to,
+                            yearly: r.rrule.as_deref().and_then(parse_yearly_rrule),
+                            rdates: r.rdates,
+                        });
+                    }
+                }
+            }
+            ("TZID", _) if rule.is_none() => {
+                if let Some(z) = zone.as_mut() {
+                    z.tzid = val.trim().trim_matches('"').to_string();
+                }
+            }
+            ("DTSTART", _) => {
+                if let Some(r) = rule.as_mut() {
+                    r.onset = parse_ics_naive(val);
+                }
+            }
+            ("TZOFFSETFROM", _) => {
+                if let Some(r) = rule.as_mut() {
+                    r.offset_from = parse_utc_offset(val);
+                }
+            }
+            ("TZOFFSETTO", _) => {
+                if let Some(r) = rule.as_mut() {
+                    r.offset_to = parse_utc_offset(val);
+                }
+            }
+            ("RRULE", _) => {
+                if let Some(r) = rule.as_mut() {
+                    r.rrule = Some(val.trim().to_string());
+                }
+            }
+            ("RDATE", _) => {
+                if let Some(r) = rule.as_mut() {
+                    r.rdates.extend(val.split(',').filter_map(parse_ics_naive));
+                }
+            }
+            _ => {}
+        }
+    }
+    zones
+}
+
 pub fn parse_ics_invite(ics: &str) -> Option<MeetingInvite> {
     // Unfold RFC 5545 folded lines (CRLF/LF followed by space or tab)
     let unfolded = ics
@@ -1150,6 +1423,8 @@ pub fn parse_ics_invite(ics: &str) -> Option<MeetingInvite> {
     let mut location = String::new();
     let mut dtstart = String::new();
     let mut dtend = String::new();
+    let mut start_tzid: Option<String> = None;
+    let mut end_tzid: Option<String> = None;
     let mut meeting_url: Option<String> = None;
 
     for raw_line in unfolded.lines() {
@@ -1165,22 +1440,9 @@ pub fn parse_ics_invite(ics: &str) -> Option<MeetingInvite> {
         if !in_vevent {
             continue;
         }
-        // The name/value separator is the first ':' outside a quoted parameter value
-        // (`DTSTART;TZID="(UTC+01:00) Berlin":2026…` must not split inside the quotes).
-        let Some(colon) = ({
-            let mut in_quotes = false;
-            line.char_indices().find_map(|(i, c)| match c {
-                '"' => {
-                    in_quotes = !in_quotes;
-                    None
-                }
-                ':' if !in_quotes => Some(i),
-                _ => None,
-            })
-        }) else {
+        let Some((key_raw, val_raw)) = split_ics_line(line) else {
             continue;
         };
-        let (key_raw, val_raw) = (&line[..colon], &line[colon + 1..]);
         let key = key_raw.split(';').next().unwrap_or("").to_ascii_uppercase();
         let val = val_raw
             .replace("\\n", " ")
@@ -1198,8 +1460,14 @@ pub fn parse_ics_invite(ics: &str) -> Option<MeetingInvite> {
                 }
                 location = val;
             }
-            "DTSTART" if dtstart.is_empty() => dtstart = val,
-            "DTEND" if dtend.is_empty() => dtend = val,
+            "DTSTART" if dtstart.is_empty() => {
+                start_tzid = ics_param(key_raw, "TZID");
+                dtstart = val;
+            }
+            "DTEND" if dtend.is_empty() => {
+                end_tzid = ics_param(key_raw, "TZID");
+                dtend = val;
+            }
             "URL" | "X-MICROSOFT-SKYPETEAMSMEETINGURL" if meeting_url.is_none() => {
                 if val.starts_with("https://") || val.starts_with("http://") {
                     meeting_url = Some(val);
@@ -1221,7 +1489,15 @@ pub fn parse_ics_invite(ics: &str) -> Option<MeetingInvite> {
         return None;
     }
 
-    let when_label = format_ics_when(&dtstart, &dtend);
+    let zones = parse_vtimezones(&unfolded);
+    let zone = |tzid: &Option<String>| {
+        let tzid = tzid.as_deref()?;
+        zones.iter().find(|z| z.tzid == tzid)
+    };
+    let when_label = format_ics_when(
+        parse_ics_datetime(&dtstart, zone(&start_tzid)),
+        parse_ics_datetime(&dtend, zone(&end_tzid).or(zone(&start_tzid))),
+    );
     Some(MeetingInvite {
         title: if summary.is_empty() {
             "Termineinladung".into()
@@ -1300,10 +1576,13 @@ fn looks_like_meeting_url(s: &str) -> bool {
 }
 
 /// Parses an ICS DATE / DATE-TIME value into a local date and optional time. UTC values
-/// (`…Z`) are converted to local time (they were shown unconverted, an hour or two off).
-/// Floating/TZID times are shown as written (no tz database; usually the sender's local zone).
-fn parse_ics_datetime(raw: &str) -> Option<(chrono::NaiveDate, Option<chrono::NaiveTime>)> {
-    use chrono::{Local, NaiveDate, NaiveTime, TimeZone, Utc};
+/// (`…Z`) and times with a TZID whose VTIMEZONE is in the invite are converted to local time;
+/// floating times (and unknown zones) are shown as written.
+fn parse_ics_datetime(
+    raw: &str,
+    zone: Option<&IcsTimezone>,
+) -> Option<(chrono::NaiveDate, Option<chrono::NaiveTime>)> {
+    use chrono::{Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
     let raw = raw.trim();
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     let num = |a: usize, b: usize| digits.get(a..b)?.parse::<u32>().ok();
@@ -1312,20 +1591,31 @@ fn parse_ics_datetime(raw: &str) -> Option<(chrono::NaiveDate, Option<chrono::Na
         return Some((date, None));
     }
     let time = NaiveTime::from_hms_opt(num(8, 10)?, num(10, 12)?, num(12, 14).unwrap_or(0))?;
-    if raw.ends_with('Z') || raw.ends_with('z') {
-        let local = Utc
-            .from_utc_datetime(&date.and_time(time))
-            .with_timezone(&Local)
-            .naive_local();
-        return Some((local.date(), Some(local.time())));
+    let wall = date.and_time(time);
+    let utc = if raw.ends_with('Z') || raw.ends_with('z') {
+        Some(wall)
+    } else {
+        zone.and_then(|z| z.offset_at(wall))
+            .map(|off| wall - Duration::seconds(i64::from(off)))
+    };
+    match utc {
+        Some(utc) => {
+            let local = Utc
+                .from_utc_datetime(&utc)
+                .with_timezone(&Local)
+                .naive_local();
+            Some((local.date(), Some(local.time())))
+        }
+        None => Some((date, Some(time))),
     }
-    Some((date, Some(time)))
 }
 
-fn format_ics_when(start: &str, end: &str) -> String {
+type IcsWhen = Option<(chrono::NaiveDate, Option<chrono::NaiveTime>)>;
+
+fn format_ics_when(start: IcsWhen, end: IcsWhen) -> String {
     let d = |date: chrono::NaiveDate| date.format("%d.%m.%Y").to_string();
     let t = |time: chrono::NaiveTime| time.format("%H:%M").to_string();
-    match (parse_ics_datetime(start), parse_ics_datetime(end)) {
+    match (start, end) {
         (Some((d1, Some(t1))), Some((d2, Some(t2)))) if d1 == d2 => {
             format!("{} · {} – {}", d(d1), t(t1), t(t2))
         }
@@ -2116,6 +2406,56 @@ mod tests {
         assert_eq!(
             parse_ics_invite(tz).unwrap().when_label,
             "20.12.2026 · 10:00 – 10:45"
+        );
+        // TZID with its VTIMEZONE (as Outlook sends it): converted via the zone's rules.
+        let vtz = |tzid: &str, std: &str, dst: &str, start: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:{tzid}\r\n\
+                 BEGIN:STANDARD\r\nDTSTART:16010101T030000\r\nTZOFFSETFROM:{dst}\r\nTZOFFSETTO:{std}\r\n\
+                 RRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nEND:STANDARD\r\n\
+                 BEGIN:DAYLIGHT\r\nDTSTART:16010101T020000\r\nTZOFFSETFROM:{std}\r\nTZOFFSETTO:{dst}\r\n\
+                 RRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n\
+                 BEGIN:VEVENT\r\nSUMMARY:x\r\nDTSTART;TZID=\"{tzid}\":{start}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let utc_label = |y, mo, d, h| {
+            use chrono::TimeZone;
+            let t = chrono::Utc
+                .with_ymd_and_hms(y, mo, d, h, 0, 0)
+                .unwrap()
+                .with_timezone(&chrono::Local);
+            format!("{} · {}", t.format("%d.%m.%Y"), t.format("%H:%M"))
+        };
+        let berlin = |start: &str| vtz("W. Europe Standard Time", "+0100", "+0200", start);
+        assert_eq!(
+            parse_ics_invite(&berlin("20261220T100000"))
+                .unwrap()
+                .when_label,
+            utc_label(2026, 12, 20, 9)
+        );
+        assert_eq!(
+            parse_ics_invite(&berlin("20260720T100000"))
+                .unwrap()
+                .when_label,
+            utc_label(2026, 7, 20, 8)
+        );
+        // Last Sunday of March 2026 is the 29th: the day before is still winter time.
+        assert_eq!(
+            parse_ics_invite(&berlin("20260328T100000"))
+                .unwrap()
+                .when_label,
+            utc_label(2026, 3, 28, 9)
+        );
+        assert_eq!(
+            parse_ics_invite(&berlin("20260329T100000"))
+                .unwrap()
+                .when_label,
+            utc_label(2026, 3, 29, 8)
+        );
+        let ny = vtz("Eastern", "-0500", "-0400", "20261220T100000");
+        assert_eq!(
+            parse_ics_invite(&ny).unwrap().when_label,
+            utc_label(2026, 12, 20, 15)
         );
         let allday = "BEGIN:VEVENT\r\nSUMMARY:x\r\nDTSTART;VALUE=DATE:20261220\r\nDTEND;VALUE=DATE:20261223\r\nEND:VEVENT\r\n";
         assert_eq!(
