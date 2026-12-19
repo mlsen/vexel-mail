@@ -725,6 +725,8 @@ impl GraphBackend {
             attachments,
             invite,
             reply_to,
+            list_unsubscribe: None,
+            raw_headers: None,
         };
         store.upsert_message(&msg)
     }

@@ -2208,16 +2208,19 @@ dependencies = [
  "chrono",
  "clap",
  "libc",
+ "png",
  "serde_json",
  "smithay-client-toolkit",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "uuid",
  "vexel-mail-core",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
+ "zune-jpeg",
 ]
 
 [[package]]

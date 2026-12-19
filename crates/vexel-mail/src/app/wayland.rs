@@ -15,17 +15,18 @@ use smithay_client_toolkit::{
     shell::xdg::window::{Window, WindowConfigure, WindowHandler},
     shm::{Shm, ShmHandler},
 };
-use vexel_ui::FractionalScaleHandler;
+use vexel_mail_core::AppConfig;
+use vexel_ui::{ui_layout_scale, FractionalScaleHandler};
 use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
     Connection, QueueHandle,
 };
 
-use crate::ui::{FocusTarget, ReaderSelection};
+use crate::ui::{FocusTarget, ReaderSelection, UiHit};
 use crate::views::AppMode;
 
 use super::input::is_repeatable_keysym;
-use super::{MailApp, RepeatKey, BTN_LEFT};
+use super::{MailApp, RepeatKey, SplitterDrag, BTN_LEFT, BTN_RIGHT};
 
 impl CompositorHandler for MailApp {
     fn scale_factor_changed(
@@ -276,6 +277,23 @@ impl PointerHandler for MailApp {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_pos = (px, py);
+                    if let Some(which) = self.splitter_drag {
+                        let s = ui_layout_scale(bs);
+                        let phys_w = self.width as f32 * bs;
+                        match which {
+                            SplitterDrag::Sidebar => {
+                                let clamped = px.clamp(150.0 * s, phys_w * 0.34);
+                                self.sidebar_width = Some((clamped / s).round());
+                            }
+                            SplitterDrag::List => {
+                                let sb_w = self.sidebar_width.unwrap_or(212.0) * s;
+                                let clamped = (px - sb_w).clamp(220.0 * s, (phys_w - sb_w) * 0.52);
+                                self.list_width = Some((clamped / s).round());
+                            }
+                        }
+                        self.dirty = true;
+                        continue;
+                    }
                     if self.reader_dragging {
                         if let Some(pos) = self.renderer.reader_point_to_pos(
                             px,
@@ -301,14 +319,41 @@ impl PointerHandler for MailApp {
                 PointerEventKind::Leave { .. } => {
                     self.pointer_pos = (-1.0, -1.0);
                     self.reader_dragging = false;
+                    self.splitter_drag = None;
                     if self.hovered_hit.take().is_some() {
                         self.dirty = true;
+                    }
+                }
+                PointerEventKind::Press {
+                    button: BTN_RIGHT, ..
+                } => {
+                    self.pointer_pos = (px, py);
+                    if !self.any_modal_open() && self.mode == AppMode::Mail {
+                        if let Some(UiHit::SelectMessage(id)) = self.renderer.hit_test(px, py) {
+                            self.open_message_context_menu(id, px, py);
+                        } else if self.context_menu.open {
+                            self.context_menu.close();
+                            self.dirty = true;
+                        }
                     }
                 }
                 PointerEventKind::Press {
                     button: BTN_LEFT, ..
                 } => {
                     self.pointer_pos = (px, py);
+                    if !self.any_modal_open()
+                        && !self.context_menu.open
+                        && self.mode == AppMode::Mail
+                    {
+                        if self.renderer.sidebar_splitter.contains(px, py) {
+                            self.splitter_drag = Some(SplitterDrag::Sidebar);
+                            continue;
+                        }
+                        if self.renderer.list_splitter.contains(px, py) {
+                            self.splitter_drag = Some(SplitterDrag::List);
+                            continue;
+                        }
+                    }
                     if let Some(hit) = self.renderer.hit_test(px, py) {
                         self.reader_dragging = false;
                         self.handle_hit(hit);
@@ -373,6 +418,13 @@ impl PointerHandler for MailApp {
                 PointerEventKind::Release {
                     button: BTN_LEFT, ..
                 } => {
+                    if self.splitter_drag.take().is_some() {
+                        let mut cfg = AppConfig::load_or_default();
+                        cfg.sidebar_width = self.sidebar_width;
+                        cfg.list_width = self.list_width;
+                        let _ = cfg.save_default();
+                        self.dirty = true;
+                    }
                     if self.reader_dragging {
                         self.reader_dragging = false;
                         if self.reader_selection.is_some_and(|s| s.is_empty()) {
@@ -382,6 +434,19 @@ impl PointerHandler for MailApp {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.source_modal.open {
+                        if self.source_modal.viewport.contains(px, py) {
+                            let delta = if vertical.discrete != 0 {
+                                (vertical.discrete as f32) * 42.0 * bs
+                            } else {
+                                (vertical.absolute as f32) * 2.2 * bs
+                            };
+                            self.source_modal.scroll = (self.source_modal.scroll + delta)
+                                .clamp(0.0, self.source_modal.max_scroll);
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     if self.settings.open {
                         if self.settings.content_rect.contains(px, py) {
                             let delta = if vertical.discrete != 0 {

@@ -137,3 +137,8 @@ attempts.other = "{count} attempts · next at {time} · {error}"
 edit = "Edit"
 send_now = "Send now"
 auto_send_note = "Sent automatically as soon as the connection is back."
+
+[mail.views.source]
+title = "Source & Headers"
+copy = "Copy"
+close = "Close"

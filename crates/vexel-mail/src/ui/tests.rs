@@ -84,6 +84,9 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
     let mut folder_modal = FolderModalState::new();
     let mut event_modal = NewEventModalState::new();
     let mut contact_modal = NewContactModalState::new();
+    let mut source_modal = SourceModalState::new();
+    let context_menu = ContextMenuState::new();
+    let remote_images = crate::images::RemoteImageCache::new();
     let mut settings = SettingsState::default();
     let no_colors = HashMap::new();
     let settings_view = SettingsView {
@@ -139,6 +142,12 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         list_scroll: 0.0,
         reader_scroll: 0.0,
         reader_selection: None,
+        remote_images_allowed: false,
+        remote_images: &remote_images,
+        remote_images_rev: 0,
+        sidebar_width: None,
+        list_width: None,
+        context_menu: &context_menu,
         focus: FocusTarget::None,
         pointer_pos: (-1.0, -1.0),
     };
@@ -156,6 +165,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -189,6 +199,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -220,6 +231,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -245,6 +257,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -279,6 +292,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
             &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
+            &mut source_modal,
             &mut settings,
             &settings_view,
             1.0,
@@ -305,6 +319,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
             &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
+            &mut source_modal,
             &mut settings,
             &settings_view,
             1.0,
@@ -358,6 +373,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
             &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
+            &mut source_modal,
             &mut settings,
             &settings_view,
             1.0,
@@ -399,6 +415,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -432,6 +449,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
             &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
+            &mut source_modal,
             &mut settings,
             &settings_view,
             1.0,
@@ -621,6 +639,9 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
     let mut folder_modal = FolderModalState::new();
     let mut event_modal = NewEventModalState::new();
     let mut contact_modal = NewContactModalState::new();
+    let mut source_modal = SourceModalState::new();
+    let context_menu = ContextMenuState::new();
+    let remote_images = crate::images::RemoteImageCache::new();
     let mut settings = SettingsState::default();
     let no_colors = HashMap::new();
     let settings_view = SettingsView {
@@ -680,6 +701,12 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         list_scroll: 0.0,
         reader_scroll: 0.0,
         reader_selection: None,
+        remote_images_allowed: false,
+        remote_images: &remote_images,
+        remote_images_rev: 0,
+        sidebar_width: None,
+        list_width: None,
+        context_menu: &context_menu,
         focus: FocusTarget::ComposeTo,
         pointer_pos: (-1.0, -1.0),
     };
@@ -696,6 +723,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -746,6 +774,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -773,6 +802,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -802,6 +832,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -826,6 +857,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -847,6 +879,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -872,6 +905,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -913,6 +947,9 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
     let mut folder_modal = FolderModalState::new();
     let mut event_modal = NewEventModalState::new();
     let mut contact_modal = NewContactModalState::new();
+    let mut source_modal = SourceModalState::new();
+    let context_menu = ContextMenuState::new();
+    let remote_images = crate::images::RemoteImageCache::new();
     let mut settings = SettingsState::default();
     let no_colors = HashMap::new();
     let settings_view = SettingsView {
@@ -967,6 +1004,12 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
         list_scroll: 0.0,
         reader_scroll: 0.0,
         reader_selection: None,
+        remote_images_allowed: false,
+        remote_images: &remote_images,
+        remote_images_rev: 0,
+        sidebar_width: None,
+        list_width: None,
+        context_menu: &context_menu,
         focus: FocusTarget::ReaderFind,
         pointer_pos: (-1.0, -1.0),
     };
@@ -984,6 +1027,7 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
@@ -1067,8 +1111,110 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
         &mut folder_modal,
         &mut event_modal,
         &mut contact_modal,
+        &mut source_modal,
         &mut settings,
         &settings_view,
         1.0,
     );
+
+    // Source modal & context menu & splitters render cleanly
+    assert!(renderer.sidebar_splitter.w > 0.0);
+    assert!(renderer.list_splitter.w > 0.0);
+    source_modal.open_for(
+        selected_msg.subject.clone(),
+        selected_msg.formatted_source(),
+    );
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input,
+        &mut search,
+        &mut quick_reply,
+        &mut reader_find,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut source_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::SourceCopy));
+    assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::SourceClose));
+    source_modal.open = false;
+
+    // Image privacy banner + Unsubscribe + Source hit targets (wide reader fits all action buttons)
+    let mut wide_canvas = Canvas::new(1720, 860).unwrap();
+    let mut img_msg = selected_msg.clone();
+    img_msg.body_html = Some(
+        "<p>Hallo</p><img src=\"https://example.org/banner.png\" alt=\"Banner\" width=\"600\" height=\"200\"/>".into(),
+    );
+    img_msg.list_unsubscribe = Some("https://example.org/unsub".into());
+    input.selected_message = Some(&img_msg);
+    renderer.render(
+        &mut wide_canvas,
+        &mut text,
+        &input,
+        &mut search,
+        &mut quick_reply,
+        &mut reader_find,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut source_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::LoadRemoteImages));
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::TrustImageSender));
+    assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::Unsubscribe));
+    assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::ViewSource));
+
+    // Right-click context menu renders cleanly and populates action hits
+    let mut menu = ContextMenuState::new();
+    menu.open = true;
+    menu.x = 300.0;
+    menu.y = 200.0;
+    menu.items = vec![
+        ("Antworten".into(), UiHit::ReplyBtn, false),
+        ("Quelltext".into(), UiHit::ViewSource, false),
+        ("Löschen".into(), UiHit::DeleteBtn, true),
+    ];
+    input.context_menu = &menu;
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input,
+        &mut search,
+        &mut quick_reply,
+        &mut reader_find,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut source_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::ContextMenuClose));
+    assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::ViewSource));
 }

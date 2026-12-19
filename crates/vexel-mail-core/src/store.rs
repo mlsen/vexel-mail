@@ -185,6 +185,12 @@ impl MailStore {
             .execute("ALTER TABLE messages ADD COLUMN crypto_json TEXT", []);
         let _ = self
             .conn
+            .execute("ALTER TABLE messages ADD COLUMN list_unsubscribe TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE messages ADD COLUMN raw_headers TEXT", []);
+        let _ = self
+            .conn
             .execute("ALTER TABLE events ADD COLUMN reminder_minutes INTEGER", []);
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS outbox (
@@ -816,9 +822,10 @@ impl MailStore {
             INSERT INTO messages (
                 id, account_id, folder_id, remote_uid, sender_name, sender_email,
                 recipients_json, subject, snippet, body_text, body_html, html_synced,
-                received_at, unread, flagged, invite_json, reply_to_json, crypto_json
+                received_at, unread, flagged, invite_json, reply_to_json, crypto_json,
+                list_unsubscribe, raw_headers
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?16, ?17)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(id) DO UPDATE SET
                 folder_id = excluded.folder_id,
                 sender_name = excluded.sender_name,
@@ -836,7 +843,9 @@ impl MailStore {
                 invite_json = COALESCE(excluded.invite_json, invite_json),
                 reply_to_json = excluded.reply_to_json,
                 -- Graph re-syncs don't check signatures: keep a known result.
-                crypto_json = COALESCE(excluded.crypto_json, crypto_json)
+                crypto_json = COALESCE(excluded.crypto_json, crypto_json),
+                list_unsubscribe = COALESCE(excluded.list_unsubscribe, list_unsubscribe),
+                raw_headers = COALESCE(excluded.raw_headers, raw_headers)
             "#,
             params![
                 msg.id,
@@ -856,6 +865,8 @@ impl MailStore {
                 invite_json,
                 reply_to_json,
                 crypto_json,
+                msg.list_unsubscribe,
+                msg.raw_headers,
             ],
         )?;
 
@@ -904,7 +915,7 @@ impl MailStore {
                     m.id, m.account_id, a.protocol, m.folder_id, f.role, m.remote_uid,
                     m.sender_name, m.sender_email, m.recipients_json, m.subject,
                     m.snippet, m.body_text, m.body_html, m.received_at, m.unread, m.flagged, m.invite_json,
-                    m.reply_to_json, m.crypto_json
+                    m.reply_to_json, m.crypto_json, m.list_unsubscribe, m.raw_headers
                 FROM messages m
                 JOIN accounts a ON a.id = m.account_id
                 JOIN folders f ON f.id = m.folder_id
@@ -932,6 +943,8 @@ impl MailStore {
                         row.get::<_, Option<String>>(16)?,
                         row.get::<_, Option<String>>(17)?,
                         row.get::<_, Option<String>>(18)?,
+                        row.get::<_, Option<String>>(19)?,
+                        row.get::<_, Option<String>>(20)?,
                     ))
                 },
             )
@@ -957,6 +970,8 @@ impl MailStore {
             invite_json,
             reply_to_json,
             crypto_json,
+            list_unsubscribe,
+            raw_headers,
         )) = row
         else {
             return Ok(None);
@@ -998,6 +1013,8 @@ impl MailStore {
             crypto: crypto_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok()),
+            list_unsubscribe,
+            raw_headers,
         }))
     }
 
@@ -1130,6 +1147,8 @@ impl MailStore {
                     invite: None,
                     reply_to: Vec::new(),
                     crypto: None,
+                    list_unsubscribe: None,
+                    raw_headers: None,
                 },
                 att_count,
             ))
@@ -1292,6 +1311,8 @@ impl MailStore {
                 invite,
                 reply_to: Vec::new(),
                 crypto: None,
+                list_unsubscribe: None,
+                raw_headers: None,
             });
         }
 
@@ -1984,6 +2005,8 @@ impl MailStore {
             invite: None,
             reply_to: Vec::new(),
             crypto: None,
+            list_unsubscribe: None,
+            raw_headers: None,
         };
         self.upsert_message(&msg)?;
         Ok(msg)

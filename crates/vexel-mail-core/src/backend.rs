@@ -171,6 +171,8 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             }),
             reply_to: Vec::new(),
             crypto: None,
+            list_unsubscribe: None,
+            raw_headers: None,
         },
         Message {
             id: "msg-2".into(),
@@ -200,6 +202,8 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             invite: None,
             reply_to: Vec::new(),
             crypto: None,
+            list_unsubscribe: Some("https://github.com/notifications/unsubscribe-demo".into()),
+            raw_headers: None,
         },
         Message {
             id: "msg-3".into(),
@@ -227,6 +231,8 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             invite: None,
             reply_to: Vec::new(),
             crypto: None,
+            list_unsubscribe: None,
+            raw_headers: None,
         },
         Message {
             id: "msg-4".into(),
@@ -260,6 +266,8 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             invite: None,
             reply_to: Vec::new(),
             crypto: None,
+            list_unsubscribe: None,
+            raw_headers: None,
         },
         Message {
             id: "msg-5".into(),
@@ -293,6 +301,8 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             invite: None,
             reply_to: Vec::new(),
             crypto: None,
+            list_unsubscribe: None,
+            raw_headers: None,
         },
         Message {
             id: "msg-draft-1".into(),
@@ -315,6 +325,8 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             invite: None,
             reply_to: Vec::new(),
             crypto: None,
+            list_unsubscribe: None,
+            raw_headers: None,
         },
     ];
 

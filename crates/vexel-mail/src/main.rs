@@ -1,5 +1,6 @@
 mod app;
 mod cli;
+mod images;
 mod print;
 mod save;
 mod settings;
@@ -42,12 +43,13 @@ use wayland_client::{globals::registry_queue_init, Connection};
 
 use crate::app::{read_compose_autosave, MailApp, OUTBOX_RETRY_INTERVAL};
 use crate::cli::{run_account_cli, run_desktop_cli, Cli, CliCommand};
+use crate::images::RemoteImageCache;
 use crate::settings::SettingsState;
 use crate::theme::resolve_initial_theme;
 use crate::ui::{AccountModalState, ComposeState, FocusTarget, MailRenderer, ReaderFindState};
 use crate::views::{
-    AppMode, ContactFilter, FolderModalState, MoveFolderModalState, NewContactModalState,
-    NewEventModalState,
+    AppMode, ContactFilter, ContextMenuState, FolderModalState, MoveFolderModalState,
+    NewContactModalState, NewEventModalState, SourceModalState,
 };
 use crate::waker::Waker;
 use crate::worker::{SyncWorker, WorkerCmd};
@@ -245,6 +247,8 @@ fn main() {
         store_revision: 0,
         event_modal: NewEventModalState::new(),
         contact_modal: NewContactModalState::new(),
+        source_modal: SourceModalState::new(),
+        context_menu: ContextMenuState::new(),
         focus: FocusTarget::None,
         list_scroll: 0.0,
         reader_scroll: 0.0,
@@ -252,6 +256,13 @@ fn main() {
         reader_dragging: false,
         reader_last_click: None,
         reader_find: ReaderFindState::new(),
+        remote_images: RemoteImageCache::new(),
+        remote_images_rev: 0,
+        allowed_image_messages: HashSet::new(),
+        allowed_image_senders: cfg.allowed_image_senders.clone(),
+        sidebar_width: cfg.sidebar_width,
+        list_width: cfg.list_width,
+        splitter_drag: None,
         status_msg: String::new(),
         status_until: None,
         last_title: "VEXEL Mail".into(),
@@ -319,6 +330,7 @@ fn main() {
         app.poll_print_job();
         app.tick_spell();
         app.poll_decrypt_job();
+        app.poll_remote_images();
         app.check_reminders();
         app.tick_outbox();
         while let Some(rk) = app.key_repeater.poll() {

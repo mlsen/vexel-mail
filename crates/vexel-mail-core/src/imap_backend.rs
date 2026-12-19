@@ -445,6 +445,8 @@ impl ImapBackend {
                     invite: parsed.invite,
                     reply_to: parsed.reply_to,
                     crypto,
+                    list_unsubscribe: parsed.list_unsubscribe,
+                    raw_headers: parsed.raw_headers,
                 };
                 store.upsert_message(&msg)?;
                 if let Some((mid, refs)) = thread_ids {

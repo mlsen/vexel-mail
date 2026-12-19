@@ -30,6 +30,10 @@ pub struct ParsedMail {
     pub references: Vec<String>,
     /// `Reply-To` addresses.
     pub reply_to: Vec<String>,
+    /// `List-Unsubscribe` target (`https://...` preferred over `mailto:...`).
+    pub list_unsubscribe: Option<String>,
+    /// Raw RFC 822 header block (capped at 32 KiB) for "Original / Headers" inspection.
+    pub raw_headers: Option<String>,
 }
 
 pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
@@ -49,6 +53,8 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
             references: vec![],
             reply_to: vec![],
             invite: None,
+            list_unsubscribe: None,
+            raw_headers: extract_raw_headers(raw),
         };
     };
 
@@ -160,6 +166,10 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
     }
 
     let (message_id, references) = thread_ids_of(&parsed);
+    let raw_headers = extract_raw_headers(raw);
+    let list_unsubscribe = raw_headers
+        .as_deref()
+        .and_then(parse_list_unsubscribe_from_headers);
 
     ParsedMail {
         sender_name,
@@ -175,7 +185,71 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         message_id,
         references,
         reply_to,
+        list_unsubscribe,
+        raw_headers,
     }
+}
+
+/// Extracts the raw RFC 822 header block (up to 32 KiB) for source/header inspection.
+fn extract_raw_headers(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(raw.len());
+    let slice = &raw[..end.min(32 * 1024)];
+    let text = String::from_utf8_lossy(slice)
+        .replace("\r\n", "\n")
+        .trim_end()
+        .to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Extracts a safe RFC 2369 `List-Unsubscribe` target (`https://` preferred over `mailto:`).
+pub fn parse_list_unsubscribe_from_headers(headers: &str) -> Option<String> {
+    let mut val = String::new();
+    let mut collecting = false;
+    for line in headers.lines() {
+        if collecting {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                val.push(' ');
+                val.push_str(line.trim());
+                continue;
+            } else {
+                break;
+            }
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("list-unsubscribe") {
+                val.push_str(v.trim());
+                collecting = true;
+            }
+        }
+    }
+    if val.is_empty() {
+        return None;
+    }
+    let mut https_target = None;
+    let mut mailto_target = None;
+    let mut rest = val.as_str();
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else {
+            break;
+        };
+        let uri = after[..close].trim();
+        let low = uri.to_ascii_lowercase();
+        if low.starts_with("https://") && https_target.is_none() {
+            https_target = Some(uri.to_string());
+        } else if low.starts_with("mailto:") && mailto_target.is_none() {
+            mailto_target = Some(uri.to_string());
+        }
+        rest = &after[close + 1..];
+    }
+    https_target.or(mailto_target)
 }
 
 fn thread_ids_of(parsed: &mail_parser::Message<'_>) -> (Option<String>, Vec<String>) {
@@ -614,5 +688,19 @@ mod review_tests {
                 .unwrap();
         assert_eq!(intent.to, vec!["marius+news@example.org".to_string()]);
         assert_eq!(intent.subject, "a+b c");
+    }
+
+    #[test]
+    fn list_unsubscribe_and_raw_headers_are_extracted() {
+        let raw = b"From: News <news@shop.de>\r\nList-Unsubscribe: <mailto:unsub@shop.de>,\r\n <https://shop.de/unsub?id=42>\r\nSubject: Deal\r\n\r\nHallo\r\n";
+        let p = parse_rfc822(raw);
+        assert_eq!(
+            p.list_unsubscribe.as_deref(),
+            Some("https://shop.de/unsub?id=42")
+        );
+        assert!(p
+            .raw_headers
+            .as_deref()
+            .is_some_and(|h| h.contains("List-Unsubscribe:")));
     }
 }

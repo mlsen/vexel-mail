@@ -30,10 +30,11 @@ use crate::settings::{
     render_settings, CryptoChoice, SettingsChange, SettingsPage, SettingsState, SettingsView,
 };
 use crate::views::{
-    render_auto_reply_modal, render_calendar_view, render_contacts_view, render_folder_modal,
-    render_move_folder_modal, render_new_contact_modal, render_new_event_modal,
-    render_outbox_modal, AppMode, AutoReplyModalState, ContactFilter, FolderModalState,
-    MoveFolderModalState, NewContactModalState, NewEventModalState, ViewPalette,
+    render_auto_reply_modal, render_calendar_view, render_contacts_view, render_context_menu,
+    render_folder_modal, render_move_folder_modal, render_new_contact_modal,
+    render_new_event_modal, render_outbox_modal, render_source_modal, AppMode, AutoReplyModalState,
+    ContactFilter, ContextMenuState, FolderModalState, MoveFolderModalState, NewContactModalState,
+    NewEventModalState, SourceModalState, ViewPalette,
 };
 use crate::wizard::{render_account_wizard, WizardStep};
 
@@ -340,6 +341,13 @@ pub enum UiHit {
     ReaderFindPrev,
     ReaderFindNext,
     ReaderFindClose,
+    LoadRemoteImages,
+    TrustImageSender,
+    Unsubscribe,
+    ViewSource,
+    SourceCopy,
+    SourceClose,
+    ContextMenuClose,
 }
 
 #[derive(Debug, Clone)]
@@ -495,6 +503,12 @@ pub struct MailRenderInput<'a> {
     pub list_scroll: f32,
     pub reader_scroll: f32,
     pub reader_selection: Option<ReaderSelection>,
+    pub remote_images_allowed: bool,
+    pub remote_images: &'a crate::images::RemoteImageCache,
+    pub remote_images_rev: u64,
+    pub sidebar_width: Option<f32>,
+    pub list_width: Option<f32>,
+    pub context_menu: &'a ContextMenuState,
     pub focus: FocusTarget,
     pub pointer_pos: (f32, f32),
 }
@@ -503,6 +517,8 @@ pub struct MailRenderer {
     hits: Vec<(UiRect, UiHit)>,
     pub list_viewport: UiRect,
     pub reader_viewport: UiRect,
+    pub sidebar_splitter: UiRect,
+    pub list_splitter: UiRect,
     pub list_max_scroll: f32,
     pub reader_max_scroll: f32,
     pub(super) reader_content_rect: UiRect,
@@ -525,6 +541,8 @@ impl MailRenderer {
             hits: Vec::with_capacity(96),
             list_viewport: UiRect::default(),
             reader_viewport: UiRect::default(),
+            sidebar_splitter: UiRect::default(),
+            list_splitter: UiRect::default(),
             list_max_scroll: 0.0,
             reader_max_scroll: 0.0,
             reader_content_rect: UiRect::default(),
@@ -564,6 +582,7 @@ impl MailRenderer {
         folder_modal: &mut FolderModalState,
         event_modal: &mut NewEventModalState,
         contact_modal: &mut NewContactModalState,
+        source_modal: &mut SourceModalState,
         settings: &mut SettingsState,
         settings_view: &SettingsView<'_>,
         buf_scale: f32,
@@ -618,13 +637,23 @@ impl MailRenderer {
         let body_y = toolbar_h;
         let body_h = (h - toolbar_h - status_h).max(1.0);
 
-        let sidebar_w = (212.0 * s).min(w * 0.24).max(150.0 * s).round();
-        let list_w = (324.0 * s)
-            .min((w - sidebar_w) * 0.44)
+        let sidebar_w = (input.sidebar_width.unwrap_or(212.0) * s)
+            .min(w * 0.34)
+            .max(150.0 * s)
+            .round();
+        let list_w = (input.list_width.unwrap_or(324.0) * s)
+            .min((w - sidebar_w) * 0.52)
             .max(220.0 * s)
             .round();
         let reader_x = sidebar_w + list_w;
         let reader_w = (w - reader_x).max(1.0);
+        if input.mode == AppMode::Mail {
+            self.sidebar_splitter = UiRect::new(sidebar_w - 3.0 * s, body_y, 6.0 * s, body_h);
+            self.list_splitter = UiRect::new(reader_x - 3.0 * s, body_y, 6.0 * s, body_h);
+        } else {
+            self.sidebar_splitter = UiRect::default();
+            self.list_splitter = UiRect::default();
+        }
 
         let pal = ViewPalette {
             theme,
@@ -732,6 +761,25 @@ impl MailRenderer {
             self.render_sidebar(canvas, text, input, &ctx);
             self.render_mail_list(canvas, text, input, search_input, &ctx);
             self.render_reader_pane(canvas, text, input, quick_reply_input, reader_find, &ctx);
+            // Highlight resizable splitters softly on hover
+            if self.sidebar_splitter.contains(mx, my) {
+                canvas.fill_rect(
+                    sidebar_w - 1.5,
+                    body_y,
+                    3.0,
+                    body_h,
+                    c_accent.with_alpha(130),
+                );
+            }
+            if self.list_splitter.contains(mx, my) {
+                canvas.fill_rect(
+                    reader_x - 1.5,
+                    body_y,
+                    3.0,
+                    body_h,
+                    c_accent.with_alpha(130),
+                );
+            }
         }
 
         self.render_toolbar(canvas, text, input, search_input, &ctx);
@@ -765,9 +813,23 @@ impl MailRenderer {
             || input.outbox_open
             || event_modal.open
             || contact_modal.open
+            || source_modal.open
         {
             self.hits
                 .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
+        }
+        if source_modal.open {
+            render_source_modal(
+                canvas,
+                text,
+                &pal,
+                source_modal,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
         }
         if input.outbox_open {
             render_outbox_modal(
@@ -874,6 +936,19 @@ impl MailRenderer {
                 &mut account_modal.auto_reply,
                 &name,
                 input.focus,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
+        if input.context_menu.open {
+            render_context_menu(
+                canvas,
+                text,
+                &pal,
+                input.context_menu,
                 input.pointer_pos,
                 w,
                 h,

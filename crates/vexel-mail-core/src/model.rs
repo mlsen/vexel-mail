@@ -331,6 +331,12 @@ pub struct Message {
     /// OpenPGP / S/MIME state (signature check, encryption), if the mail uses either.
     #[serde(default)]
     pub crypto: Option<CryptoInfo>,
+    /// RFC 2369 `List-Unsubscribe` target (`https://...` or `mailto:...`).
+    #[serde(default)]
+    pub list_unsubscribe: Option<String>,
+    /// Raw RFC 822 headers (when synced from IMAP/MIME) for source inspection.
+    #[serde(default)]
+    pub raw_headers: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +452,39 @@ impl CryptoInfo {
 }
 
 impl Message {
+    /// Full inspectable source view (RFC 822 headers if available, else synthesized headers,
+    /// followed by raw HTML or plain body).
+    pub fn formatted_source(&self) -> String {
+        let mut out = String::new();
+        if let Some(ref hdrs) = self.raw_headers {
+            out.push_str(hdrs.trim_end());
+        } else {
+            out.push_str(&format!(
+                "From: {} <{}>\n",
+                self.sender_name, self.sender_email
+            ));
+            if !self.recipients.is_empty() {
+                out.push_str(&format!("To: {}\n", self.recipients.join(", ")));
+            }
+            if !self.reply_to.is_empty() {
+                out.push_str(&format!("Reply-To: {}\n", self.reply_to.join(", ")));
+            }
+            out.push_str(&format!("Subject: {}\n", self.subject));
+            out.push_str(&format!("Date: {}\n", self.received_at.to_rfc2822()));
+            if let Some(ref unsub) = self.list_unsubscribe {
+                out.push_str(&format!("List-Unsubscribe: <{unsub}>\n"));
+            }
+            out.push_str(&format!("X-Remote-UID: {}", self.remote_uid));
+        }
+        out.push_str("\n\n");
+        if let Some(ref html) = self.body_html {
+            out.push_str(html);
+        } else {
+            out.push_str(&self.body_text);
+        }
+        out
+    }
+
     /// Where "Antworten" sends to: the `Reply-To` addresses if the sender set any; for a mail
     /// we sent ourselves (Gesendet, Entwürfe), its recipients rather than our own address.
     pub fn reply_addresses(&self) -> Vec<String> {
@@ -1304,6 +1343,8 @@ mod subject_tests {
             invite: None,
             reply_to: vec![],
             crypto: None,
+            list_unsubscribe: None,
+            raw_headers: None,
         };
         assert_eq!(m.reply_addresses(), vec!["noreply@shop.de"]);
         m.reply_to = vec!["support@shop.de".into()];

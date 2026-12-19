@@ -985,3 +985,296 @@ pub fn render_outbox_modal(
         },
     );
 }
+
+pub struct SourceModalState {
+    pub open: bool,
+    pub subject: String,
+    pub lines: Vec<String>,
+    pub raw: String,
+    pub scroll: f32,
+    pub max_scroll: f32,
+    pub viewport: UiRect,
+}
+
+impl SourceModalState {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            subject: String::new(),
+            lines: Vec::new(),
+            raw: String::new(),
+            scroll: 0.0,
+            max_scroll: 0.0,
+            viewport: UiRect::default(),
+        }
+    }
+
+    pub fn open_for(&mut self, subject: String, source: String) {
+        self.subject = subject;
+        self.lines = source.lines().map(String::from).collect();
+        self.raw = source;
+        self.scroll = 0.0;
+        self.max_scroll = 0.0;
+        self.open = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_source_modal(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    pal: &ViewPalette<'_>,
+    modal: &mut SourceModalState,
+    pointer: (f32, f32),
+    w: f32,
+    h: f32,
+    s: f32,
+    hits: &mut Vec<(UiRect, UiHit)>,
+) {
+    let (mx, my) = pointer;
+    canvas.fill_rect(0.0, 0.0, w, h, Color::rgba(10, 12, 20, 140));
+    let mw = (760.0 * s).min(w - 40.0 * s);
+    let mh = (560.0 * s).min(h - 60.0 * s);
+    let mx0 = ((w - mw) * 0.5).round();
+    let my0 = ((h - mh) * 0.5).round();
+
+    canvas.fill_rounded_rect(mx0, my0, mw, mh, 10.0 * s, pal.bg);
+    canvas.stroke_rounded_rect(mx0, my0, mw, mh, 10.0 * s, 1.0, pal.border_soft);
+
+    let hdr_h = 38.0 * s;
+    canvas.fill_rounded_rect(mx0, my0, mw, hdr_h, 10.0 * s, pal.titlebar);
+    canvas.fill_rect(mx0, my0 + hdr_h - 1.0, mw, 1.0, pal.border_soft);
+
+    let title = format!("{} — {}", t("mail.views.source.title"), modal.subject);
+    text.draw_text_ellipsized(
+        canvas,
+        &title,
+        (mx0 + 14.0 * s) as i32,
+        my0 as i32,
+        (mw - 54.0 * s) as i32,
+        hdr_h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 12.6 * s,
+            bold: true,
+            color: pal.text,
+            ..TextStyle::default()
+        },
+    );
+
+    let close_r = UiRect::new(mx0 + mw - 32.0 * s, my0 + 7.0 * s, 24.0 * s, 24.0 * s);
+    if close_r.contains(mx, my) {
+        canvas.fill_rounded_rect(
+            close_r.x,
+            close_r.y,
+            close_r.w,
+            close_r.h,
+            5.0 * s,
+            pal.hover,
+        );
+    }
+    text.draw_text(
+        canvas,
+        "✕",
+        close_r.x as i32,
+        close_r.y as i32,
+        close_r.w as i32,
+        close_r.h as i32,
+        TextStyle {
+            font_family: pal.ui_font,
+            size: 12.0 * s,
+            color: pal.text_muted,
+            align: TextAlign::Center,
+            ..TextStyle::default()
+        },
+    );
+    hits.push((close_r, UiHit::SourceClose));
+
+    let footer_h = 46.0 * s;
+    let body_x = mx0 + 12.0 * s;
+    let body_y = my0 + hdr_h + 10.0 * s;
+    let body_w = (mw - 24.0 * s).max(120.0 * s);
+    let body_h = (mh - hdr_h - footer_h - 16.0 * s).max(80.0 * s);
+    modal.viewport = UiRect::new(body_x, body_y, body_w, body_h);
+
+    canvas.fill_rounded_rect(body_x, body_y, body_w, body_h, 6.0 * s, pal.surface);
+    canvas.stroke_rounded_rect(
+        body_x,
+        body_y,
+        body_w,
+        body_h,
+        6.0 * s,
+        1.0,
+        pal.border_soft,
+    );
+
+    let line_h = (16.5 * s).round().max(12.0);
+    let pad = 10.0 * s;
+    let total_h = modal.lines.len() as f32 * line_h + pad * 2.0;
+    modal.max_scroll = (total_h - body_h).max(0.0);
+    modal.scroll = modal.scroll.clamp(0.0, modal.max_scroll);
+
+    let clip_top = body_y + 4.0 * s;
+    let clip_bot = body_y + body_h - 4.0 * s;
+    let start_idx = ((modal.scroll - pad).max(0.0) / line_h).floor() as usize;
+    for (idx, line) in modal.lines.iter().enumerate().skip(start_idx) {
+        let ly = body_y + pad + idx as f32 * line_h - modal.scroll;
+        if ly >= clip_bot {
+            break;
+        }
+        if ly + line_h <= clip_top {
+            continue;
+        }
+        let is_hdr = line.contains(':') && !line.starts_with(' ') && !line.starts_with('<');
+        text.draw_text_ellipsized(
+            canvas,
+            line,
+            (body_x + pad) as i32,
+            ly as i32,
+            (body_w - pad * 2.0 - 8.0 * s) as i32,
+            line_h as i32,
+            TextStyle {
+                font_family: pal.mono_font,
+                monospace: true,
+                size: 10.8 * s,
+                color: if is_hdr { pal.info } else { pal.text_sec },
+                ..TextStyle::default()
+            },
+        );
+    }
+
+    let copy_w = 104.0 * s;
+    let close_btn_w = 104.0 * s;
+    let fy = my0 + mh - 36.0 * s;
+    let fh = 26.0 * s;
+    let close_btn_r = UiRect::new(mx0 + mw - 12.0 * s - close_btn_w, fy, close_btn_w, fh);
+    let copy_r = UiRect::new(close_btn_r.x - 8.0 * s - copy_w, fy, copy_w, fh);
+    draw_subtle_button(
+        canvas,
+        text,
+        copy_r,
+        &t("mail.views.source.copy"),
+        copy_r.contains(mx, my),
+        pal.surface,
+        pal.accent_soft,
+        pal.accent_border,
+        pal.accent,
+        pal.ui_font,
+        11.2 * s,
+        s,
+    );
+    hits.push((copy_r, UiHit::SourceCopy));
+    draw_subtle_button(
+        canvas,
+        text,
+        close_btn_r,
+        &t("mail.views.source.close"),
+        close_btn_r.contains(mx, my),
+        pal.surface,
+        pal.hover,
+        pal.border_soft,
+        pal.text,
+        pal.ui_font,
+        11.2 * s,
+        s,
+    );
+    hits.push((close_btn_r, UiHit::SourceClose));
+}
+
+pub struct ContextMenuState {
+    pub open: bool,
+    pub x: f32,
+    pub y: f32,
+    pub items: Vec<(String, UiHit, bool)>,
+}
+
+impl ContextMenuState {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            x: 0.0,
+            y: 0.0,
+            items: Vec::new(),
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.items.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_context_menu(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    pal: &ViewPalette<'_>,
+    menu: &ContextMenuState,
+    pointer: (f32, f32),
+    w: f32,
+    h: f32,
+    s: f32,
+    hits: &mut Vec<(UiRect, UiHit)>,
+) {
+    if !menu.open || menu.items.is_empty() {
+        return;
+    }
+    let (mx, my) = pointer;
+    hits.push((UiRect::new(0.0, 0.0, w, h), UiHit::ContextMenuClose));
+
+    let mw = (188.0 * s).round();
+    let row_h = (27.0 * s).round();
+    let pad = (5.0 * s).round();
+    let mh = menu.items.len() as f32 * row_h + pad * 2.0;
+    let x0 = menu.x.min((w - mw - 8.0 * s).max(4.0));
+    let y0 = menu.y.min((h - mh - 8.0 * s).max(4.0));
+
+    canvas.fill_rounded_rect(
+        x0 + 2.0 * s,
+        y0 + 3.0 * s,
+        mw,
+        mh,
+        7.0 * s,
+        Color::rgba(0, 0, 0, 75),
+    );
+    canvas.fill_rounded_rect(x0, y0, mw, mh, 7.0 * s, pal.surface);
+    canvas.stroke_rounded_rect(x0, y0, mw, mh, 7.0 * s, 1.0, pal.border_soft);
+
+    for (idx, (label, hit, danger)) in menu.items.iter().enumerate() {
+        let r = UiRect::new(
+            x0 + 4.0 * s,
+            y0 + pad + idx as f32 * row_h,
+            mw - 8.0 * s,
+            row_h,
+        );
+        if r.contains(mx, my) {
+            canvas.fill_rounded_rect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                5.0 * s,
+                if *danger {
+                    pal.err.with_alpha(36)
+                } else {
+                    pal.accent_soft
+                },
+            );
+        }
+        text.draw_text_ellipsized(
+            canvas,
+            label,
+            (r.x + 10.0 * s) as i32,
+            r.y as i32,
+            (r.w - 16.0 * s) as i32,
+            r.h as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 11.4 * s,
+                color: if *danger { pal.err } else { pal.text },
+                ..TextStyle::default()
+            },
+        );
+        hits.push((r, hit.clone()));
+    }
+}

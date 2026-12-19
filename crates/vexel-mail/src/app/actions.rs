@@ -1951,6 +1951,13 @@ impl MailApp {
     }
 
     pub(super) fn handle_hit(&mut self, hit: UiHit) {
+        if self.context_menu.open {
+            self.context_menu.close();
+            if matches!(hit, UiHit::ContextMenuClose) {
+                self.dirty = true;
+                return;
+            }
+        }
         if self.armed_delete.is_some()
             && !matches!(
                 hit,
@@ -2841,7 +2848,121 @@ impl MailApp {
             UiHit::ReaderFindPrev => self.step_reader_find(-1),
             UiHit::ReaderFindNext => self.step_reader_find(1),
             UiHit::ReaderFindClose => self.close_reader_find(),
+            UiHit::LoadRemoteImages => {
+                if let Some(id) = self.selected_id.clone() {
+                    self.allowed_image_messages.insert(id);
+                    self.request_allowed_images();
+                    self.dirty = true;
+                }
+            }
+            UiHit::TrustImageSender => {
+                if let Some(msg) = self.selected_message().cloned() {
+                    self.allowed_image_messages.insert(msg.id.clone());
+                    let mut cfg = AppConfig::load_or_default();
+                    if cfg.allow_image_sender(&msg.sender_email) {
+                        let _ = cfg.save_default();
+                    }
+                    self.allowed_image_senders = cfg.allowed_image_senders;
+                    self.request_allowed_images();
+                    self.set_status(tf(
+                        "mail.app.status.images_trusted",
+                        &[("sender", &msg.sender_email)],
+                    ));
+                }
+            }
+            UiHit::Unsubscribe => {
+                if let Some(target) = self
+                    .selected_message()
+                    .and_then(|m| m.list_unsubscribe.clone())
+                {
+                    if target.to_ascii_lowercase().starts_with("mailto:") {
+                        if let Some(intent) = parse_mailto_uri(&target) {
+                            self.open_mailto_intent(&intent);
+                        }
+                    } else if target.to_ascii_lowercase().starts_with("https://") {
+                        spawn_detached(Command::new("xdg-open").arg(&target));
+                        self.set_status(t("mail.app.status.unsubscribe_opened"));
+                    }
+                }
+            }
+            UiHit::ViewSource => {
+                if let Some(msg) = self.selected_message().cloned() {
+                    self.source_modal
+                        .open_for(msg.subject.clone(), msg.formatted_source());
+                    self.dirty = true;
+                }
+            }
+            UiHit::SourceCopy => {
+                if write_clipboard_text(&self.source_modal.raw) {
+                    self.set_status(t("mail.app.status.source_copied"));
+                }
+            }
+            UiHit::SourceClose => {
+                self.source_modal.open = false;
+                self.dirty = true;
+            }
+            UiHit::ContextMenuClose => {
+                self.context_menu.close();
+                self.dirty = true;
+            }
         }
+    }
+
+    pub(super) fn open_message_context_menu(&mut self, msg_id: String, x: f32, y: f32) {
+        if !self.multi_selected.contains(&msg_id) {
+            self.clear_multi_selection();
+            self.select_message_by_id(msg_id);
+        }
+        let Some(msg) = self.selected_message() else {
+            return;
+        };
+        let mut items = vec![
+            (t("mail.ui.reader.reply"), UiHit::ReplyBtn, false),
+            (t("mail.ui.reader.reply_all"), UiHit::ReplyAllBtn, false),
+            (t("mail.ui.reader.forward"), UiHit::ForwardBtn, false),
+            (
+                if msg.unread {
+                    t("mail.ui.reader.mark_read")
+                } else {
+                    t("mail.ui.reader.mark_unread")
+                },
+                UiHit::ToggleUnreadBtn,
+                false,
+            ),
+            (
+                if msg.flagged {
+                    t("mail.ui.selection.unflag")
+                } else {
+                    t("mail.ui.selection.flag")
+                },
+                UiHit::FlagBtn,
+                false,
+            ),
+            (t("mail.ui.reader.archive"), UiHit::ArchiveBtn, false),
+            (t("mail.ui.reader.move"), UiHit::MoveBtn, false),
+            (
+                if msg.folder_role == FolderRole::Spam {
+                    t("mail.ui.reader.not_spam")
+                } else {
+                    t("mail.ui.reader.spam")
+                },
+                UiHit::SpamBtn,
+                false,
+            ),
+            (t("mail.ui.reader.source"), UiHit::ViewSource, false),
+            (t("mail.ui.reader.delete"), UiHit::DeleteBtn, true),
+        ];
+        if msg.list_unsubscribe.is_some() {
+            items.insert(
+                8,
+                (t("mail.ui.reader.unsubscribe"), UiHit::Unsubscribe, false),
+            );
+        }
+        self.context_menu.x = x;
+        self.context_menu.y = y;
+        self.context_menu.items = items;
+        self.context_menu.open = true;
+        self.dirty = true;
     }
 
     pub(super) fn open_reader_find(&mut self) {

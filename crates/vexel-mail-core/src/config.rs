@@ -303,6 +303,15 @@ pub struct AppConfig {
     /// unset: the one VEXEL Mail was built with (`VEXEL_MAIL_M365_CLIENT_ID`), if any.
     #[serde(default)]
     pub m365_client_id: Option<String>,
+    /// Sender email addresses whose remote images load automatically in the reader.
+    #[serde(default)]
+    pub allowed_image_senders: Vec<String>,
+    /// Custom left sidebar width (logical px at 1x scale).
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
+    /// Custom message list width (logical px at 1x scale).
+    #[serde(default)]
+    pub list_width: Option<f32>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
 }
@@ -316,6 +325,24 @@ impl AppConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
+    }
+
+    pub fn is_image_sender_allowed(&self, email: &str) -> bool {
+        let needle = email.trim().to_ascii_lowercase();
+        !needle.is_empty()
+            && self
+                .allowed_image_senders
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case(&needle))
+    }
+
+    pub fn allow_image_sender(&mut self, email: &str) -> bool {
+        let clean = email.trim().to_ascii_lowercase();
+        if clean.is_empty() || self.is_image_sender_allowed(&clean) {
+            return false;
+        }
+        self.allowed_image_senders.push(clean);
+        true
     }
 }
 
@@ -346,6 +373,9 @@ impl Default for AppConfig {
             spell_lang: None,
             notify_new_mail: true,
             m365_client_id: None,
+            allowed_image_senders: Vec::new(),
+            sidebar_width: None,
+            list_width: None,
             accounts: Vec::new(),
         }
     }

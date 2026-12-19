@@ -207,6 +207,22 @@ impl MailApp {
         }
 
         if ctrl && keysym == Keysym::comma && !self.account_modal.auto_reply.open {
+            if self.context_menu.open {
+                if keysym == Keysym::Escape {
+                    self.context_menu.close();
+                    self.dirty = true;
+                }
+                return;
+            }
+            if self.source_modal.open {
+                if keysym == Keysym::Escape {
+                    self.source_modal.open = false;
+                    self.dirty = true;
+                } else if ctrl && matches!(keysym, Keysym::c | Keysym::C) {
+                    self.handle_hit(UiHit::SourceCopy);
+                }
+                return;
+            }
             if self.settings.open {
                 self.close_settings();
             } else {
@@ -655,6 +671,11 @@ impl MailApp {
             if ctrl && matches!(keysym, Keysym::k | Keysym::K) {
                 self.focus = FocusTarget::Search;
                 self.dirty = true;
+            }
+            if alt && !ctrl && matches!(keysym, Keysym::u | Keysym::U) && self.mode == AppMode::Mail
+            {
+                self.handle_hit(UiHit::ViewSource);
+                return;
             }
             if ctrl && self.mode == AppMode::Mail {
                 match keysym {

@@ -85,6 +85,8 @@ pub(super) struct ReaderLayoutCache {
     /// mail must invalidate the layout, not only a different message id.
     content_key: (usize, usize, bool, usize),
     external_images: usize,
+    images_allowed: bool,
+    images_rev: u64,
     has_html: bool,
     body_max_w: i32,
     scale_tenths: u32,
@@ -96,6 +98,20 @@ pub(super) struct ReaderLayoutCache {
 impl MailRenderer {
     pub fn reader_content_rect(&self) -> UiRect {
         self.reader_content_rect
+    }
+
+    pub fn reader_image_urls(&self) -> Vec<String> {
+        let Some(layout) = self.reader_cache.as_ref() else {
+            return Vec::new();
+        };
+        layout
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.block {
+                RichBlock::Image { url, .. } => Some(url.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Maps a screen pointer position inside the reader pane to a `(block, byte)` cursor.
@@ -485,6 +501,8 @@ impl MailRenderer {
                 c.message_id == msg.id
                     && c.content_key == content_key
                     && c.has_html == has_html
+                    && c.images_allowed == input.remote_images_allowed
+                    && (!input.remote_images_allowed || c.images_rev == input.remote_images_rev)
                     && c.body_max_w == body_max_w
                     && c.scale_tenths == scale_tenths
             });
@@ -502,7 +520,7 @@ impl MailRenderer {
                     .as_deref()
                     .map(count_external_images)
                     .unwrap_or(0);
-                if external_images > 0 {
+                if external_images > 0 && !input.remote_images_allowed {
                     cur_y += 30.0 * s + 10.0 * s;
                 }
                 if msg.crypto.is_some() {
@@ -523,7 +541,15 @@ impl MailRenderer {
                         && idx + 1 < block_count
                         && quote_depths[idx + 1] == cur_qd;
                     let (mut block_h, mut gap_after, layout_meta) = layout_rich_block(
-                        text, &block, body_max_w, join_top, ui_font, mono_font, s,
+                        text,
+                        &block,
+                        body_max_w,
+                        join_top,
+                        input.remote_images_allowed,
+                        input.remote_images,
+                        ui_font,
+                        mono_font,
+                        s,
                     );
                     if join_top {
                         block_h = (block_h - 3.0 * s).max(16.0 * s);
@@ -561,6 +587,8 @@ impl MailRenderer {
                     message_id: msg.id.clone(),
                     content_key,
                     external_images,
+                    images_allowed: input.remote_images_allowed,
+                    images_rev: input.remote_images_rev,
                     has_html,
                     body_max_w,
                     scale_tenths,
@@ -830,7 +858,7 @@ impl MailRenderer {
 
             // Blocked External Images Privacy Banner
             let blocked_imgs = self.reader_cache.as_ref().map_or(0, |c| c.external_images);
-            if blocked_imgs > 0 {
+            if blocked_imgs > 0 && !input.remote_images_allowed {
                 let bh = 30.0 * s;
                 if banner_y + bh > content_y0 && banner_y < clip_bottom {
                     canvas.fill_rounded_rect(
@@ -850,14 +878,77 @@ impl MailRenderer {
                         1.0,
                         c_info.with_alpha(70),
                     );
-                    let open_w = 124.0 * s;
+                    let load_w = 88.0 * s;
+                    let trust_w = 132.0 * s;
+                    let open_w = 112.0 * s;
+                    let show_trust = body_max_w as f32 >= 480.0 * s;
+                    let show_browser = body_max_w as f32 >= 360.0 * s;
+                    let mut right_x = rx + body_max_w as f32 - 6.0 * s;
+                    if show_browser {
+                        let br =
+                            UiRect::new(right_x - open_w, banner_y + 4.0 * s, open_w, 22.0 * s);
+                        draw_subtle_button(
+                            canvas,
+                            text,
+                            br,
+                            &t("mail.ui.reader.load_in_browser"),
+                            br.contains(mx, my),
+                            c_bg,
+                            c_info.with_alpha(36),
+                            c_border_soft,
+                            c_info,
+                            ui_font,
+                            10.2 * s,
+                            s,
+                        );
+                        self.hits.push((br, UiHit::OpenHtmlInBrowser));
+                        right_x = br.x - 5.0 * s;
+                    }
+                    if show_trust {
+                        let tr =
+                            UiRect::new(right_x - trust_w, banner_y + 4.0 * s, trust_w, 22.0 * s);
+                        draw_subtle_button(
+                            canvas,
+                            text,
+                            tr,
+                            &t("mail.ui.reader.always_sender"),
+                            tr.contains(mx, my),
+                            c_bg,
+                            c_accent_soft,
+                            c_border_soft,
+                            c_text,
+                            ui_font,
+                            10.2 * s,
+                            s,
+                        );
+                        self.hits.push((tr, UiHit::TrustImageSender));
+                        right_x = tr.x - 5.0 * s;
+                    }
+                    let lr = UiRect::new(right_x - load_w, banner_y + 4.0 * s, load_w, 22.0 * s);
+                    draw_subtle_button(
+                        canvas,
+                        text,
+                        lr,
+                        &t("mail.ui.reader.load_images"),
+                        lr.contains(mx, my),
+                        c_bg,
+                        c_info.with_alpha(48),
+                        c_info.with_alpha(120),
+                        c_info,
+                        ui_font,
+                        10.2 * s,
+                        s,
+                    );
+                    self.hits.push((lr, UiHit::LoadRemoteImages));
+                    right_x = lr.x - 8.0 * s;
+
                     let label = tn("mail.ui.reader.blocked_images", blocked_imgs);
                     text.draw_text_ellipsized(
                         canvas,
                         &label,
                         (rx + 10.0 * s) as i32,
                         banner_y as i32,
-                        (body_max_w as f32 - open_w - 20.0 * s).max(60.0) as i32,
+                        (right_x - (rx + 10.0 * s)).max(40.0) as i32,
                         bh as i32,
                         TextStyle {
                             font_family: ui_font,
@@ -866,27 +957,6 @@ impl MailRenderer {
                             ..TextStyle::default()
                         },
                     );
-                    let br = UiRect::new(
-                        rx + body_max_w as f32 - open_w - 6.0 * s,
-                        banner_y + 4.0 * s,
-                        open_w,
-                        22.0 * s,
-                    );
-                    draw_subtle_button(
-                        canvas,
-                        text,
-                        br,
-                        &t("mail.ui.reader.load_in_browser"),
-                        br.contains(mx, my),
-                        c_bg,
-                        c_info.with_alpha(36),
-                        c_border_soft,
-                        c_info,
-                        ui_font,
-                        10.4 * s,
-                        s,
-                    );
-                    self.hits.push((br, UiHit::OpenHtmlInBrowser));
                 }
             }
 
@@ -942,6 +1012,8 @@ impl MailRenderer {
                     (mx, my),
                     sel_range,
                     &block_matches,
+                    input.remote_images_allowed,
+                    input.remote_images,
                     ui_font,
                     mono_font,
                     c_surface,
@@ -1343,7 +1415,7 @@ impl MailRenderer {
             let gap = 4.0 * s;
             // (label, width, priority: lower = kept longer, hit, label color, font size)
             // The widths fit the German labels; the English ones are all shorter.
-            let actions: [(String, f32, u8, UiHit, Color, f32); 10] = [
+            let mut actions: Vec<(String, f32, u8, UiHit, Color, f32)> = vec![
                 if msg.folder_role == FolderRole::Drafts {
                     (
                         t("mail.ui.reader.edit"),
@@ -1450,7 +1522,25 @@ impl MailRenderer {
                     c_text_sec,
                     10.5,
                 ),
+                (
+                    t("mail.ui.reader.source"),
+                    64.0,
+                    10,
+                    UiHit::ViewSource,
+                    c_text_sec,
+                    10.5,
+                ),
             ];
+            if msg.list_unsubscribe.is_some() {
+                actions.push((
+                    t("mail.ui.reader.unsubscribe"),
+                    68.0,
+                    5,
+                    UiHit::Unsubscribe,
+                    c_info,
+                    10.5,
+                ));
+            }
             // Not offered: answering/reading state/spam for a draft, spam for sent mail.
             let offered = |hit: &UiHit| match msg.folder_role {
                 FolderRole::Drafts => !matches!(
@@ -1465,7 +1555,7 @@ impl MailRenderer {
                 .filter(|&i| offered(&actions[i].3))
                 .collect();
             by_priority.sort_by_key(|&i| actions[i].2);
-            let mut shown = [false; 10];
+            let mut shown = vec![false; actions.len()];
             let mut used_w = 0.0;
             for i in by_priority {
                 let w = (actions[i].1 * s).round() + gap;
@@ -1859,6 +1949,8 @@ fn layout_rich_block(
     block: &RichBlock,
     body_max_w: i32,
     join_top: bool,
+    remote_images_allowed: bool,
+    remote_images: &crate::images::RemoteImageCache,
     ui_font: Option<&str>,
     mono_font: Option<&str>,
     s: f32,
@@ -2023,6 +2115,53 @@ fn layout_rich_block(
                 },
             )
         }
+        RichBlock::Image { url, alt } => {
+            if !remote_images_allowed {
+                return (
+                    0.0,
+                    0.0,
+                    BlockTextLayout {
+                        plain_text: String::new(),
+                        lines: Vec::new(),
+                        x_off: 0.0,
+                        y_text_off: 0.0,
+                        line_h: 12.0 * s,
+                        font_size: 11.0 * s,
+                        bold: false,
+                        monospace: false,
+                    },
+                );
+            }
+            let h = match remote_images.get(url) {
+                Some(crate::images::ImageEntry::Ready(img)) if img.width > 0 && img.height > 0 => {
+                    let max_w = (body_max_w as f32).max(80.0);
+                    let max_h = 420.0 * s;
+                    let scale = (max_w / img.width as f32)
+                        .min(max_h / img.height as f32)
+                        .min(1.0);
+                    (img.height as f32 * scale).max(24.0 * s).round()
+                }
+                _ => (34.0 * s).round(),
+            };
+            (
+                h,
+                10.0 * s,
+                BlockTextLayout {
+                    plain_text: alt.clone(),
+                    lines: if alt.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![(0, alt.len())]
+                    },
+                    x_off: 0.0,
+                    y_text_off: 0.0,
+                    line_h: h,
+                    font_size: 11.0 * s,
+                    bold: false,
+                    monospace: false,
+                },
+            )
+        }
         RichBlock::TableRow { cells } => {
             let h = 28.0 * s;
             let joined = cells.join("  ");
@@ -2148,6 +2287,8 @@ fn draw_rich_block(
     pointer: (f32, f32),
     sel_range: Option<(usize, usize)>,
     find_matches: &[(usize, usize, bool)],
+    remote_images_allowed: bool,
+    remote_images: &crate::images::RemoteImageCache,
     ui_font: Option<&str>,
     mono_font: Option<&str>,
     c_surface: Color,
@@ -2413,6 +2554,88 @@ fn draw_rich_block(
                 },
             );
             Some((rect, url.clone()))
+        }
+        RichBlock::Image { url, alt } => {
+            if !remote_images_allowed
+                || block_h <= 0.0
+                || ry + block_h <= clip_top
+                || ry >= clip_bottom
+            {
+                return None;
+            }
+            match remote_images.get(url) {
+                Some(crate::images::ImageEntry::Ready(img)) if img.width > 0 && img.height > 0 => {
+                    let max_h = 420.0 * s;
+                    let scale = (max_w / img.width as f32)
+                        .min(max_h / img.height as f32)
+                        .min(1.0);
+                    let dw = (img.width as f32 * scale).round().max(1.0) as u32;
+                    let dh = (img.height as f32 * scale).round().max(1.0) as u32;
+                    if ry >= clip_top && ry + dh as f32 <= clip_bottom {
+                        canvas.draw_rgba_scaled_smooth(
+                            &img.rgba, img.width, img.height, rx as i32, ry as i32, dw as i32,
+                            dh as i32,
+                        );
+                        canvas.stroke_rounded_rect(
+                            rx,
+                            ry,
+                            dw as f32,
+                            dh as f32,
+                            4.0 * s,
+                            1.0,
+                            c_border_soft,
+                        );
+                    }
+                }
+                entry => {
+                    let vis_y0 = ry.max(clip_top);
+                    let vis_y1 = (ry + block_h).min(clip_bottom);
+                    if vis_y1 > vis_y0 {
+                        canvas.fill_rounded_rect(
+                            rx,
+                            vis_y0,
+                            max_w,
+                            vis_y1 - vis_y0,
+                            5.0 * s,
+                            c_surface,
+                        );
+                        canvas.stroke_rounded_rect(
+                            rx,
+                            vis_y0,
+                            max_w,
+                            vis_y1 - vis_y0,
+                            5.0 * s,
+                            1.0,
+                            c_border_soft,
+                        );
+                        let lbl = match entry {
+                            Some(crate::images::ImageEntry::Failed) => {
+                                if alt.is_empty() {
+                                    t("mail.ui.reader.image_failed")
+                                } else {
+                                    format!("🖼 {alt}")
+                                }
+                            }
+                            _ => t("mail.ui.reader.image_loading"),
+                        };
+                        text.draw_text_ellipsized(
+                            canvas,
+                            &lbl,
+                            (rx + 10.0 * s) as i32,
+                            ry as i32,
+                            (max_w - 20.0 * s).max(40.0) as i32,
+                            block_h as i32,
+                            TextStyle {
+                                font_family: ui_font,
+                                size: 11.0 * s,
+                                color: c_text_sec,
+                                ..TextStyle::default()
+                            },
+                        );
+                    }
+                }
+            }
+            None
         }
         RichBlock::TableRow { cells } => {
             if ry < clip_top || ry + block_h > clip_bottom || cells.is_empty() {

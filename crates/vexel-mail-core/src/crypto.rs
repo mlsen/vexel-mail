@@ -933,6 +933,8 @@ pub(crate) mod tests {
             invite: None,
             reply_to: vec![],
             crypto: analyze_incoming(raw),
+            list_unsubscribe: parsed.list_unsubscribe,
+            raw_headers: parsed.raw_headers,
         }
     }
 

@@ -16,6 +16,7 @@ pub enum RichBlock {
     ListItem { text: String },
     Code { text: String },
     Link { label: String, url: String },
+    Image { url: String, alt: String },
     TableRow { cells: Vec<String> },
     Divider,
 }
@@ -620,12 +621,43 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                             para_has_non_bold = false;
                         }
                     }
-                    "img" if active_link_url.is_some() => {
-                        // Use meaningful alt text from non-tracking images if inside a link
-                        if let Some(alt) = extract_attr(attrs, "alt") {
-                            let alt = clean_inline_text(&decode_entities_in_str(alt));
-                            if alt.len() >= 3 && active_link_label.trim().is_empty() {
-                                active_link_label.push_str(&alt);
+                    "img" => {
+                        let alt_clean = extract_attr(attrs, "alt")
+                            .map(|a| clean_inline_text(&decode_entities_in_str(a)))
+                            .unwrap_or_default();
+                        if active_link_url.is_some()
+                            && alt_clean.len() >= 3
+                            && active_link_label.trim().is_empty()
+                        {
+                            active_link_label.push_str(&alt_clean);
+                        }
+                        if let Some(src) = extract_attr(attrs, "src") {
+                            let url = decode_entities_in_str(src.trim());
+                            let low = url.to_ascii_lowercase();
+                            if (low.starts_with("https://") || low.starts_with("http://"))
+                                && !is_tiny_tracking_pixel(attrs)
+                            {
+                                let all_bold = para_has_bold && !para_has_non_bold;
+                                flush_current(
+                                    &mut out,
+                                    &mut cur_text,
+                                    &mut pending_links,
+                                    heading_level,
+                                    quote_depth,
+                                    &mut outlook_tail_quote_depth,
+                                    &mut just_opened_outlook_header,
+                                    in_li,
+                                    in_pre,
+                                    all_bold,
+                                );
+                                para_has_bold = false;
+                                para_has_non_bold = false;
+                                if out.len() < MAX_BLOCKS {
+                                    out.push(RichBlock::Image {
+                                        url,
+                                        alt: alt_clean,
+                                    });
+                                }
                             }
                         }
                     }

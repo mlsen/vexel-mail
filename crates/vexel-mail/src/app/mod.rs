@@ -41,6 +41,7 @@ use wayland_client::{
     QueueHandle,
 };
 
+use crate::images::RemoteImageCache;
 use crate::settings::{
     account_color_slot, SettingsChange, SettingsPage, SettingsState, SettingsView,
 };
@@ -51,14 +52,15 @@ use crate::ui::{
     ReaderFindState, ReaderSelection, UiHit,
 };
 use crate::views::{
-    self, AppMode, ContactFilter, FolderModalState, MoveFolderModalState, NewContactModalState,
-    NewEventModalState,
+    self, AppMode, ContactFilter, ContextMenuState, FolderModalState, MoveFolderModalState,
+    NewContactModalState, NewEventModalState, SourceModalState,
 };
 use crate::waker::Waker;
 use crate::wizard::{default_label, explain_error, WizardStep};
 use crate::worker::{SyncWorker, WorkerCmd, WorkerEvent};
 
 pub(super) const BTN_LEFT: u32 = 0x110;
+pub(super) const BTN_RIGHT: u32 = 0x111;
 pub(crate) const REMINDER_CHECK_INTERVAL: Duration = Duration::from_secs(20);
 pub(crate) const OUTBOX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a delete/archive/move can be undone before it is carried out on the server.
@@ -70,6 +72,12 @@ pub(super) struct UndoBatch {
     pub(super) moves: Vec<(String, String)>,
     pub(super) label: String,
     pub(super) deadline: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitterDrag {
+    Sidebar,
+    List,
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +215,8 @@ pub(crate) struct MailApp {
     pub(crate) store_revision: u64,
     pub(crate) event_modal: NewEventModalState,
     pub(crate) contact_modal: NewContactModalState,
+    pub(crate) source_modal: SourceModalState,
+    pub(crate) context_menu: ContextMenuState,
     pub(crate) focus: FocusTarget,
 
     pub(crate) list_scroll: f32,
@@ -215,6 +225,13 @@ pub(crate) struct MailApp {
     pub(crate) reader_dragging: bool,
     pub(crate) reader_last_click: Option<(Instant, (f32, f32), u8)>,
     pub(crate) reader_find: ReaderFindState,
+    pub(crate) remote_images: RemoteImageCache,
+    pub(crate) remote_images_rev: u64,
+    pub(crate) allowed_image_messages: HashSet<String>,
+    pub(crate) allowed_image_senders: Vec<String>,
+    pub(crate) sidebar_width: Option<f32>,
+    pub(crate) list_width: Option<f32>,
+    pub(crate) splitter_drag: Option<SplitterDrag>,
     pub(crate) status_msg: String,
     pub(crate) status_until: Option<Instant>,
     pub(crate) last_title: String,
@@ -242,7 +259,36 @@ impl MailApp {
             || self.outbox_open
             || self.event_modal.open
             || self.contact_modal.open
+            || self.source_modal.open
             || self.settings.open
+    }
+
+    pub(super) fn is_remote_images_allowed(&self, msg: &Message) -> bool {
+        self.allowed_image_messages.contains(&msg.id)
+            || self
+                .allowed_image_senders
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case(msg.sender_email.trim()))
+    }
+
+    pub(crate) fn poll_remote_images(&mut self) {
+        if self.remote_images.poll() {
+            self.remote_images_rev = self.remote_images_rev.wrapping_add(1);
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn request_allowed_images(&mut self) {
+        let Some(msg) = self.selected_message() else {
+            return;
+        };
+        if !self.is_remote_images_allowed(msg) {
+            return;
+        }
+        let urls = self.renderer.reader_image_urls();
+        for url in urls {
+            self.remote_images.request(&url, self.waker.clone());
+        }
     }
 
     pub(crate) fn set_status(&mut self, msg: impl Into<String>) {
@@ -844,6 +890,13 @@ impl MailApp {
                 notify_new_mail: self.notify_new_mail,
                 sync_limit: self.sync_limit,
             };
+            let images_allowed_now = self.selected_message.as_ref().is_some_and(|m| {
+                self.allowed_image_messages.contains(&m.id)
+                    || self
+                        .allowed_image_senders
+                        .iter()
+                        .any(|s| s.trim().eq_ignore_ascii_case(m.sender_email.trim()))
+            });
             let render_in = MailRenderInput {
                 mode: self.mode,
                 theme: &self.theme,
@@ -888,6 +941,12 @@ impl MailApp {
                 list_scroll: self.list_scroll,
                 reader_scroll: self.reader_scroll,
                 reader_selection: self.reader_selection,
+                remote_images_allowed: images_allowed_now,
+                remote_images: &self.remote_images,
+                remote_images_rev: self.remote_images_rev,
+                sidebar_width: self.sidebar_width,
+                list_width: self.list_width,
+                context_menu: &self.context_menu,
                 focus: self.focus,
                 pointer_pos: self.pointer_pos,
             };
@@ -904,10 +963,16 @@ impl MailApp {
                 &mut self.folder_modal,
                 &mut self.event_modal,
                 &mut self.contact_modal,
+                &mut self.source_modal,
                 &mut self.settings,
                 &settings_view,
                 scale,
             );
+            if images_allowed_now {
+                for url in self.renderer.reader_image_urls() {
+                    self.remote_images.request(&url, self.waker.clone());
+                }
+            }
             if self.mode == AppMode::Calendar {
                 self.cal_scroll = self.cal_scroll.min(self.renderer.list_max_scroll);
             }
