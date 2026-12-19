@@ -2876,7 +2876,7 @@ impl MailRenderer {
                                 )
                             }
                         } else {
-                            crypto.summary_de(&msg.sender_email)
+                            crypto.summary(&msg.sender_email)
                         };
                         text.draw_text_ellipsized(
                             canvas,

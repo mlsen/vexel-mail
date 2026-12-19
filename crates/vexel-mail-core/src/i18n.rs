@@ -234,7 +234,11 @@ mod tests {
             }
         }
         assert!(used > 0, "found no key in the sources");
-        assert!(missing.is_empty(), "keys missing in the catalogs:\n{}", missing.join("\n"));
+        assert!(
+            missing.is_empty(),
+            "keys missing in the catalogs:\n{}",
+            missing.join("\n")
+        );
     }
 
     /// `(function, key)` for each `t("mail.…"`, `tf(`, `tn(`, `tnf(` call in `src`.
@@ -251,8 +255,13 @@ mod tests {
                     continue; // e.g. `post(` or `format(`: not one of ours
                 }
                 let key_start = at + func.len() + 2;
-                let Some(len) = src[key_start..].find('"') else { continue };
-                out.push((func.to_string(), src[key_start..key_start + len].to_string()));
+                let Some(len) = src[key_start..].find('"') else {
+                    continue;
+                };
+                out.push((
+                    func.to_string(),
+                    src[key_start..key_start + len].to_string(),
+                ));
             }
         }
         out

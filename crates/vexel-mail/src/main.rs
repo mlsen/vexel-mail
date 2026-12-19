@@ -43,7 +43,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use vexel_mail_core::i18n::{format_time, t, tf, tn, tnf};
+use vexel_mail_core::i18n::{format_date, format_time, t, tf, tn, tnf};
 use vexel_mail_core::store::DEFAULT_LIST_LIMIT;
 use vexel_mail_core::{
     delete_token_bundle, fetch_profile, guess_imap_smtp_hosts, login_pkce_loopback,
@@ -1374,8 +1374,7 @@ impl MailApp {
             draft_id: Some(msg.id.clone()),
         };
         self.compose.restore_draft(&draft, account.as_ref());
-        // The placeholder the cache stores for a mail without subject (German or English).
-        if matches!(draft.subject.as_str(), "(Kein Betreff)" | "(No subject)") {
+        if vexel_mail_core::model::is_no_subject_label(&draft.subject) {
             self.compose.subject.clear();
         }
         self.focus = if draft.to.is_empty() {
@@ -1541,7 +1540,7 @@ impl MailApp {
                         ar.internal.set_text(show(&settings.internal_message));
                         ar.external.set_text(show(&settings.external_message));
                         let fmt = |d: chrono::DateTime<Utc>| {
-                            d.with_timezone(&Local).format("%d.%m.%Y %H:%M").to_string()
+                            datetime_field_text(d.with_timezone(&Local).naive_local())
                         };
                         ar.start
                             .set_text(settings.start.map(fmt).unwrap_or_default());
@@ -1637,7 +1636,7 @@ impl MailApp {
                 let summary = m
                     .crypto
                     .as_ref()
-                    .map(|c| c.summary_de(&m.sender_email))
+                    .map(|c| c.summary(&m.sender_email))
                     .unwrap_or_default();
                 self.decrypted.insert(id.clone(), m);
                 if self.selected_id.as_deref() == Some(id.as_str()) {
@@ -3523,12 +3522,12 @@ impl MailApp {
                 if st == AutoReplyStatus::Scheduled && ar.start.text().trim().is_empty() {
                     // Sensible default: from now until tomorrow evening.
                     let now = Local::now();
-                    ar.start.set_text(now.format("%d.%m.%Y %H:%M").to_string());
+                    ar.start.set_text(datetime_field_text(now.naive_local()));
                     let end = (now + chrono::Duration::days(1))
                         .date_naive()
                         .and_hms_opt(18, 0, 0)
                         .unwrap_or(now.naive_local());
-                    ar.end.set_text(end.format("%d.%m.%Y %H:%M").to_string());
+                    ar.end.set_text(datetime_field_text(end));
                 }
                 self.dirty = true;
             }
@@ -5114,6 +5113,16 @@ fn parse_local_date(raw: &str) -> Option<NaiveDate> {
         "%d.%m.%Y"
     };
     NaiveDate::parse_from_str(raw, fmt).ok()
+}
+
+/// A date and time as the user's language writes it in a text field ("24.12.2026 08:00",
+/// "2026-12-24 08:00"); `parse_local_datetime` reads it back.
+fn datetime_field_text(ndt: NaiveDateTime) -> String {
+    format!(
+        "{} {}",
+        format_date(ndt.year(), ndt.month(), ndt.day()),
+        ndt.format("%H:%M")
+    )
 }
 
 /// "24.12.2026 08:00", "2026-12-24 08:00" or a bare date (midnight).

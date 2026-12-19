@@ -108,14 +108,14 @@ deleting = "Deleting folder…"
 # Automatic replies (dialog checks and status).
 [mail.app.auto_reply]
 end_before_start = "The end must be after the start."
-dates_format = "Please enter start and end as DD.MM.YYYY HH:MM."
+dates_format = "Please enter start and end as YYYY-MM-DD HH:MM."
 text_missing = "Please enter a reply text."
 saving = "Saving automatic replies…"
 
 # New event and new contact dialogs.
 [mail.app.event]
 title_missing = "Please enter a title."
-date_format = "Please enter the date as DD.MM.YYYY."
+date_format = "Please enter the date as YYYY-MM-DD."
 start_format = "Please enter the start time as HH:MM."
 end_format = "Please enter the end time as HH:MM."
 end_before_start = "The end must be after the start."
