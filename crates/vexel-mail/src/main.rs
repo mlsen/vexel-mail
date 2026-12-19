@@ -71,6 +71,7 @@ use crate::waker::Waker;
 use crate::worker::{spawn_detached, PendingMove, SyncWorker, WorkerCmd, WorkerEvent};
 
 const BTN_LEFT: u32 = 0x110;
+const REMINDER_CHECK_INTERVAL: Duration = Duration::from_secs(20);
 /// How long a delete/archive/move can be undone before it is carried out on the server.
 const UNDO_WINDOW: Duration = Duration::from_secs(7);
 
@@ -662,6 +663,9 @@ struct MailApp {
     armed_delete: Option<UiHit>,
     /// Result channel of a running native file picker.
     attach_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
+    /// Default reminder lead time in minutes (config `reminder_minutes`; negative = off).
+    reminder_default: i64,
+    next_reminder_check: Instant,
     /// Status line of a running "Anhang speichern unter" job.
     save_job: Option<std::sync::mpsc::Receiver<String>>,
     events: Vec<CalendarEvent>,
@@ -1563,6 +1567,40 @@ impl MailApp {
         });
         self.save_job = Some(rx);
         self.set_status("Speichern-Dialog geöffnet…");
+    }
+
+    /// Desktop notification when a calendar event's reminder is due. Each occurrence is
+    /// reminded once (remembered in the cache, also across restarts); one that started more than
+    /// 5 minutes ago while the app was closed is skipped.
+    fn check_reminders(&mut self) {
+        let now = Instant::now();
+        if now < self.next_reminder_check {
+            return;
+        }
+        self.next_reminder_check = now + REMINDER_CHECK_INTERVAL;
+        let utc_now = Utc::now();
+        let Ok(events) = self.store.list_events("") else {
+            return;
+        };
+        for ev in events {
+            let Some(at) = ev.reminder_at(self.reminder_default) else {
+                continue;
+            };
+            if utc_now < at || utc_now > ev.start_at + chrono::Duration::minutes(5) {
+                continue;
+            }
+            if self
+                .store
+                .reminder_fired(&ev.id, ev.start_at)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let _ = self.store.mark_reminder_fired(&ev.id, ev.start_at);
+            let (summary, body) = reminder_text(&ev, utc_now);
+            send_desktop_notification("VEXEL Mail", &summary, &body);
+            self.set_status(format!("🔔 {summary}"));
+        }
     }
 
     fn poll_save_job(&mut self) {
@@ -2854,7 +2892,11 @@ impl MailApp {
     }
 
     fn poll_timeout_ms(&self) -> i32 {
-        let mut timeout = self.appearance.max_sleep_ms().unwrap_or(5_000);
+        let mut timeout = self
+            .appearance
+            .max_sleep_ms()
+            .unwrap_or(5_000)
+            .min(REMINDER_CHECK_INTERVAL.as_millis() as i32);
         if self.compose.open {
             timeout = timeout.min(COMPOSE_AUTOSAVE_INTERVAL.as_millis() as i32);
         }
@@ -3950,6 +3992,8 @@ fn main() {
         armed_delete: None,
         attach_picker: None,
         save_job: None,
+        reminder_default: cfg.reminder_minutes,
+        next_reminder_check: Instant::now(),
         events: Vec::new(),
         selected_event_id: None,
         cal_year: today_now.year(),
@@ -4033,6 +4077,7 @@ fn main() {
         app.autosave_compose();
         app.poll_attachment_picker();
         app.poll_save_job();
+        app.check_reminders();
         while let Some(rk) = app.key_repeater.poll() {
             app.handle_key_input(rk.keysym, rk.utf8.as_deref());
         }
@@ -4170,6 +4215,28 @@ fn run_native_file_picker() -> PickerResult {
     PickerResult::Unavailable
 }
 
+/// Notification title and body of an event reminder.
+fn reminder_text(ev: &CalendarEvent, now: chrono::DateTime<Utc>) -> (String, String) {
+    let mins = ((ev.start_at - now).num_seconds().max(0) + 59) / 60;
+    let summary = if ev.start_at <= now {
+        format!("Jetzt: {}", ev.title)
+    } else if mins <= 1 {
+        format!("In 1 Minute: {}", ev.title)
+    } else {
+        format!("In {mins} Minuten: {}", ev.title)
+    };
+    let start = ev.start_at.with_timezone(&Local);
+    let end = ev.end_at.with_timezone(&Local);
+    let mut body = format!("{}–{}", start.format("%H:%M"), end.format("%H:%M"));
+    if !ev.location.trim().is_empty() {
+        body.push_str(&format!(" · {}", ev.location.trim()));
+    }
+    if ev.meeting_url.is_some() {
+        body.push_str(" · Online-Besprechung");
+    }
+    (summary, body)
+}
+
 fn compose_autosave_path() -> PathBuf {
     AppConfig::default_data_dir().join("compose-autosave.json")
 }
@@ -4236,6 +4303,42 @@ fn write_private_preview(html: &str) -> std::io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reminder_texts() {
+        use vexel_mail_core::{CalendarEvent, EventResponseStatus};
+        let now = chrono::Utc::now();
+        let ev = CalendarEvent {
+            id: "e".into(),
+            account_id: "a".into(),
+            remote_id: String::new(),
+            title: "Review".into(),
+            start_at: now + chrono::Duration::seconds(14 * 60 + 30),
+            end_at: now + chrono::Duration::minutes(45),
+            location: "Raum B2".into(),
+            organizer_name: String::new(),
+            organizer_email: String::new(),
+            is_all_day: false,
+            response_status: EventResponseStatus::Accepted,
+            body_preview: String::new(),
+            meeting_url: None,
+            reminder_minutes: None,
+        };
+        let (summary, body) = super::reminder_text(&ev, now);
+        assert_eq!(summary, "In 15 Minuten: Review");
+        assert!(body.ends_with(" · Raum B2"), "{body}");
+        assert_eq!(
+            ev.reminder_at(15),
+            Some(ev.start_at - chrono::Duration::minutes(15))
+        );
+        let off = CalendarEvent {
+            reminder_minutes: Some(-1),
+            ..ev.clone()
+        };
+        assert_eq!(off.reminder_at(15), None);
+        let (summary, _) = super::reminder_text(&ev, ev.start_at);
+        assert_eq!(summary, "Jetzt: Review");
+    }
+
     use super::*;
 
     #[test]

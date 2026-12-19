@@ -1220,6 +1220,7 @@ fn run_worker_loop(
                     response_status: EventResponseStatus::Organizer,
                     body_preview: draft.body,
                     meeting_url: None,
+                    reminder_minutes: None,
                 };
                 if let Err(err) = store.upsert_event(&local_ev) {
                     emit(WorkerEvent::Error(format!("Terminfehler: {err}")));

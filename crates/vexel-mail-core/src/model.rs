@@ -350,9 +350,21 @@ pub struct CalendarEvent {
     pub body_preview: String,
     #[serde(default)]
     pub meeting_url: Option<String>,
+    /// Minutes before the start to remind: `None` = the configured default, negative = off.
+    #[serde(default)]
+    pub reminder_minutes: Option<i64>,
 }
 
 impl CalendarEvent {
+    /// When the desktop reminder for this event is due, or `None` (all-day, declined, off).
+    pub fn reminder_at(&self, default_minutes: i64) -> Option<DateTime<Utc>> {
+        if self.is_all_day || self.response_status == EventResponseStatus::Declined {
+            return None;
+        }
+        let minutes = self.reminder_minutes.unwrap_or(default_minutes);
+        (minutes >= 0).then(|| self.start_at - chrono::Duration::minutes(minutes))
+    }
+
     pub fn formatted_day_header(&self) -> String {
         let local = self.start_at.with_timezone(&Local);
         let today = Local::now().date_naive();
@@ -667,9 +679,11 @@ mod subject_tests {
             response_status: EventResponseStatus::None,
             body_preview: String::new(),
             meeting_url: None,
+            reminder_minutes: None,
         };
         let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
         assert_eq!(ev.day_span(), (d(20), d(21)));
+        assert_eq!(ev.reminder_at(15), None, "all-day events get no reminder");
         assert!(ev.covers_day(d(21)));
         assert!(!ev.covers_day(d(22)), "exclusive end at midnight");
         ev.end_at = ev.start_at;

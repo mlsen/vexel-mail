@@ -347,6 +347,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             response_status: EventResponseStatus::Accepted,
             body_preview: "Agenda: M365 Graph Delta-Sync, Entra ID Scopes & Release Q1.".into(),
             meeting_url: Some("https://teams.microsoft.com/l/meetup-join/demo".into()),
+            reminder_minutes: None,
         },
         CalendarEvent {
             id: "evt-demo-2".into(),
@@ -362,6 +363,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             response_status: EventResponseStatus::Organizer,
             body_preview: "Planung der nächsten Meilensteine für vexel-mail und vexel-de.".into(),
             meeting_url: Some("https://teams.microsoft.com/l/meetup-join/demo-2".into()),
+            reminder_minutes: None,
         },
         CalendarEvent {
             id: "evt-demo-3".into(),
@@ -377,6 +379,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             response_status: EventResponseStatus::Tentative,
             body_preview: "Home-Manager Modul & Wayland Desktop-Integration besprechen.".into(),
             meeting_url: None,
+            reminder_minutes: None,
         },
     ];
     for ev in &demo_events {

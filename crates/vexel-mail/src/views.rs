@@ -2363,6 +2363,7 @@ mod tests {
             response_status: EventResponseStatus::None,
             body_preview: String::new(),
             meeting_url: None,
+            reminder_minutes: None,
         }
     }
 

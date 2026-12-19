@@ -180,6 +180,17 @@ impl MailStore {
         let _ = self
             .conn
             .execute("ALTER TABLE messages ADD COLUMN reply_to_json TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE events ADD COLUMN reminder_minutes INTEGER", []);
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS reminders_fired (
+                event_id TEXT NOT NULL,
+                start_at TEXT NOT NULL,
+                PRIMARY KEY (event_id, start_at)
+            )",
+            [],
+        )?;
         // Without it every list query (attachment count subquery), every upsert and every
         // cascade delete scanned the whole attachments table.
         self.conn.execute(
@@ -1280,9 +1291,9 @@ impl MailStore {
             INSERT INTO events (
                 id, account_id, remote_id, title, start_at, end_at, location,
                 organizer_name, organizer_email, is_all_day, response_status,
-                body_preview, meeting_url
+                body_preview, meeting_url, reminder_minutes
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(id) DO UPDATE SET
                 remote_id = excluded.remote_id,
                 title = excluded.title,
@@ -1294,7 +1305,8 @@ impl MailStore {
                 is_all_day = excluded.is_all_day,
                 response_status = excluded.response_status,
                 body_preview = excluded.body_preview,
-                meeting_url = excluded.meeting_url
+                meeting_url = excluded.meeting_url,
+                reminder_minutes = excluded.reminder_minutes
             "#,
             params![
                 ev.id,
@@ -1310,6 +1322,7 @@ impl MailStore {
                 ev.response_status.as_db_str(),
                 ev.body_preview,
                 ev.meeting_url,
+                ev.reminder_minutes,
             ],
         )?;
         Ok(())
@@ -1362,12 +1375,40 @@ impl MailStore {
         Ok(removed)
     }
 
+    /// Whether the reminder for this occurrence (event id + start) was already shown, also in
+    /// an earlier session.
+    pub fn reminder_fired(&self, event_id: &str, start_at: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM reminders_fired WHERE event_id = ?1 AND start_at = ?2",
+                params![event_id, start_at.to_rfc3339()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn mark_reminder_fired(&self, event_id: &str, start_at: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO reminders_fired (event_id, start_at) VALUES (?1, ?2)",
+            params![event_id, start_at.to_rfc3339()],
+        )?;
+        // Old entries are useless: keep the table small.
+        let cutoff = (Utc::now() - chrono::Duration::days(14)).to_rfc3339();
+        self.conn.execute(
+            "DELETE FROM reminders_fired WHERE start_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(())
+    }
+
     pub fn list_events(&self, search: &str) -> Result<Vec<CalendarEvent>> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, account_id, remote_id, title, start_at, end_at, location,
                    organizer_name, organizer_email, is_all_day, response_status,
-                   body_preview, meeting_url
+                   body_preview, meeting_url, reminder_minutes
             FROM events
             WHERE end_at >= ?1
             ORDER BY start_at ASC
@@ -1398,6 +1439,7 @@ impl MailStore {
                 response_status: EventResponseStatus::from_db_str(&status_s),
                 body_preview: row.get(11)?,
                 meeting_url: row.get(12)?,
+                reminder_minutes: row.get(13)?,
             })
         })?;
         let needle = search.trim().to_lowercase();

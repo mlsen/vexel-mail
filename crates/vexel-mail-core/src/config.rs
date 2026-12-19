@@ -243,9 +243,17 @@ pub struct AppConfig {
     /// Maximum messages to fetch per folder during initial sync.
     #[serde(default = "default_sync_limit")]
     pub sync_limit: usize,
+    /// Default reminder (minutes before a calendar event); negative turns reminders off.
+    /// Exchange events bring their own Outlook setting.
+    #[serde(default = "default_reminder_minutes")]
+    pub reminder_minutes: i64,
     /// Configured mail accounts.
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+fn default_reminder_minutes() -> i64 {
+    15
 }
 
 fn default_density() -> String {
@@ -263,6 +271,7 @@ impl Default for AppConfig {
             density: default_density(),
             db_path: None,
             sync_limit: default_sync_limit(),
+            reminder_minutes: default_reminder_minutes(),
             accounts: Vec::new(),
         }
     }

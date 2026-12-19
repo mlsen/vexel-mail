@@ -848,7 +848,7 @@ impl GraphBackend {
         let start = window_start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let end = window_end.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let url = format!(
-            "{GRAPH_BASE}/me/calendarView?startDateTime={start}&endDateTime={end}&$top=120&$orderby=start/dateTime&$select=id,subject,start,end,location,organizer,isAllDay,responseStatus,bodyPreview,onlineMeeting,onlineMeetingUrl"
+            "{GRAPH_BASE}/me/calendarView?startDateTime={start}&endDateTime={end}&$top=120&$orderby=start/dateTime&$select=id,subject,start,end,location,organizer,isAllDay,responseStatus,bodyPreview,onlineMeeting,onlineMeetingUrl,isReminderOn,reminderMinutesBeforeStart"
         );
         let (items, complete): (Vec<GraphEventItem>, _) =
             graph_get_all(&url, &self.access_token, true, 10)?;
@@ -887,6 +887,11 @@ impl GraphBackend {
                 .and_then(|r| r.response)
                 .map(|s| EventResponseStatus::from_db_str(&s))
                 .unwrap_or(EventResponseStatus::None);
+            // Outlook's own per-event reminder setting wins over our default.
+            let reminder_minutes = match ge.is_reminder_on {
+                Some(false) => Some(-1),
+                _ => ge.reminder_minutes_before_start,
+            };
             let ev = CalendarEvent {
                 id: graph_event_id(&self.cfg.id, &ge.id),
                 account_id: self.cfg.id.clone(),
@@ -904,6 +909,7 @@ impl GraphBackend {
                 response_status: status,
                 body_preview: ge.body_preview.unwrap_or_default(),
                 meeting_url,
+                reminder_minutes,
             };
             seen.insert(ev.id.clone());
             store.upsert_event(&ev)?;
@@ -957,6 +963,7 @@ impl GraphBackend {
             response_status: EventResponseStatus::Organizer,
             body_preview: draft.body.clone(),
             meeting_url: created.online_meeting.and_then(|m| m.join_url),
+            reminder_minutes: None,
         };
         store.upsert_event(&ev)?;
         Ok(ev)
@@ -1056,6 +1063,10 @@ struct GraphEventItem {
     online_meeting: Option<GraphOnlineMeeting>,
     #[serde(rename = "onlineMeetingUrl", default)]
     online_meeting_url: Option<String>,
+    #[serde(rename = "isReminderOn", default)]
+    is_reminder_on: Option<bool>,
+    #[serde(rename = "reminderMinutesBeforeStart", default)]
+    reminder_minutes_before_start: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
