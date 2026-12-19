@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, DurationRound, Local, Utc};
 
 use crate::error::Result;
 use crate::model::{
@@ -55,6 +55,19 @@ pub trait ContactsBackend: Send + Sync {
 
 /// Seeds realistic multi-account demo data when the SQLite cache is empty so first-run UX
 /// and offline UI testing work out of the box.
+/// "Sa, 19.12. · 12:00 – 12:45" in local time, as an invite in a mail shows it.
+fn demo_when_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
+    const DAYS: [&str; 7] = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+    let (s, e) = (start.with_timezone(&Local), end.with_timezone(&Local));
+    format!(
+        "{}, {} · {} – {}",
+        DAYS[s.weekday().num_days_from_monday() as usize],
+        s.format("%d.%m."),
+        s.format("%H:%M"),
+        e.format("%H:%M")
+    )
+}
+
 pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
     if !store.list_accounts()?.is_empty() {
         return Ok(false);
@@ -129,6 +142,10 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
     })?;
 
     let now = Utc::now();
+    // Demo events start on full hours; the invite in Anna's mail is the first of them.
+    let hour = now.duration_trunc(Duration::hours(1)).unwrap_or(now);
+    let review_start = hour + Duration::hours(2);
+    let review_end = review_start + Duration::minutes(45);
     let messages = [
         Message {
             id: "msg-1".into(),
@@ -141,17 +158,17 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             sender_email: "a.weber@acme-corp.de".into(),
             recipients: vec!["ml@firma.de".into()],
             subject: "Architektur-Review: Q1 Release & Exchange Migration".into(),
-            snippet: "Hi! Kannst du kurz auf den Termin am Donnerstag schauen? Ich habe die Agenda angehängt.".into(),
+            snippet: "Hi! Kannst du vor dem Termin kurz drüberschauen? Ich habe die Agenda angehängt.".into(),
             body_text: concat!(
                 "Moin,\n\n",
-                "kurzes Update vor unserem Review am Donnerstag: Die Postfächer für das Core-Team laufen bereits sauber über Microsoft 365 (Graph API + OAuth2), der Legacy-Exchange-Server bleibt für das Archiv-Team noch bis Q2 online.\n\n",
+                "kurzes Update vor unserem Review: Die Postfächer für das Core-Team laufen bereits sauber über Microsoft 365 (Graph API + OAuth2), der Legacy-Exchange-Server bleibt für das Archiv-Team noch bis Q2 online.\n\n",
                 "Schau dir gerne schon mal die Checkliste im Anhang an — besonders Punkt 3 (schlanker Delta-Sync ohne Electron-Overhead) passt perfekt zu vexel-mail.\n\n",
                 "Viele Grüße\nAnna"
             ).into(),
             body_html: Some(concat!(
                 "<h2>Architektur-Review Q1</h2>",
                 "<p>Moin,</p>",
-                "<p>kurzes Update vor unserem Review am Donnerstag: Die Postfächer für das Core-Team laufen bereits sauber über <b>Microsoft 365 (Graph API + OAuth2)</b>, der Legacy-Exchange-Server bleibt für das Archiv-Team noch bis Q2 online.</p>",
+                "<p>kurzes Update vor unserem Review: Die Postfächer für das Core-Team laufen bereits sauber über <b>Microsoft 365 (Graph API + OAuth2)</b>, der Legacy-Exchange-Server bleibt für das Archiv-Team noch bis Q2 online.</p>",
                 "<blockquote>Hinweis: Punkt 3 (schlanker Delta-Sync ohne Electron-Overhead) passt perfekt zu vexel-mail.</blockquote>",
                 "<ul><li>M365 Graph Delta-Sync testen</li><li>Entra ID App-Registration prüfen</li></ul>",
                 "<p><a href=\"https://learn.microsoft.com/graph/api/resources/mail-api-overview\">Microsoft Graph Mail API Doku öffnen</a></p>",
@@ -178,8 +195,8 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             ],
             invite: Some(MeetingInvite {
                 title: "Architektur-Review Q1 · Teams Meeting".into(),
-                when_label: "Do, 20. Dez · 10:00 – 10:45 CET".into(),
-                location: "Raum B2 / Online".into(),
+                when_label: demo_when_label(review_start, review_end),
+                location: "Raum B2 / Microsoft Teams".into(),
                 event_id: Some("evt-demo-1".into()),
                 meeting_url: Some("https://teams.microsoft.com/l/meetup-join/demo".into()),
                 status: EventResponseStatus::None,
@@ -320,7 +337,7 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             sender_email: "ml@firma.de".into(),
             recipients: vec!["a.weber@acme-corp.de".into()],
             subject: "Entwurf: Entra ID App-Registration für vexel-mail".into(),
-            snippet: "Redirect URI http://localhost:0/callback mit Mail.ReadWrite, Mail.Send und offline_access...".into(),
+            snippet: "Redirect URI http://127.0.0.1/callback mit PKCE + Mail.ReadWrite, Mail.Send, User.Read und offline_access.".into(),
             body_text: "Redirect URI http://127.0.0.1/callback mit PKCE + Mail.ReadWrite, Mail.Send, User.Read und offline_access.".into(),
             body_html: None,
             received_at: now - Duration::minutes(45),
@@ -344,8 +361,8 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             account_id: "acc-m365".into(),
             remote_id: "AAMkEVT1".into(),
             title: "Architektur-Review Q1 · Teams Meeting".into(),
-            start_at: now + Duration::hours(2),
-            end_at: now + Duration::hours(3),
+            start_at: review_start,
+            end_at: review_end,
             location: "Raum B2 / Microsoft Teams".into(),
             organizer_name: "Anna Weber".into(),
             organizer_email: "a.weber@acme-corp.de".into(),
@@ -360,8 +377,8 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             account_id: "acc-m365".into(),
             remote_id: "AAMkEVT2".into(),
             title: "Sprint Planning & VEXEL DE Sync".into(),
-            start_at: now + Duration::days(1) + Duration::hours(1),
-            end_at: now + Duration::days(1) + Duration::hours(2),
+            start_at: hour + Duration::days(1) + Duration::hours(1),
+            end_at: hour + Duration::days(1) + Duration::hours(2),
             location: "Online (Teams)".into(),
             organizer_name: "Marius Lück".into(),
             organizer_email: "ml@firma.de".into(),
@@ -376,8 +393,8 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
             account_id: "acc-imap".into(),
             remote_id: "LOCAL-EVT-3".into(),
             title: "Kaffee mit Lukas (NixOS Flake)".into(),
-            start_at: now + Duration::days(3) + Duration::hours(4),
-            end_at: now + Duration::days(3) + Duration::hours(5),
+            start_at: hour + Duration::days(3) + Duration::hours(4),
+            end_at: hour + Duration::days(3) + Duration::hours(5),
             location: "Rösterei Mitte".into(),
             organizer_name: "Lukas Hartmann".into(),
             organizer_email: "lukas@mailbox.org".into(),
