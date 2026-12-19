@@ -1,4 +1,4 @@
-use chrono::{Local, Timelike};
+use chrono::{Datelike, Local, Timelike};
 use vexel_mail_core::i18n::{format_time, t, tf, tn, tnf};
 use vexel_mail_core::{Account, AutoReplyStatus, ExternalAudience, Folder, FolderRole, OutboxItem};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect};
@@ -882,14 +882,29 @@ pub fn render_outbox_modal(
             },
         );
         let next = item.next_attempt_at.with_timezone(&Local);
-        let detail = tnf(
-            "mail.views.outbox.attempts",
-            item.attempts as usize,
-            &[
-                ("time", &format_time(next.hour(), next.minute())),
-                ("error", &item.last_error),
-            ],
-        );
+        let detail = if item.attempts == 0 && item.last_error.is_empty() {
+            let d = next.date_naive();
+            tf(
+                "mail.views.outbox.scheduled",
+                &[(
+                    "time",
+                    &format!(
+                        "{} {}",
+                        vexel_mail_core::i18n::format_date(d.year(), d.month(), d.day()),
+                        format_time(next.hour(), next.minute())
+                    ),
+                )],
+            )
+        } else {
+            tnf(
+                "mail.views.outbox.attempts",
+                item.attempts as usize,
+                &[
+                    ("time", &format_time(next.hour(), next.minute())),
+                    ("error", &item.last_error),
+                ],
+            )
+        };
         text.draw_text_ellipsized(
             canvas,
             &detail,

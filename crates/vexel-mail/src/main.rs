@@ -202,6 +202,10 @@ fn main() {
         multi_anchor: None,
         multi_cursor: None,
         undo: None,
+        pending_send: None,
+        undo_send_secs: cfg.undo_send_secs,
+        group_threads: cfg.group_threads,
+        thread_counts: HashMap::new(),
         failed_drafts: Default::default(),
         compose_autosave: None,
         compose_goal_x: None,
@@ -322,6 +326,7 @@ fn main() {
         app.drain_worker_events();
         app.restore_failed_draft();
         app.tick_undo();
+        app.tick_pending_send();
         app.autosave_compose();
         app.poll_attachment_picker();
         app.poll_sig_picker();
@@ -404,7 +409,9 @@ fn main() {
 
     // A delete/archive still inside its undo window is carried out now; give the worker a
     // moment to reach the server.
-    if app.commit_undo() {
+    let pending_moves = app.commit_undo();
+    let pending_sends = app.commit_pending_send();
+    if pending_moves || pending_sends {
         app.worker.shutdown_after_queued(Duration::from_secs(10));
     } else {
         app.worker.shutdown();

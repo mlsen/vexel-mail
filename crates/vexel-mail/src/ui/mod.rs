@@ -92,6 +92,7 @@ pub enum FocusTarget {
     ComposeBcc,
     ComposeSubject,
     ComposeAttachPath,
+    ComposeSchedule,
     ComposeBody,
     AccountName,
     AccountEmail,
@@ -198,6 +199,7 @@ pub enum UiHit {
     SearchBox,
     SelectFolder(FolderSelection),
     SetFilter(ListFilter),
+    ToggleThreads,
     SelectMessage(String),
     /// "Ältere Nachrichten laden" at the end of the mail list.
     LoadOlder,
@@ -246,6 +248,8 @@ pub enum UiHit {
     ComposeDiscard,
     /// Footer "Speichern": keep the mail as a draft and close the window.
     ComposeSaveDraft,
+    ComposeToggleSchedule,
+    ComposeScheduleField,
     /// "Bearbeiten" on a mail in a Drafts folder.
     EditDraft,
     AccountClose,
@@ -465,6 +469,8 @@ pub struct MailRenderInput<'a> {
     /// Offer "Ältere Nachrichten laden" below the list.
     pub can_load_older: bool,
     pub filter: ListFilter,
+    pub group_threads: bool,
+    pub thread_counts: &'a HashMap<String, usize>,
     pub messages: &'a [(Message, usize)],
     pub selected_id: Option<&'a str>,
     pub selected_message: Option<&'a Message>,

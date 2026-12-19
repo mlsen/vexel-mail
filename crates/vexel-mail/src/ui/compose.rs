@@ -505,6 +505,8 @@ pub struct ComposeState {
     pub attachments: Vec<String>,
     pub attach_path_open: bool,
     pub attach_path_input: TextInput,
+    pub schedule_open: bool,
+    pub schedule_input: TextInput,
     pub in_reply_to: Option<String>,
     /// The saved draft being continued (replaced on save, deleted on send).
     pub draft_id: Option<String>,
@@ -577,6 +579,8 @@ impl ComposeState {
             attachments: Vec::new(),
             attach_path_open: false,
             attach_path_input,
+            schedule_open: false,
+            schedule_input: TextInput::new(),
             in_reply_to: None,
             sign: false,
             encrypt: false,
@@ -994,7 +998,7 @@ impl MailRenderer {
         if compose.open {
             self.hits
                 .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
-            let mw = (540.0 * s).min(w - 32.0 * s);
+            let mw = (576.0 * s).min(w - 32.0 * s);
             let mh = (412.0 * s).min(h - 52.0 * s);
             let mx0 = (w - mw - 18.0 * s).max(16.0 * s);
             let my0 = (h - status_h - mh - 12.0 * s).max(toolbar_h + 8.0 * s);
@@ -1784,6 +1788,27 @@ impl MailRenderer {
 
             // Footer
             let foot_y = my0 + mh - foot_h;
+            if compose.schedule_open {
+                let sch_h = (32.0 * s).round();
+                let sch_y = foot_y - sch_h;
+                canvas.fill_rect(mx0 + 1.0, sch_y, mw - 2.0, sch_h, c_titlebar);
+                canvas.fill_rect(mx0, sch_y, mw, 1.0, c_border_soft);
+                compose.schedule_input.focused = input.focus == FocusTarget::ComposeSchedule;
+                let res = compose.schedule_input.render(
+                    canvas,
+                    text,
+                    mx0 + 12.0 * s,
+                    sch_y + 4.0 * s,
+                    mw - 24.0 * s,
+                    24.0 * s,
+                    s,
+                    theme,
+                    &t("mail.ui.compose.schedule_placeholder"),
+                    11.2 * s,
+                    None,
+                );
+                self.hits.push((res.box_rect, UiHit::ComposeScheduleField));
+            }
             canvas.fill_rounded_rect_corners(
                 mx0 + 1.0,
                 foot_y,
@@ -1800,10 +1825,39 @@ impl MailRenderer {
             let send_w = 88.0 * s;
             let disc_w = 82.0 * s;
             let save_w = 84.0 * s;
+            let sched_w = 30.0 * s;
             let b_y = foot_y + (foot_h - 26.0 * s) * 0.5;
             let send_r = UiRect::new(mx0 + mw - 12.0 * s - send_w, b_y, send_w, 26.0 * s);
             let save_r = UiRect::new(send_r.x - 8.0 * s - save_w, b_y, save_w, 26.0 * s);
             let disc_r = UiRect::new(save_r.x - 8.0 * s - disc_w, b_y, disc_w, 26.0 * s);
+            let sched_r = UiRect::new(disc_r.x - 6.0 * s - sched_w, b_y, sched_w, 26.0 * s);
+            draw_subtle_button(
+                canvas,
+                text,
+                sched_r,
+                &t("mail.ui.compose.schedule_btn"),
+                sched_r.contains(mx, my) || compose.schedule_open,
+                if compose.schedule_open {
+                    c_accent_soft
+                } else {
+                    c_bg
+                },
+                c_hover,
+                if compose.schedule_open {
+                    c_accent
+                } else {
+                    c_border_soft
+                },
+                if compose.schedule_open {
+                    c_accent
+                } else {
+                    c_text_sec
+                },
+                ui_font,
+                11.8 * s,
+                s,
+            );
+            self.hits.push((sched_r, UiHit::ComposeToggleSchedule));
             draw_subtle_button(
                 canvas,
                 text,
@@ -1842,7 +1896,11 @@ impl MailRenderer {
             canvas.fill_rounded_rect(send_r.x, send_r.y, send_r.w, send_r.h, 5.0 * s, c_accent);
             text.draw_text(
                 canvas,
-                &t("mail.ui.compose.send"),
+                &if compose.schedule_open && !compose.schedule_input.text().trim().is_empty() {
+                    t("mail.ui.compose.schedule_send")
+                } else {
+                    t("mail.ui.compose.send")
+                },
                 send_r.x as i32,
                 send_r.y as i32,
                 send_r.w as i32,
@@ -1872,8 +1930,8 @@ impl MailRenderer {
                         UiHit::ComposeToggleEncrypt,
                     ),
                 ] {
-                    let w = 104.0 * s;
-                    if tx + w > disc_r.x - 8.0 * s {
+                    let w = 96.0 * s;
+                    if tx + w > sched_r.x - 6.0 * s {
                         break;
                     }
                     let r = UiRect::new(tx, b_y, w, 26.0 * s);

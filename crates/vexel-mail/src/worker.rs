@@ -525,6 +525,7 @@ fn run_worker_loop(
                     }
                 }
                 let _ = store.harvest_contacts_from_messages();
+                apply_local_mail_rules(&store, &attachments_dir, &accounts, &secrets);
                 // Best-effort Graph Calendar & Contacts sync (non-fatal if Entra scopes not yet granted)
                 for acc in &syncable {
                     if acc.protocol == ProtocolKind::Exchange365 {
@@ -574,6 +575,7 @@ fn run_worker_loop(
                 match res {
                     Ok(s) => {
                         let _ = store.harvest_contacts_from_messages();
+                        apply_local_mail_rules(&store, &attachments_dir, &accounts, &secrets);
                         emit(WorkerEvent::SyncFinished {
                             summary: tnf(
                                 "mail.worker.sync.account_done",
@@ -811,7 +813,7 @@ fn run_worker_loop(
                 let mut sent = 0usize;
                 for item in items
                     .into_iter()
-                    .filter(|i| force || i.next_attempt_at <= now)
+                    .filter(|i| i.next_attempt_at <= now || (force && (i.attempts > 0 || report)))
                 {
                     match send_draft_now(
                         &store,
@@ -1954,6 +1956,114 @@ fn delete_message_everywhere(
         }
     }
     let _ = store.delete_message(message_id);
+}
+
+/// Applies configured local `MailRule`s to unread inbox messages after a sync.
+fn apply_local_mail_rules(
+    store: &MailStore,
+    attachments_dir: &Path,
+    accounts: &[AccountConfig],
+    secrets: &CredentialStore,
+) {
+    let rules = AppConfig::load_or_default().rules;
+    if rules.is_empty() || !rules.iter().any(|r| r.enabled) {
+        return;
+    }
+    let inbox_unread = match store.query_message_headers(
+        &vexel_mail_core::FolderSelection::UnifiedInbox,
+        vexel_mail_core::ListFilter::Unread,
+        "",
+    ) {
+        Ok(list) => list,
+        Err(_) => return,
+    };
+    let folders = store.list_folders().unwrap_or_default();
+    for (msg, _) in inbox_unread {
+        let Some(rule) = rules.iter().find(|r| r.matches(&msg)) else {
+            continue;
+        };
+        let acc = accounts.iter().find(|a| a.id == msg.account_id);
+        let src_remote = folders
+            .iter()
+            .find(|f| f.id == msg.folder_id)
+            .map(|f| f.remote_name.clone())
+            .unwrap_or_else(|| "INBOX".into());
+        if rule.mark_read && msg.unread {
+            let _ = store.set_unread(&msg.id, false);
+            if let Some(acc) = acc {
+                match acc.protocol {
+                    ProtocolKind::Imap => {
+                        if let Ok(b) = ImapBackend::from_config(acc, secrets) {
+                            let _ = b.set_read_remote(&src_remote, &msg.remote_uid, true);
+                        }
+                    }
+                    ProtocolKind::Exchange365 => {
+                        if let Ok(b) = GraphBackend::from_config(acc, secrets) {
+                            let _ = b.set_read_remote(&msg.remote_uid, true);
+                        }
+                    }
+                    ProtocolKind::ExchangeOnPrem => {}
+                }
+            }
+        }
+        if rule.flag && !msg.flagged {
+            let _ = store.set_flagged(&msg.id, true);
+            if let Some(acc) = acc {
+                match acc.protocol {
+                    ProtocolKind::Imap => {
+                        if let Ok(b) = ImapBackend::from_config(acc, secrets) {
+                            let _ = b.set_flagged_remote(&src_remote, &msg.remote_uid, true);
+                        }
+                    }
+                    ProtocolKind::Exchange365 => {
+                        if let Ok(b) = GraphBackend::from_config(acc, secrets) {
+                            let _ = b.set_flagged_remote(&msg.remote_uid, true);
+                        }
+                    }
+                    ProtocolKind::ExchangeOnPrem => {}
+                }
+            }
+        }
+        if let Some(ref target) = rule.move_to_folder {
+            let target_low = target.trim().to_lowercase();
+            let dest = folders.iter().find(|f| {
+                f.account_id == msg.account_id
+                    && (f.role.as_db_str() == target_low
+                        || f.name.to_lowercase() == target_low
+                        || f.display_name().to_lowercase() == target_low)
+            });
+            if let Some(dest) = dest {
+                if dest.id != msg.folder_id {
+                    let _ = store.move_message_to_folder(&msg.id, &dest.id);
+                    if let Some(acc) = acc {
+                        match acc.protocol {
+                            ProtocolKind::Imap => {
+                                if let Ok(b) = ImapBackend::from_config(acc, secrets) {
+                                    let _ = b.move_remote(
+                                        &src_remote,
+                                        &dest.remote_name,
+                                        &msg.remote_uid,
+                                    );
+                                }
+                            }
+                            ProtocolKind::Exchange365 => {
+                                if let Ok(b) = GraphBackend::from_config(acc, secrets) {
+                                    let _ = b.move_message(
+                                        store,
+                                        attachments_dir,
+                                        &msg.id,
+                                        &msg.remote_uid,
+                                        dest,
+                                    );
+                                }
+                            }
+                            ProtocolKind::ExchangeOnPrem => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Spawns a helper (xdg-open, …) without leaving a zombie: a thread reaps it.

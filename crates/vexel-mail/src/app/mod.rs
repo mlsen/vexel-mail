@@ -74,6 +74,13 @@ pub(super) struct UndoBatch {
     pub(super) deadline: Instant,
 }
 
+/// Outgoing mail held briefly before transmission so the user can click Undo.
+pub(super) struct PendingSend {
+    pub(super) draft: OutgoingDraft,
+    pub(super) label: String,
+    pub(super) deadline: Instant,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SplitterDrag {
     Sidebar,
@@ -150,6 +157,11 @@ pub(crate) struct MailApp {
     pub(crate) multi_cursor: Option<usize>,
     /// Delete/archive/move that can still be undone: hidden from the list, not yet moved.
     pub(crate) undo: Option<UndoBatch>,
+    /// Recently sent mail waiting briefly for Undo Send before handing to the worker.
+    pub(crate) pending_send: Option<PendingSend>,
+    pub(crate) undo_send_secs: u64,
+    pub(crate) group_threads: bool,
+    pub(crate) thread_counts: HashMap<String, usize>,
     /// Drafts whose sending failed, waiting to be reopened in compose.
     pub(crate) failed_drafts: std::collections::VecDeque<Box<OutgoingDraft>>,
     /// Last crash-protection snapshot of the open compose window (time, content hash).
@@ -330,6 +342,28 @@ impl MailApp {
             let hidden: HashSet<&str> = undo.moves.iter().map(|(id, _)| id.as_str()).collect();
             self.messages
                 .retain(|(m, _)| !hidden.contains(m.id.as_str()));
+        }
+        self.thread_counts.clear();
+        if self.group_threads {
+            let mut grouped: Vec<(Message, usize)> = Vec::with_capacity(self.messages.len());
+            let mut by_key: HashMap<(String, String), usize> = HashMap::new();
+            for (msg, att_count) in self.messages.drain(..) {
+                let norm = vexel_mail_core::conversation_subject(&msg.subject).to_lowercase();
+                let key = (msg.account_id.clone(), norm);
+                if let Some(&idx) = by_key.get(&key) {
+                    let (rep, rep_att) = &mut grouped[idx];
+                    rep.unread |= msg.unread;
+                    rep.flagged |= msg.flagged;
+                    *rep_att += att_count;
+                    *self.thread_counts.entry(rep.id.clone()).or_insert(1) += 1;
+                } else {
+                    let idx = grouped.len();
+                    by_key.insert(key, idx);
+                    self.thread_counts.insert(msg.id.clone(), 1);
+                    grouped.push((msg, att_count));
+                }
+            }
+            self.messages = grouped;
         }
         self.update_older_available();
         if !self.multi_selected.is_empty() {
@@ -908,11 +942,17 @@ impl MailApp {
                 selection: &self.selection,
                 can_load_older: self.older_available,
                 filter: self.filter,
+                group_threads: self.group_threads,
+                thread_counts: &self.thread_counts,
                 messages: &self.messages,
                 selected_id: self.selected_id.as_deref(),
                 selected_message: self.selected_message.as_ref(),
                 multi_selected: &self.multi_selected,
-                undo_label: self.undo.as_ref().map(|u| u.label.as_str()),
+                undo_label: self
+                    .pending_send
+                    .as_ref()
+                    .map(|p| p.label.as_str())
+                    .or_else(|| self.undo.as_ref().map(|u| u.label.as_str())),
                 outbox: &self.outbox,
                 outbox_open: self.outbox_open,
                 spell: self
@@ -1009,6 +1049,13 @@ impl MailApp {
         }
         if let Some(undo) = &self.undo {
             let rem = undo
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32;
+            timeout = timeout.min(rem.max(16));
+        }
+        if let Some(ps) = &self.pending_send {
+            let rem = ps
                 .deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis() as i32;

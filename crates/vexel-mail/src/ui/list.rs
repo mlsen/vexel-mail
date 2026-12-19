@@ -207,6 +207,8 @@ impl MailRenderer {
                     // Line 2: subject. Compact mode has no chip row: star and paperclip
                     // sit at the end of the subject instead of disappearing.
                     let line2_y = line1_y + line_h + 1.0 * s;
+                    let thread_n = input.thread_counts.get(&msg.id).copied().unwrap_or(1);
+                    let thread_w = if thread_n > 1 { 24.0 * s } else { 0.0 };
                     let mark_w = 16.0 * s;
                     let marks: Vec<(&str, Color)> = if input.compact {
                         [
@@ -219,7 +221,36 @@ impl MailRenderer {
                     } else {
                         Vec::new()
                     };
-                    let marks_w = marks.len() as f32 * mark_w;
+                    let marks_w = marks.len() as f32 * mark_w + thread_w;
+                    if thread_n > 1 {
+                        let tx = cx + cw - pad - thread_w;
+                        let ty = line2_y + 1.5 * s;
+                        let th = (line_h - 3.0 * s).max(12.0 * s);
+                        canvas.fill_rounded_rect(
+                            tx,
+                            ty,
+                            thread_w - 2.0 * s,
+                            th,
+                            th * 0.5,
+                            c_accent_soft,
+                        );
+                        text.draw_text(
+                            canvas,
+                            &thread_n.to_string(),
+                            tx as i32,
+                            ty as i32,
+                            (thread_w - 2.0 * s) as i32,
+                            th as i32,
+                            TextStyle {
+                                font_family: ui_font,
+                                size: 9.8 * s,
+                                bold: true,
+                                color: c_accent,
+                                align: TextAlign::Center,
+                                ..TextStyle::default()
+                            },
+                        );
+                    }
                     for (i, (mark, color)) in marks.iter().enumerate() {
                         text.draw_text(
                             canvas,
@@ -458,6 +489,38 @@ impl MailRenderer {
             );
             self.hits.push((rect, UiHit::SetFilter(flt)));
             fx += pw + 4.0 * s;
+        }
+        // Thread grouping toggle pill
+        let thr_w = 54.0 * s;
+        if fx + thr_w + 36.0 * s <= list_x + list_w {
+            let rect = UiRect::new(fx, fy, thr_w, 21.0 * s);
+            if input.group_threads {
+                canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5.0 * s, c_accent_soft);
+            } else if rect.contains(mx, my) {
+                canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5.0 * s, c_hover);
+            }
+            text.draw_text(
+                canvas,
+                &t("mail.ui.list.threads"),
+                rect.x as i32,
+                rect.y as i32,
+                rect.w as i32,
+                rect.h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 10.6 * s,
+                    bold: input.group_threads,
+                    color: if input.group_threads {
+                        c_accent
+                    } else {
+                        c_text_muted
+                    },
+                    align: TextAlign::Center,
+                    ..TextStyle::default()
+                },
+            );
+            self.hits.push((rect, UiHit::ToggleThreads));
+            fx += thr_w + 4.0 * s;
         }
 
         let count_lbl = tn("mail.ui.list.count", input.messages.len());

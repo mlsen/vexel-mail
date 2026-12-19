@@ -495,6 +495,26 @@ impl MailApp {
                 self.send_compose();
                 return;
             }
+            if self.focus == FocusTarget::ComposeSchedule {
+                let key = keysym_to_input_key(keysym, utf8);
+                match self
+                    .compose
+                    .schedule_input
+                    .handle_key(key, utf8, ctrl, shift, alt)
+                {
+                    TextInputEvent::Submitted => self.send_compose(),
+                    TextInputEvent::Cancelled => {
+                        self.compose.schedule_open = false;
+                        self.focus = FocusTarget::ComposeBody;
+                        self.dirty = true;
+                    }
+                    TextInputEvent::Changed | TextInputEvent::Moved => {
+                        self.dirty = true;
+                    }
+                    TextInputEvent::Ignored => {}
+                }
+                return;
+            }
             if self.focus == FocusTarget::ComposeAttachPath {
                 let key = keysym_to_input_key(keysym, utf8);
                 match self

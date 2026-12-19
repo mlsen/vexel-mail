@@ -27,8 +27,8 @@ use crate::worker::{spawn_detached, PendingMove, WorkerCmd};
 use super::{
     datetime_field_text, local_to_utc, parse_local_date, parse_local_datetime, reminder_text,
     remove_compose_autosave, run_native_file_picker, write_compose_autosave, write_private_preview,
-    MailApp, PickerResult, UndoBatch, COMPOSE_AUTOSAVE_INTERVAL, OUTBOX_RETRY_INTERVAL,
-    REMINDER_CHECK_INTERVAL, UNDO_WINDOW,
+    MailApp, PendingSend, PickerResult, UndoBatch, COMPOSE_AUTOSAVE_INTERVAL,
+    OUTBOX_RETRY_INTERVAL, REMINDER_CHECK_INTERVAL, UNDO_WINDOW,
 };
 
 impl MailApp {
@@ -176,6 +176,8 @@ impl MailApp {
 
     pub(super) fn close_compose(&mut self) {
         self.compose.open = false;
+        self.compose.schedule_open = false;
+        self.compose.schedule_input.clear();
         self.focus = FocusTarget::None;
         self.compose_autosave = None;
         remove_compose_autosave();
@@ -529,12 +531,11 @@ impl MailApp {
         };
         self.quick_reply_input.clear();
         self.focus = FocusTarget::None;
-        self.syncing = true;
-        self.set_status(tf(
+        let label = tf(
             "mail.app.compose.sending_reply",
             &[("name", &msg.sender_name)],
-        ));
-        self.worker.send(WorkerCmd::SendDraft(draft));
+        );
+        self.enqueue_or_send_draft(draft, label);
     }
 
     pub(super) fn send_compose(&mut self) {
@@ -563,10 +564,71 @@ impl MailApp {
                 return;
             }
         }
+        if self.compose.schedule_open && !self.compose.schedule_input.text().trim().is_empty() {
+            let raw = self.compose.schedule_input.text().trim().to_string();
+            let Some(ndt) = parse_local_datetime(&raw) else {
+                self.set_status(t("mail.app.status.schedule_invalid"));
+                self.focus = FocusTarget::ComposeSchedule;
+                return;
+            };
+            let send_at = local_to_utc(ndt);
+            if send_at <= Utc::now() {
+                self.set_status(t("mail.app.status.schedule_invalid"));
+                self.focus = FocusTarget::ComposeSchedule;
+                return;
+            }
+            let id = format!("sched-{}", uuid::Uuid::new_v4());
+            if let Err(err) = self.store.outbox_schedule(&id, &draft, send_at) {
+                self.set_status(format!("Fehler: {err}"));
+                return;
+            }
+            self.close_compose();
+            self.reload_from_store();
+            self.set_status(tf(
+                "mail.app.status.scheduled",
+                &[("when", &datetime_field_text(ndt))],
+            ));
+            return;
+        }
         self.close_compose();
+        self.enqueue_or_send_draft(draft, t("mail.app.status.sending_undo"));
+    }
+
+    pub(super) fn enqueue_or_send_draft(&mut self, draft: OutgoingDraft, label: String) {
+        self.commit_pending_send();
+        if self.undo_send_secs > 0 {
+            self.pending_send = Some(PendingSend {
+                draft,
+                label,
+                deadline: Instant::now() + std::time::Duration::from_secs(self.undo_send_secs),
+            });
+            self.dirty = true;
+        } else {
+            self.syncing = true;
+            self.set_status(t("mail.app.compose.sending"));
+            self.worker.send(WorkerCmd::SendDraft(draft));
+        }
+    }
+
+    pub(crate) fn commit_pending_send(&mut self) -> bool {
+        let Some(ps) = self.pending_send.take() else {
+            return false;
+        };
         self.syncing = true;
         self.set_status(t("mail.app.compose.sending"));
-        self.worker.send(WorkerCmd::SendDraft(draft));
+        self.worker.send(WorkerCmd::SendDraft(ps.draft));
+        true
+    }
+
+    pub(crate) fn tick_pending_send(&mut self) {
+        if self
+            .pending_send
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.deadline)
+        {
+            self.commit_pending_send();
+            self.dirty = true;
+        }
     }
 
     pub(super) fn wizard_error(&mut self, msg: &str, focus: FocusTarget) {
@@ -1770,6 +1832,17 @@ impl MailApp {
     }
 
     pub(super) fn undo_last(&mut self) {
+        if let Some(ps) = self.pending_send.take() {
+            let acc = self
+                .accounts
+                .iter()
+                .find(|a| a.id == ps.draft.account_id)
+                .cloned();
+            self.compose.restore_draft(&ps.draft, acc.as_ref());
+            self.focus = FocusTarget::ComposeBody;
+            self.set_status(t("mail.app.status.send_cancelled"));
+            return;
+        }
         let Some(batch) = self.undo.take() else {
             self.set_status(t("mail.app.status.undo_nothing"));
             return;
@@ -2255,6 +2328,16 @@ impl MailApp {
                 self.reset_selection();
                 self.reload_from_store();
             }
+            UiHit::ToggleThreads => {
+                self.group_threads = !self.group_threads;
+                let mut cfg = AppConfig::load_or_default();
+                cfg.group_threads = self.group_threads;
+                let _ = cfg.save_default();
+                self.list_scroll = 0.0;
+                self.clear_multi_selection();
+                self.reload_from_store();
+                self.dirty = true;
+            }
             UiHit::SelectMessage(id) => {
                 self.focus = FocusTarget::None;
                 if self.modifiers.ctrl {
@@ -2463,6 +2546,25 @@ impl MailApp {
                 }
             }
             UiHit::ComposeSaveDraft => self.request_close_compose(),
+            UiHit::ComposeToggleSchedule => {
+                self.compose.schedule_open = !self.compose.schedule_open;
+                if self.compose.schedule_open {
+                    if self.compose.schedule_input.text().trim().is_empty() {
+                        let soon = (Local::now() + chrono::Duration::hours(1)).naive_local();
+                        self.compose
+                            .schedule_input
+                            .set_text(datetime_field_text(soon));
+                    }
+                    self.focus = FocusTarget::ComposeSchedule;
+                } else if self.focus == FocusTarget::ComposeSchedule {
+                    self.focus = FocusTarget::ComposeBody;
+                }
+                self.dirty = true;
+            }
+            UiHit::ComposeScheduleField => {
+                self.focus = FocusTarget::ComposeSchedule;
+                self.dirty = true;
+            }
             UiHit::EditDraft => self.open_compose_edit_draft(),
             UiHit::ComposeClose => self.request_close_compose(),
             UiHit::ComposeFieldTo => {

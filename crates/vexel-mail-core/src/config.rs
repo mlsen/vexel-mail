@@ -312,8 +312,79 @@ pub struct AppConfig {
     /// Custom message list width (logical px at 1x scale).
     #[serde(default)]
     pub list_width: Option<f32>,
+    /// Seconds to wait before actually transmitting a sent email so the user can click Undo
+    /// (`0` disables the delay).
+    #[serde(default = "default_undo_send_secs")]
+    pub undo_send_secs: u64,
+    /// Group messages belonging to the same conversation into one row in the mail list.
+    #[serde(default)]
+    pub group_threads: bool,
+    /// Local automatic filter rules applied to newly synced inbox messages.
+    #[serde(default)]
+    pub rules: Vec<MailRule>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+/// Local filter rule evaluated on newly synced inbox mail (configured in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailRule {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub from_contains: Option<String>,
+    #[serde(default)]
+    pub subject_contains: Option<String>,
+    #[serde(default)]
+    pub mark_read: bool,
+    #[serde(default)]
+    pub flag: bool,
+    /// Target folder role (`archive`, `trash`, `spam`) or custom folder name.
+    #[serde(default)]
+    pub move_to_folder: Option<String>,
+}
+
+impl MailRule {
+    /// Returns true if this rule is enabled, has at least one condition, and matches `msg`.
+    pub fn matches(&self, msg: &crate::model::Message) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if let Some(ref acc) = self.account_id {
+            if !acc.trim().is_empty() && msg.account_id != acc.trim() {
+                return false;
+            }
+        }
+        let from_cond = self
+            .from_contains
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let subj_cond = self
+            .subject_contains
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if from_cond.is_none() && subj_cond.is_none() {
+            return false;
+        }
+        if let Some(needle) = from_cond {
+            let n = needle.to_lowercase();
+            let hay = format!("{} {}", msg.sender_name, msg.sender_email).to_lowercase();
+            if !hay.contains(&n) {
+                return false;
+            }
+        }
+        if let Some(needle) = subj_cond {
+            if !msg.subject.to_lowercase().contains(&needle.to_lowercase()) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl AppConfig {
@@ -362,6 +433,10 @@ fn default_sync_limit() -> usize {
     50
 }
 
+fn default_undo_send_secs() -> u64 {
+    7
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -376,6 +451,9 @@ impl Default for AppConfig {
             allowed_image_senders: Vec::new(),
             sidebar_width: None,
             list_width: None,
+            undo_send_secs: default_undo_send_secs(),
+            group_threads: false,
+            rules: Vec::new(),
             accounts: Vec::new(),
         }
     }

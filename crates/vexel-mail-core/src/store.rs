@@ -1078,14 +1078,7 @@ impl MailStore {
             ListFilter::Flagged => clauses.push("m.flagged = 1".into()),
         }
 
-        let trimmed = search_query.trim();
-        let fts_query = build_fts_query(trimmed);
-        if let Some(q) = fts_query {
-            clauses.push(
-                "m.id IN (SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?)".into(),
-            );
-            binds.push(q);
-        }
+        apply_search_query(search_query, &mut clauses, &mut binds);
 
         let where_sql = if clauses.is_empty() {
             String::new()
@@ -1207,14 +1200,7 @@ impl MailStore {
             ListFilter::Flagged => clauses.push("m.flagged = 1".into()),
         }
 
-        let trimmed = search_query.trim();
-        let fts_query = build_fts_query(trimmed);
-        if let Some(q) = fts_query {
-            clauses.push(
-                "m.id IN (SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?)".into(),
-            );
-            binds.push(q);
-        }
+        apply_search_query(search_query, &mut clauses, &mut binds);
 
         let where_sql = if clauses.is_empty() {
             String::new()
@@ -1555,6 +1541,30 @@ impl MailStore {
                 .execute("DELETE FROM contacts WHERE id = ?1", params![id])?;
         }
         Ok(removed)
+    }
+
+    /// Queues a scheduled mail to be sent at `send_at` (`attempts = 0` distinguishes it from
+    /// failed offline retries).
+    pub fn outbox_schedule(
+        &self,
+        id: &str,
+        draft: &OutgoingDraft,
+        send_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let now = Utc::now();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO outbox
+                (id, account_id, draft_json, created_at, attempts, last_error, next_attempt_at)
+             VALUES (?1, ?2, ?3, ?4, 0, '', ?5)",
+            params![
+                id,
+                draft.account_id,
+                serde_json::to_string(draft)?,
+                now.to_rfc3339(),
+                send_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
     }
 
     /// Queues a mail that could not be sent; retried from `next_attempt_at` on.
@@ -2043,6 +2053,122 @@ impl MailStore {
     }
 }
 
+/// Parses structured search operators (`from:`, `to:`, `subject:`, `has:attachment`,
+/// `is:unread`, `is:read`, `is:flagged`, `before:`, `after:`, `in:`/`folder:`) plus free-text
+/// FTS5 terms into SQL WHERE clauses + bound parameters.
+fn apply_search_query(raw: &str, clauses: &mut Vec<String>, binds: &mut Vec<String>) {
+    let tokens = split_search_tokens(raw.trim());
+    let mut free_terms: Vec<String> = Vec::new();
+    for tok in tokens {
+        if let Some((key, val)) = tok.split_once(':') {
+            let v = val.trim_matches('"').trim();
+            if v.is_empty() {
+                continue;
+            }
+            match key.to_ascii_lowercase().as_str() {
+                "from" | "von" => {
+                    clauses.push("LOWER(m.sender_name || ' ' || m.sender_email) LIKE ?".into());
+                    binds.push(format!("%{}%", v.to_lowercase()));
+                }
+                "to" | "an" => {
+                    clauses.push("LOWER(m.recipients_json) LIKE ?".into());
+                    binds.push(format!("%{}%", v.to_lowercase()));
+                }
+                "subject" | "betreff" => {
+                    clauses.push("LOWER(m.subject) LIKE ?".into());
+                    binds.push(format!("%{}%", v.to_lowercase()));
+                }
+                "has" | "hat" => match v.to_ascii_lowercase().as_str() {
+                    "attachment" | "attachments" | "anhang" | "file" => {
+                        clauses.push(
+                            "(SELECT COUNT(*) FROM attachments att WHERE att.message_id = m.id) > 0"
+                                .into(),
+                        );
+                    }
+                    "invite" | "termin" => {
+                        clauses.push("m.invite_json IS NOT NULL".into());
+                    }
+                    _ => free_terms.push(tok),
+                },
+                "is" | "ist" => match v.to_ascii_lowercase().as_str() {
+                    "unread" | "ungelesen" => clauses.push("m.unread = 1".into()),
+                    "read" | "gelesen" => clauses.push("m.unread = 0".into()),
+                    "flagged" | "starred" | "stern" | "markiert" => {
+                        clauses.push("m.flagged = 1".into())
+                    }
+                    _ => free_terms.push(tok),
+                },
+                "before" | "vor" => {
+                    if let Some(iso) = parse_search_date_bound(v, false) {
+                        clauses.push("m.received_at < ?".into());
+                        binds.push(iso);
+                    }
+                }
+                "after" | "nach" => {
+                    if let Some(iso) = parse_search_date_bound(v, true) {
+                        clauses.push("m.received_at >= ?".into());
+                        binds.push(iso);
+                    }
+                }
+                "in" | "folder" | "ordner" => {
+                    clauses.push("(LOWER(f.name) LIKE ? OR LOWER(f.role) = ?)".into());
+                    let low = v.to_lowercase();
+                    binds.push(format!("%{low}%"));
+                    binds.push(low);
+                }
+                _ => free_terms.push(tok),
+            }
+        } else {
+            free_terms.push(tok);
+        }
+    }
+    if let Some(q) = build_fts_query(&free_terms.join(" ")) {
+        clauses.push(
+            "m.id IN (SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?)".into(),
+        );
+        binds.push(q);
+    }
+}
+
+/// Splits search input into tokens, keeping quoted strings (`from:"Anna Weber"`) intact.
+fn split_search_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in raw.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_search_date_bound(raw: &str, inclusive_start: bool) -> Option<String> {
+    let date = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .or_else(|_| chrono::NaiveDate::parse_from_str(raw, "%d.%m.%Y"))
+        .ok()?;
+    let dt = if inclusive_start {
+        date.and_hms_opt(0, 0, 0)?.and_utc()
+    } else {
+        (date + chrono::Duration::days(1))
+            .and_hms_opt(0, 0, 0)?
+            .and_utc()
+    };
+    Some(dt.to_rfc3339())
+}
+
 /// Converts user search text into a safe FTS5 prefix query (e.g. `anna roadmap` -> `"anna"* AND "roadmap"*`).
 fn build_fts_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
@@ -2429,5 +2555,80 @@ mod tests {
         assert!(harvested >= 1);
         let contacts = store.list_contacts("lukas").unwrap();
         assert!(!contacts.is_empty());
+    }
+
+    #[test]
+    fn search_operators_filter_sender_attachments_flags_dates_and_scheduled_outbox() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+
+        let from_anna = store
+            .query_message_headers(
+                &FolderSelection::UnifiedInbox,
+                ListFilter::All,
+                "from:\"Anna Weber\"",
+            )
+            .unwrap();
+        assert_eq!(from_anna.len(), 1);
+        assert_eq!(from_anna[0].0.id, "msg-1");
+
+        let with_att = store
+            .query_message_headers(
+                &FolderSelection::UnifiedInbox,
+                ListFilter::All,
+                "has:attachment",
+            )
+            .unwrap();
+        assert!(with_att.iter().all(|(_, n)| *n > 0));
+        assert!(with_att.len() >= 2);
+
+        let unread_subj = store
+            .query_message_headers(
+                &FolderSelection::UnifiedInbox,
+                ListFilter::All,
+                "is:unread subject:CI",
+            )
+            .unwrap();
+        assert_eq!(unread_subj.len(), 1);
+        assert_eq!(unread_subj[0].0.id, "msg-2");
+
+        let flagged = store
+            .query_message_headers(
+                &FolderSelection::UnifiedInbox,
+                ListFilter::All,
+                "is:flagged",
+            )
+            .unwrap();
+        assert!(flagged.iter().all(|(m, _)| m.flagged));
+
+        let future = Utc::now() + chrono::Duration::hours(2);
+        let draft = OutgoingDraft {
+            account_id: "acc-imap".into(),
+            to: vec!["a@b.de".into()],
+            subject: "Später".into(),
+            body_text: "Hallo".into(),
+            ..Default::default()
+        };
+        store.outbox_schedule("sched-1", &draft, future).unwrap();
+        let items = store.outbox_list().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].attempts, 0);
+        assert!(items[0].last_error.is_empty());
+
+        // Local MailRule matching
+        let rule = crate::config::MailRule {
+            name: "CI".into(),
+            enabled: true,
+            account_id: None,
+            from_contains: Some("github.com".into()),
+            subject_contains: Some("CI passed".into()),
+            mark_read: true,
+            flag: false,
+            move_to_folder: Some("archive".into()),
+        };
+        let m2 = store.get_message("msg-2").unwrap().unwrap();
+        let m1 = store.get_message("msg-1").unwrap().unwrap();
+        assert!(rule.matches(&m2));
+        assert!(!rule.matches(&m1));
     }
 }

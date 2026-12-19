@@ -113,6 +113,8 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         selection: &selection,
         can_load_older: true,
         filter: ListFilter::All,
+        group_threads: false,
+        thread_counts: &no_colors,
         messages: &messages,
         selected_id: Some(&messages[0].0.id),
         selected_message: selected_msg.as_ref(),
@@ -672,6 +674,8 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         selection: &selection,
         can_load_older: false,
         filter: ListFilter::All,
+        group_threads: false,
+        thread_counts: &no_colors,
         messages: &messages,
         selected_id: Some(&selected_msg.id),
         selected_message: Some(&selected_msg),
@@ -975,6 +979,8 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
         selection: &selection,
         can_load_older: false,
         filter: ListFilter::All,
+        group_threads: false,
+        thread_counts: &no_colors,
         messages: &messages,
         selected_id: Some(&selected_msg.id),
         selected_message: Some(&selected_msg),
@@ -1217,4 +1223,40 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
         .iter()
         .any(|(_, h)| *h == UiHit::ContextMenuClose));
     assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::ViewSource));
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::ToggleThreads));
+
+    // Compose schedule toggle + input
+    compose.open_new(Some(&accounts[0]), None);
+    compose.schedule_open = true;
+    compose.schedule_input.set_text("20.12.2026 09:00");
+    input.context_menu = &context_menu;
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input,
+        &mut search,
+        &mut quick_reply,
+        &mut reader_find,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut source_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::ComposeToggleSchedule));
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::ComposeScheduleField));
 }
