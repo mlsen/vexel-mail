@@ -18,24 +18,7 @@
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs",
-        "vexel-de": "vexel-de"
-      }
-    },
-    "vexel-de": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1797686842,
-        "narHash": "sha256-j3zgFEVFbEEqt2Uev1C92c0WI3DEgJAZiMHMDAeuVKk=",
-        "owner": "mlsen",
-        "repo": "vexel-de",
-        "rev": "2e7e91518a6c4c600fcaec53eadd1b06e3b99abe",
-        "type": "github"
-      },
-      "original": {
-        "owner": "mlsen",
-        "repo": "vexel-de",
-        "type": "github"
+        "nixpkgs": "nixpkgs"
       }
     }
   },

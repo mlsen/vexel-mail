@@ -31,10 +31,12 @@ sha2 = "0.10"
 base64 = "0.22"
 url = "2"
 
-# Local path dependencies into the sibling vexel-de repo (can be switched to git/flake input for standalone releases).
-vexel-protocol = { path = "../vexel-de/crates/vexel-protocol" }
-vexel-ui = { path = "../vexel-de/crates/vexel-ui" }
-vexel-i18n = { path = "../vexel-de/crates/vexel-i18n" }
+# Shared crates of the desktop, pinned to a commit of vexel-de by Cargo.lock. To build against a
+# local checkout (../vexel-de) instead, use dev/cargo-local; `cargo update -p vexel-ui -p
+# vexel-protocol -p vexel-i18n` moves the pin once vexel-de changes are pushed.
+vexel-protocol = { git = "https://github.com/mlsen/vexel-de" }
+vexel-ui = { git = "https://github.com/mlsen/vexel-de" }
+vexel-i18n = { git = "https://github.com/mlsen/vexel-de" }
 vexel-mail-core = { path = "crates/vexel-mail-core" }
 
 [profile.release]

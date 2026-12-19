@@ -41,21 +41,16 @@ Da `vexel-mail` keine fest einprogrammierten App-Secrets enthält, registrierst 
 
 ## Entwicklung, Packaging & Desktop-Integration
 
-VEXEL Mail nutzt `vexel-ui`, `vexel-protocol` und `vexel-i18n` aus [vexel-de](https://github.com/mlsen/vexel-de). Für `cargo` muss vexel-de neben diesem Checkout liegen:
+VEXEL Mail nutzt `vexel-ui`, `vexel-protocol` und `vexel-i18n` aus [vexel-de](https://github.com/mlsen/vexel-de) als Git-Abhängigkeiten; welcher Stand, legt `Cargo.lock` fest. `cargo build` und `nix build` brauchen also keinen vexel-de-Checkout.
 
 ```bash
-git clone https://github.com/mlsen/vexel-de ../vexel-de
-```
+# Gegen einen lokalen vexel-de-Checkout (../vexel-de oder $VEXEL_DE_DIR) bauen, z. B. für
+# Änderungen an beiden Repos (in `nix develop` auf dem PATH; Cargo.lock bleibt unverändert)
+cargo-local build
+cargo-local test --workspace
 
-Nix braucht das nicht: Das Flake holt vexel-de als gepinnten Input (`flake.lock`).
-
-```bash
-# Paket bauen (gegen das gepinnte vexel-de)
-nix build
-# … gegen den lokalen Checkout, z. B. für Änderungen an beiden Repos
-nix build --override-input vexel-de path:../vexel-de
 # Pin nachziehen, nachdem Änderungen in vexel-de gepusht sind
-nix flake update vexel-de
+cargo update -p vexel-ui -p vexel-protocol -p vexel-i18n
 
 # Entwicklungs-Shell mit Rust, Wayland-Libs & Fonts
 nix develop
@@ -82,4 +77,4 @@ vexel-mail account test <ACCOUNT_ID>
 vexel-mail account remove <ACCOUNT_ID>
 ```
 
-Für NixOS / Home-Manager / `vexel-de` stellt das Flake `packages.<system>.default` sowie `vexel-mail.lib.mkPackage { inherit pkgs; }` (optional mit eigenem `vexelDeSrc`; siehe [nix/package.nix](nix/package.nix)) inkl. `.desktop`-Datei, SVG-Icon und `LD_LIBRARY_PATH`-Wrapper bereit.
+Für NixOS / Home-Manager / `vexel-de` stellt das Flake `packages.<system>.default` sowie `vexel-mail.lib.mkPackage { inherit pkgs; }` (siehe [nix/package.nix](nix/package.nix)) inkl. `.desktop`-Datei, SVG-Icon und `LD_LIBRARY_PATH`-Wrapper bereit.

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# cargo against a local vexel-de checkout instead of the commit Cargo.lock pins, for changes that
+# span both repos: `cargo-local build`, `cargo-local test`, … (on PATH in `nix develop`).
+# The checkout is ../vexel-de, or $VEXEL_DE_DIR.
+#
+# Cargo writes a path patch into Cargo.lock; it is put back afterwards so the pin that gets
+# committed stays the git one. A plain `cargo …` builds against the pin again.
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+de=$(cd "${VEXEL_DE_DIR:-$root/../vexel-de}" && pwd)
+
+lock_backup=$(mktemp)
+cp "$root/Cargo.lock" "$lock_backup"
+trap 'cp "$lock_backup" "$root/Cargo.lock"; rm -f "$lock_backup"' EXIT
+
+patch="patch.'https://github.com/mlsen/vexel-de'"
+echo "cargo-local: building against $de" >&2
+cargo \
+  --config "$patch.vexel-ui.path='$de/crates/vexel-ui'" \
+  --config "$patch.vexel-protocol.path='$de/crates/vexel-protocol'" \
+  --config "$patch.vexel-i18n.path='$de/crates/vexel-i18n'" \
+  "$@"
