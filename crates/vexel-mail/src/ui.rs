@@ -843,6 +843,10 @@ pub struct ComposeState {
     pub ac_index: Option<usize>,
     /// Esc hid the suggestions; they come back with the next keystroke.
     pub ac_dismissed: bool,
+    /// Content as prefilled when opened (new mail, reply, forward, saved draft): closing it
+    /// unchanged doesn't save a draft. `None` for content that exists nowhere else (a send
+    /// that failed, crash recovery): that is always kept.
+    pub pristine: Option<u64>,
 }
 
 /// Contacts suggested for the recipient being typed: the text after the last `,`/`;`.
@@ -907,7 +911,31 @@ impl ComposeState {
             draft_id: None,
             ac_index: None,
             ac_dismissed: false,
+            pristine: None,
         }
+    }
+
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.account_id.hash(&mut h);
+        self.to.text().hash(&mut h);
+        self.cc.text().hash(&mut h);
+        self.bcc.text().hash(&mut h);
+        self.subject.text().hash(&mut h);
+        self.body.text().hash(&mut h);
+        self.attachments.hash(&mut h);
+        h.finish()
+    }
+
+    /// Remembers the current content as "nothing typed yet".
+    pub fn mark_pristine(&mut self) {
+        self.pristine = Some(self.fingerprint());
+    }
+
+    /// Opened with prefilled content and not changed since.
+    pub fn is_unchanged(&self) -> bool {
+        self.pristine == Some(self.fingerprint())
     }
 
     pub fn set_account(&mut self, acc: &Account) {
@@ -934,6 +962,7 @@ impl ComposeState {
         self.encrypt = false;
         self.ac_index = None;
         self.ac_dismissed = false;
+        self.pristine = None;
         if let Some(sig) = signature.map(str::trim).filter(|s| !s.is_empty()) {
             let expanded = sig.replace("\\n", "\n");
             self.body.insert_str(&format!("\n\n-- \n{expanded}"));

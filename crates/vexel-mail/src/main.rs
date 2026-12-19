@@ -1133,7 +1133,7 @@ impl MailApp {
 
     fn request_close_compose(&mut self) {
         let draft = self.compose_to_draft();
-        if draft.has_content() && !draft.account_id.is_empty() {
+        if draft.has_content() && !draft.account_id.is_empty() && !self.compose.is_unchanged() {
             self.worker.send(WorkerCmd::SaveDraft(draft));
             self.set_status("Entwurf wird gespeichert…");
         }
@@ -1240,6 +1240,7 @@ impl MailApp {
         } else {
             FocusTarget::ComposeBody
         };
+        self.compose.mark_pristine();
         self.dirty = true;
     }
 
@@ -1255,6 +1256,7 @@ impl MailApp {
         } else {
             FocusTarget::ComposeBody
         };
+        self.compose.mark_pristine();
         self.dirty = true;
     }
 
@@ -1839,6 +1841,7 @@ impl MailApp {
         self.mode = AppMode::Mail;
         self.compose.open_new(acc.as_ref(), sig.as_deref());
         self.focus = FocusTarget::ComposeTo;
+        self.compose.mark_pristine();
         self.dirty = true;
     }
 
@@ -1860,6 +1863,7 @@ impl MailApp {
         self.compose.open_reply(&msg, acc.as_ref(), sig.as_deref());
         self.inherit_encryption(&msg);
         self.focus = FocusTarget::ComposeBody;
+        self.compose.mark_pristine();
         self.dirty = true;
     }
 
@@ -1878,6 +1882,7 @@ impl MailApp {
             .open_reply_all(&msg, acc.as_ref(), sig.as_deref());
         self.inherit_encryption(&msg);
         self.focus = FocusTarget::ComposeBody;
+        self.compose.mark_pristine();
         self.dirty = true;
     }
 
@@ -1902,6 +1907,7 @@ impl MailApp {
             ));
         }
         self.focus = FocusTarget::ComposeTo;
+        self.compose.mark_pristine();
         self.dirty = true;
     }
 
@@ -1923,6 +1929,7 @@ impl MailApp {
         self.compose.open_new(acc.as_ref(), sig.as_deref());
         self.compose.to.set_text(email);
         self.focus = FocusTarget::ComposeSubject;
+        self.compose.mark_pristine();
         self.dirty = true;
     }
 
