@@ -94,12 +94,20 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         })
         .filter(|h| !h.trim().is_empty());
 
-    let body_text = if let Some(plain) = parsed.body_text(0) {
-        normalize_newlines(plain.as_ref())
-    } else if let Some(ref html) = body_html {
-        html_to_reader_text(html)
-    } else {
-        String::new()
+    // Some senders (PayPal's mailing system, for one) put HTML source into the text/plain
+    // part: then the HTML is the real body and the text is derived from it, otherwise list
+    // snippets, search, reply quotes and forwards were full of tags.
+    let plain = parsed
+        .body_text(0)
+        .map(|plain| normalize_newlines(plain.as_ref()));
+    let plain_is_html = plain.as_deref().is_some_and(looks_like_html);
+    let body_html = body_html.or_else(|| plain.clone().filter(|_| plain_is_html));
+    let body_text = match plain {
+        Some(plain) if !plain_is_html => plain,
+        _ => body_html
+            .as_deref()
+            .map(html_to_reader_text)
+            .unwrap_or_default(),
     };
 
     let snippet = make_snippet(&body_text);
@@ -215,7 +223,39 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
-fn make_snippet(body: &str) -> String {
+/// Whether a "plain text" body is really HTML source (starts with a tag and contains common
+/// HTML elements). Plain text that merely begins with `<https://…>` does not count.
+pub fn looks_like_html(body: &str) -> bool {
+    let t = body.trim_start();
+    if !t.starts_with('<') {
+        return false;
+    }
+    let head: String = t
+        .chars()
+        .take(4096)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    [
+        "<html",
+        "<!doctype",
+        "<body",
+        "<head",
+        "<meta",
+        "<style",
+        "<div",
+        "<table",
+        "<p>",
+        "<p ",
+        "<br",
+        "<span",
+        "<center",
+        "<font",
+    ]
+    .iter()
+    .any(|tag| head.contains(tag))
+}
+
+pub(crate) fn make_snippet(body: &str) -> String {
     let cleaned_storage;
     let src = if body.trim_start().starts_with('<') && body.contains('>') {
         cleaned_storage = html_to_reader_text(body);
@@ -488,6 +528,20 @@ mod tests {
 
 #[cfg(test)]
 mod review_tests {
+
+    #[test]
+    fn html_in_text_plain_part_is_treated_as_html() {
+        let raw = b"From: PayPal <service@paypal.de>\r\nTo: a@b.de\r\nSubject: Passkeys\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n    <div class=\"x\"><table><tr><td><p>Hallo Welt</p></td></tr></table></div>\r\n";
+        let p = parse_rfc822(raw);
+        assert!(!p.body_text.contains('<'), "{}", p.body_text);
+        assert!(p.body_text.contains("Hallo Welt"));
+        assert!(p.snippet.starts_with("Hallo Welt"));
+        assert!(p
+            .body_html
+            .as_deref()
+            .is_some_and(|h| h.contains("<table>")));
+        assert!(!looks_like_html("<https://example.com>\nHallo"));
+    }
 
     #[test]
     fn threading_ids_are_extracted() {

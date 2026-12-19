@@ -203,7 +203,62 @@ impl MailStore {
             )?;
             tx.commit()?;
         }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            self.repair_html_in_plain_bodies()?;
+            self.conn.execute_batch("PRAGMA user_version = 1")?;
+        }
 
+        Ok(())
+    }
+
+    /// One-time repair of mails cached while HTML sent as text/plain was stored verbatim
+    /// (tags in list snippets, search index, reply quotes) and of raw-HTML snippets.
+    fn repair_html_in_plain_bodies(&self) -> Result<()> {
+        use crate::mime::{html_to_reader_text, looks_like_html, make_snippet};
+        let rows: Vec<(String, String, Option<String>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, body_text, body_html FROM messages
+                 WHERE ltrim(body_text, ' ' || char(9, 10, 13)) LIKE '<%' OR snippet LIKE '<%'",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            rows
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, body_text, body_html) in rows {
+            let (text, html) = if looks_like_html(&body_text) {
+                let html = body_html.unwrap_or_else(|| body_text.clone());
+                (html_to_reader_text(&html), Some(html))
+            } else {
+                (body_text, body_html)
+            };
+            tx.execute(
+                "UPDATE messages SET body_text = ?2, body_html = ?3, snippet = ?4 WHERE id = ?1",
+                params![id, text, html, make_snippet(&text)],
+            )?;
+            tx.execute(
+                "DELETE FROM messages_fts WHERE rowid = (SELECT fts_rowid FROM messages WHERE id = ?1)",
+                params![id],
+            )?;
+            tx.execute(
+                "INSERT INTO messages_fts (message_id, sender_name, sender_email, subject, body_text)
+                 SELECT id, sender_name, sender_email, subject, body_text FROM messages WHERE id = ?1",
+                params![id],
+            )?;
+            let fts_rowid = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE messages SET fts_rowid = ?1 WHERE id = ?2",
+                params![fts_rowid, id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1550,6 +1605,48 @@ fn build_fts_query(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::backend::seed_demo_data_if_empty;
+
+    #[test]
+    fn cached_html_in_plain_bodies_is_repaired_once() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+        let (msg, _) = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+            .unwrap()
+            .first()
+            .cloned()
+            .unwrap();
+        let mut full = store.get_message(&msg.id).unwrap().unwrap();
+        full.body_text =
+            "  <div class=\"x\"><table><tr><td>Passkeyzauber</td></tr></table></div>".into();
+        full.body_html = None;
+        full.snippet = full.body_text.clone();
+        store.upsert_message(&full).unwrap();
+        store.conn.execute_batch("PRAGMA user_version = 0").unwrap();
+        store.init_schema().unwrap();
+
+        let fixed = store.get_message(&msg.id).unwrap().unwrap();
+        assert_eq!(fixed.body_text.trim(), "Passkeyzauber");
+        assert_eq!(fixed.snippet, "Passkeyzauber");
+        assert!(fixed.body_html.unwrap().contains("<table>"));
+        let hits = |q: &str| {
+            store
+                .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, q)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(hits("Passkeyzauber"), 1);
+        assert_eq!(hits("acr"), 0);
+        let fts_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages_fts", [], |r| r.get(0))
+            .unwrap();
+        let msg_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_rows, msg_rows);
+    }
 
     #[test]
     fn fts_rows_follow_upserts_and_deletes() {
