@@ -1084,7 +1084,7 @@ impl GraphBackend {
             start_at: draft.start_at,
             end_at: draft.end_at,
             location: draft.location.trim().to_string(),
-            organizer_name: self.cfg.name.clone(),
+            organizer_name: self.cfg.sender_display_name().to_string(),
             organizer_email: self.cfg.email.clone(),
             is_all_day: false,
             response_status: EventResponseStatus::Organizer,

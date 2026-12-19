@@ -2,6 +2,7 @@ mod print;
 mod save;
 mod settings;
 mod spell;
+mod textarea;
 mod theme;
 mod ui;
 mod views;
@@ -63,7 +64,11 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::settings::{SettingsChange, SettingsPage, SettingsState, SettingsView};
+use crate::settings::{
+    account_color_slot, CryptoChoice, SettingsChange, SettingsPage, SettingsState, SettingsView,
+    ACCOUNT_COLOR_KEYS,
+};
+use crate::textarea::AreaKey;
 use crate::theme::{load_builtin_theme, resolve_initial_theme};
 use crate::ui::{
     AccountModalState, AccountModalTab, ComposeState, FocusTarget, M365AuthUiPrompt,
@@ -641,6 +646,10 @@ struct MailApp {
 
     accounts: Vec<Account>,
     account_configs: Vec<AccountConfig>,
+    /// Account colours chosen in the settings (palette slot by account id).
+    account_colors: HashMap<String, usize>,
+    /// File picker for the HTML signature (Einstellungen › Konten), runs on its own thread.
+    sig_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
     account_unread: HashMap<String, usize>,
     folders: Vec<Folder>,
     counts: MailboxCounts,
@@ -774,6 +783,11 @@ impl MailApp {
     fn reload_from_store(&mut self) {
         self.accounts = self.store.list_accounts().unwrap_or_default();
         self.account_configs = AppConfig::load_or_default().accounts;
+        self.account_colors = self
+            .account_configs
+            .iter()
+            .filter_map(|c| Some((c.id.clone(), account_color_slot(c.color.as_deref())?)))
+            .collect();
         self.account_unread = self.store.account_unread_counts().unwrap_or_default();
         self.folders = self.store.list_folders().unwrap_or_default();
         self.counts = self.store.counts().unwrap_or_default();
@@ -1359,15 +1373,23 @@ impl MailApp {
                 }
                 WorkerEvent::AccountRemoved(acc_id) => {
                     self.syncing = false;
-                    if self.account_modal.manage_selected_id.as_deref() == Some(acc_id.as_str()) {
-                        self.account_modal.manage_selected_id = None;
-                        self.account_modal.manage_name.clear();
-                        self.account_modal.manage_signature.clear();
+                    let name = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == acc_id)
+                        .map(|a| a.display_name().to_string())
+                        .unwrap_or(acc_id.clone());
+                    if self.settings.form.account_id.as_deref() == Some(acc_id.as_str()) {
+                        self.settings.form.clear();
+                        if self.focus.is_account_form() {
+                            self.focus = FocusTarget::None;
+                        }
                     }
                     self.selection = FolderSelection::UnifiedInbox;
                     self.reset_selection();
                     self.reload_from_store();
-                    self.set_status(format!("Konto '{acc_id}' entfernt"));
+                    self.ensure_settings_account();
+                    self.set_status(format!("Konto „{name}“ entfernt"));
                 }
                 WorkerEvent::AutoReplyLoaded {
                     account_id,
@@ -1944,62 +1966,287 @@ impl MailApp {
         self.dirty = true;
     }
 
-    fn load_manage_account(&mut self, acc_id: &str) {
-        self.account_modal.manage_selected_id = Some(acc_id.to_string());
+    /// Shows an account on Einstellungen › Konten; saves the one shown first. Stays on it if
+    /// that fails (the error is shown in the footer).
+    fn select_settings_account(&mut self, acc_id: &str) {
+        if self.settings.form.account_id.as_deref() == Some(acc_id) {
+            return;
+        }
+        if !self.save_manage_account() {
+            return;
+        }
         if let Some(cfg) = self.account_configs.iter().find(|a| a.id == acc_id) {
-            self.account_modal.manage_name.set_text(&cfg.name);
-            self.account_modal
-                .manage_signature
-                .set_text(cfg.signature.as_deref().unwrap_or(""));
-            self.account_modal
-                .manage_reply_to
-                .set_text(cfg.reply_to.as_deref().unwrap_or(""));
-            self.account_modal
-                .manage_caldav
-                .set_text(cfg.caldav_url.as_deref().unwrap_or(""));
-            self.account_modal
-                .manage_sig_html
-                .set_text(cfg.signature_html_file.as_deref().unwrap_or(""));
-            self.account_modal
-                .manage_crypto
-                .set_text(cfg.crypto.as_deref().unwrap_or(""));
-            self.account_modal
-                .manage_carddav
-                .set_text(cfg.carddav_url.as_deref().unwrap_or(""));
+            self.settings.form.load(cfg);
         } else if let Some(acc) = self.accounts.iter().find(|a| a.id == acc_id) {
-            self.account_modal.manage_name.set_text(&acc.name);
-            self.account_modal.manage_signature.clear();
-            self.account_modal.manage_reply_to.clear();
-            self.account_modal.manage_caldav.clear();
-            self.account_modal.manage_sig_html.clear();
-            self.account_modal.manage_crypto.clear();
-            self.account_modal.manage_carddav.clear();
+            // Not in config.toml (demo accounts): start from the stored account.
+            let mut cfg = vexel_mail_core::AccountConfig::new_imap(
+                acc.id.clone(),
+                acc.name.clone(),
+                acc.email.clone(),
+                "",
+                993,
+                "",
+                465,
+            );
+            cfg.protocol = acc.protocol;
+            self.settings.form.load(&cfg);
+            self.settings.form.read_only = true;
+        }
+        if self.focus.is_account_form() {
+            self.focus = FocusTarget::None;
+        }
+        self.settings.scroll = 0.0;
+        self.dirty = true;
+    }
+
+    /// On Einstellungen › Konten, shows the first account if none (or a removed one) is shown.
+    fn ensure_settings_account(&mut self) {
+        if !self.settings.open || self.settings.page != SettingsPage::Accounts {
+            return;
+        }
+        let shown = self.settings.form.account_id.as_deref();
+        if shown.is_some_and(|id| self.accounts.iter().any(|a| a.id == id)) {
+            return;
+        }
+        self.settings.form.clear();
+        if let Some(id) = self.accounts.first().map(|a| a.id.clone()) {
+            self.select_settings_account(&id);
         }
     }
 
-    /// Fields of the Konten → Verwalten tab in Tab order (DAV addresses only for IMAP).
-    fn manage_field_order(&self) -> Vec<FocusTarget> {
-        let mut order = vec![
-            FocusTarget::AccountManageName,
-            FocusTarget::AccountManageSignature,
-            FocusTarget::AccountManageSigHtml,
-            FocusTarget::AccountManageReplyTo,
-            FocusTarget::AccountManageCrypto,
-        ];
-        let imap = self
-            .account_modal
-            .manage_selected_id
-            .as_deref()
-            .is_some_and(|id| {
-                self.accounts
-                    .iter()
-                    .any(|a| a.id == id && a.protocol == ProtocolKind::Imap)
-            });
-        if imap {
-            order.push(FocusTarget::AccountManageCalDav);
-            order.push(FocusTarget::AccountManageCardDav);
+    fn account_form_error(&mut self, msg: impl Into<String>, focus: FocusTarget) -> bool {
+        self.settings.form.error = Some(msg.into());
+        self.focus = focus;
+        self.dirty = true;
+        false
+    }
+
+    /// Saves Einstellungen › Konten if changed; `false` if a value is invalid.
+    fn save_manage_account(&mut self) -> bool {
+        let form = &self.settings.form;
+        let Some(acc_id) = form.account_id.clone() else {
+            return true;
+        };
+        if !form.is_dirty() {
+            return true;
         }
-        order
+        let opt = |t: &TextInput| {
+            let v = t.text().trim().to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let Some(name) = opt(&form.name) else {
+            return self
+                .account_form_error("Gib dem Konto einen Namen.", FocusTarget::AccountManageName);
+        };
+        // Same as the account name: not stored, so it keeps following the name.
+        let sender_name = opt(&form.sender).filter(|n| *n != name);
+        let reply_to = opt(&form.reply_to);
+        if reply_to.as_deref().is_some_and(|r| !r.contains('@')) {
+            return self.account_form_error(
+                "„Antworten gehen an“ muss eine E-Mail-Adresse sein.",
+                FocusTarget::AccountManageReplyTo,
+            );
+        }
+        let sig = form.signature.text();
+        let sig = sig.trim_end();
+        let signature = (!sig.trim().is_empty()).then(|| sig.to_string());
+        let signature_html_file = opt(&form.sig_html);
+        if let Some(path) = signature_html_file.as_deref() {
+            if let Err(err) = vexel_mail_core::outgoing_html::load_html_signature(path) {
+                return self.account_form_error(err.to_string(), FocusTarget::None);
+            }
+        }
+        let crypto = form.crypto_value();
+        let caldav_url = opt(&form.caldav);
+        let carddav_url = opt(&form.carddav);
+        for (url, ft) in [
+            (&caldav_url, FocusTarget::AccountManageCalDav),
+            (&carddav_url, FocusTarget::AccountManageCardDav),
+        ] {
+            if url.as_deref().is_some_and(|u| !u.starts_with("https://")) {
+                return self.account_form_error("DAV-Adressen müssen mit https:// beginnen.", ft);
+            }
+        }
+        let color = form.color;
+        let dav_changed = self
+            .account_configs
+            .iter()
+            .find(|a| a.id == acc_id)
+            .is_some_and(|a| a.caldav_url != caldav_url || a.carddav_url != carddav_url);
+        match color {
+            Some(slot) => self.account_colors.insert(acc_id.clone(), slot),
+            None => self.account_colors.remove(&acc_id),
+        };
+        self.worker.send(WorkerCmd::SaveAccountSettings {
+            account_id: acc_id,
+            name,
+            sender_name,
+            color: color.map(|i| ACCOUNT_COLOR_KEYS[i].to_string()),
+            signature,
+            reply_to,
+            signature_html_file,
+            crypto,
+            caldav_url,
+            carddav_url,
+        });
+        if dav_changed {
+            // Pick the new calendar/address book up right away.
+            self.worker.send(WorkerCmd::SyncCalendarAndContacts);
+        }
+        self.settings.form.error = None;
+        self.settings.form.mark_saved();
+        self.dirty = true;
+        true
+    }
+
+    /// Closes the settings window, saving the account shown; stays open if that fails.
+    fn close_settings(&mut self) {
+        if !self.save_manage_account() {
+            return;
+        }
+        self.settings.open = false;
+        self.settings.form.confirm_remove = false;
+        if self.focus.is_account_form() {
+            self.focus = FocusTarget::None;
+        }
+        self.dirty = true;
+    }
+
+    fn pick_signature_file(&mut self) {
+        if self.sig_picker.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_native_file_picker("HTML-Signatur wählen", false));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.sig_picker = Some(rx);
+    }
+
+    fn poll_sig_picker(&mut self) {
+        let Some(rx) = self.sig_picker.as_ref() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => PickerResult::Unavailable,
+        };
+        self.sig_picker = None;
+        match result {
+            PickerResult::Picked(paths) => {
+                if let Some(path) = paths.into_iter().next() {
+                    match vexel_mail_core::outgoing_html::load_html_signature(&path) {
+                        Ok(_) => {
+                            self.settings.form.sig_html.set_text(&path);
+                            self.settings.form.error = None;
+                        }
+                        Err(err) => self.settings.form.error = Some(err.to_string()),
+                    }
+                }
+            }
+            PickerResult::Cancelled => {}
+            PickerResult::Unavailable => {
+                self.settings.form.error =
+                    Some("Keine Dateiauswahl gefunden (zenity oder kdialog)".into())
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Keys while the settings window is open.
+    fn handle_settings_key(&mut self, keysym: Keysym, utf8: Option<&str>) {
+        let ctrl = self.modifiers.ctrl;
+        let shift = self.modifiers.shift;
+        let alt = self.modifiers.alt;
+        let form_page =
+            self.settings.page == SettingsPage::Accounts && self.settings.form.account_id.is_some();
+        if form_page && self.settings.form.confirm_remove {
+            match keysym {
+                Keysym::Escape => self.settings.form.confirm_remove = false,
+                Keysym::Return | Keysym::KP_Enter => self.handle_hit(UiHit::SettingsRemoveConfirm),
+                _ => {}
+            }
+            return;
+        }
+        if keysym == Keysym::Escape {
+            self.close_settings();
+            return;
+        }
+        if form_page && ctrl && matches!(keysym, Keysym::s | Keysym::S) {
+            if self.save_manage_account() {
+                self.set_status("Kontoeinstellungen gespeichert");
+            }
+            return;
+        }
+        let order = self.settings.form.field_order();
+        if form_page && matches!(keysym, Keysym::Tab | Keysym::ISO_Left_Tab) {
+            let back = shift || keysym == Keysym::ISO_Left_Tab;
+            self.focus = match order.iter().position(|f| *f == self.focus) {
+                Some(i) if back => order[(i + order.len() - 1) % order.len()],
+                Some(i) => order[(i + 1) % order.len()],
+                None if back => order[order.len() - 1],
+                None => order[0],
+            };
+            if self.focus == FocusTarget::AccountManageSignature {
+                self.settings.form.signature.caret_to_end();
+            }
+            return;
+        }
+        if form_page && self.focus == FocusTarget::AccountManageSignature {
+            let area = &mut self.settings.form.signature;
+            let key = match keysym {
+                Keysym::Left => Some(AreaKey::Left),
+                Keysym::Right => Some(AreaKey::Right),
+                Keysym::Up => Some(AreaKey::Up),
+                Keysym::Down => Some(AreaKey::Down),
+                Keysym::Home => Some(AreaKey::Home),
+                Keysym::End => Some(AreaKey::End),
+                Keysym::BackSpace => Some(AreaKey::Backspace),
+                Keysym::Delete => Some(AreaKey::Delete),
+                Keysym::Return | Keysym::KP_Enter => Some(AreaKey::Enter),
+                _ => None,
+            };
+            if let Some(key) = key {
+                area.key(key);
+            } else if ctrl && matches!(keysym, Keysym::v | Keysym::V) {
+                if let Some(clip) = vexel_ui::read_clipboard_text() {
+                    area.insert_str(&clip);
+                }
+            } else if !ctrl && !alt {
+                if let Some(t) = utf8.filter(|t| !t.chars().any(char::is_control)) {
+                    area.insert_str(t);
+                }
+            }
+            return;
+        }
+        if form_page && order.contains(&self.focus) {
+            let focus = self.focus;
+            let key = keysym_to_input_key(keysym, utf8);
+            let Some(input) = self.settings.form.input_mut(focus) else {
+                return;
+            };
+            if input.handle_key(key, utf8, ctrl, shift, alt) == TextInputEvent::Submitted {
+                match order.iter().position(|f| *f == focus) {
+                    Some(i) if i + 1 < order.len() => self.focus = order[i + 1],
+                    _ => {
+                        if self.save_manage_account() {
+                            self.set_status("Kontoeinstellungen gespeichert");
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        match keysym {
+            Keysym::Down | Keysym::Next => self.settings.scroll_by(60.0),
+            Keysym::Up | Keysym::Prior => self.settings.scroll_by(-60.0),
+            _ => {}
+        }
     }
 
     fn pick_or_toggle_attachment(&mut self) {
@@ -2018,7 +2265,7 @@ impl MailApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(run_native_file_picker());
+            let _ = tx.send(run_native_file_picker("Anhang auswählen", true));
             if let Some(w) = waker {
                 w.wake();
             }
@@ -2788,8 +3035,7 @@ impl MailApp {
         if self.armed_delete.is_some()
             && !matches!(
                 hit,
-                UiHit::AccountRemove(_)
-                    | UiHit::DeleteContact(_)
+                UiHit::DeleteContact(_)
                     | UiHit::ComposeDiscard
                     | UiHit::FolderDelete(_)
                     | UiHit::OutboxDelete(_)
@@ -2801,18 +3047,56 @@ impl MailApp {
         match hit {
             UiHit::ModalBackdrop => {}
             UiHit::SettingsOpen(page) => self.open_settings(page),
-            UiHit::SettingsClose => {
-                self.settings.open = false;
-                self.dirty = true;
-            }
+            UiHit::SettingsClose => self.close_settings(),
             UiHit::SettingsPage(page) => {
+                if page != self.settings.page && !self.save_manage_account() {
+                    return;
+                }
+                if self.focus.is_account_form() {
+                    self.focus = FocusTarget::None;
+                }
                 self.settings.select_page(page);
+                self.ensure_settings_account();
                 self.dirty = true;
             }
             UiHit::SettingsSet(change) => self.apply_setting(change),
-            UiHit::SettingsManageAccounts => {
-                self.settings.open = false;
+            UiHit::SettingsAddAccount => {
+                if !self.save_manage_account() {
+                    return;
+                }
+                self.close_settings();
                 self.handle_hit(UiHit::AddAccountBtn);
+            }
+            UiHit::SettingsAccountColor(slot) => {
+                self.settings.form.color = Some(slot);
+                self.dirty = true;
+            }
+            UiHit::SettingsCrypto(choice) => {
+                self.settings.form.crypto = choice;
+                if choice == CryptoChoice::Off && self.focus == FocusTarget::AccountManageCrypto {
+                    self.focus = FocusTarget::None;
+                }
+                self.dirty = true;
+            }
+            UiHit::SettingsPickSigHtml => self.pick_signature_file(),
+            UiHit::SettingsClearSigHtml => {
+                self.settings.form.sig_html.clear();
+                self.dirty = true;
+            }
+            UiHit::SettingsRemoveAccount => {
+                self.settings.form.confirm_remove = true;
+                self.dirty = true;
+            }
+            UiHit::SettingsRemoveCancel => {
+                self.settings.form.confirm_remove = false;
+                self.dirty = true;
+            }
+            UiHit::SettingsRemoveConfirm => {
+                self.settings.form.confirm_remove = false;
+                if let Some(id) = self.settings.form.account_id.clone() {
+                    self.worker.send(WorkerCmd::RemoveAccount(id));
+                }
+                self.dirty = true;
             }
             UiHit::ManageFolders => self.open_folder_modal(),
             UiHit::OpenConversationMessage(id) => {
@@ -2822,7 +3106,7 @@ impl MailApp {
                 self.select_message_by_id(id);
             }
             UiHit::AutoReplyOpen => {
-                if let Some(id) = self.account_modal.manage_selected_id.clone() {
+                if let Some(id) = self.settings.form.account_id.clone() {
                     let ar = &mut self.account_modal.auto_reply;
                     ar.open = true;
                     ar.loading = true;
@@ -3009,13 +3293,9 @@ impl MailApp {
                 self.compose.open = false;
                 self.move_modal.open = false;
                 self.account_modal.open_fresh();
-                if let Some(first_id) = self.accounts.first().map(|a| a.id.clone()) {
-                    self.load_manage_account(&first_id);
-                }
                 self.focus = match self.account_modal.tab {
                     AccountModalTab::Imap => FocusTarget::AccountEmail,
                     AccountModalTab::Exchange365 => FocusTarget::AccountM365ClientId,
-                    AccountModalTab::Manage => FocusTarget::AccountManageName,
                 };
                 self.dirty = true;
             }
@@ -3158,6 +3438,10 @@ impl MailApp {
             }
             UiHit::AccountManageFieldCrypto => {
                 self.focus = FocusTarget::AccountManageCrypto;
+                self.dirty = true;
+            }
+            UiHit::AccountManageFieldSender => {
+                self.focus = FocusTarget::AccountManageSender;
                 self.dirty = true;
             }
             UiHit::SpellToggle => {
@@ -3363,16 +3647,9 @@ impl MailApp {
             UiHit::AccountTabSelect(tab) => {
                 self.account_modal.tab = tab;
                 self.account_modal.error_msg = None;
-                if tab == AccountModalTab::Manage && self.account_modal.manage_selected_id.is_none()
-                {
-                    if let Some(id) = self.accounts.first().map(|a| a.id.clone()) {
-                        self.load_manage_account(&id);
-                    }
-                }
                 self.focus = match tab {
                     AccountModalTab::Imap => FocusTarget::AccountEmail,
                     AccountModalTab::Exchange365 => FocusTarget::AccountM365ClientId,
-                    AccountModalTab::Manage => FocusTarget::AccountManageName,
                 };
                 self.dirty = true;
             }
@@ -3447,16 +3724,15 @@ impl MailApp {
                 }
             }
             UiHit::AccountSave => self.submit_account_modal(),
-            UiHit::AccountManageSelect(id) => {
-                self.load_manage_account(&id);
-                self.focus = FocusTarget::AccountManageName;
-                self.dirty = true;
-            }
+            UiHit::AccountManageSelect(id) => self.select_settings_account(&id),
             UiHit::AccountManageFieldName => {
                 self.focus = FocusTarget::AccountManageName;
                 self.dirty = true;
             }
             UiHit::AccountManageFieldSignature => {
+                if self.focus != FocusTarget::AccountManageSignature {
+                    self.settings.form.signature.caret_to_end();
+                }
                 self.focus = FocusTarget::AccountManageSignature;
                 self.dirty = true;
             }
@@ -3477,100 +3753,8 @@ impl MailApp {
                 self.dirty = true;
             }
             UiHit::AccountManageSave => {
-                if let Some(acc_id) = self.account_modal.manage_selected_id.clone() {
-                    let name = self.account_modal.manage_name.text().trim().to_string();
-                    let sig_raw = self
-                        .account_modal
-                        .manage_signature
-                        .text()
-                        .trim()
-                        .to_string();
-                    let signature = (!sig_raw.is_empty()).then_some(sig_raw);
-                    let rt_raw = self.account_modal.manage_reply_to.text().trim().to_string();
-                    if !rt_raw.is_empty() && !rt_raw.contains('@') {
-                        self.account_modal.error_msg =
-                            Some("„Antwort an“ muss eine E-Mail-Adresse sein.".into());
-                        self.focus = FocusTarget::AccountManageReplyTo;
-                        self.dirty = true;
-                        return;
-                    }
-                    let reply_to = (!rt_raw.is_empty()).then_some(rt_raw);
-                    let dav = |t: &TextInput| {
-                        let v = t.text().trim().to_string();
-                        (!v.is_empty()).then_some(v)
-                    };
-                    let signature_html_file = dav(&self.account_modal.manage_sig_html);
-                    if let Some(path) = signature_html_file.as_deref() {
-                        if let Err(err) = vexel_mail_core::outgoing_html::load_html_signature(path)
-                        {
-                            self.account_modal.error_msg = Some(err.to_string());
-                            self.focus = FocusTarget::AccountManageSigHtml;
-                            self.dirty = true;
-                            return;
-                        }
-                    }
-                    let crypto = dav(&self.account_modal.manage_crypto);
-                    if let Some(c) = crypto.as_deref() {
-                        let kind = c
-                            .split(':')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_lowercase();
-                        if !matches!(
-                            kind.as_str(),
-                            "pgp" | "openpgp" | "gpg" | "smime" | "s/mime" | "x509"
-                        ) {
-                            self.account_modal.error_msg = Some(
-                                "PGP/S-MIME: „pgp“ oder „smime“, optional mit „:Schlüssel-ID“"
-                                    .into(),
-                            );
-                            self.focus = FocusTarget::AccountManageCrypto;
-                            self.dirty = true;
-                            return;
-                        }
-                    }
-                    let caldav_url = dav(&self.account_modal.manage_caldav);
-                    let carddav_url = dav(&self.account_modal.manage_carddav);
-                    for (url, ft) in [
-                        (&caldav_url, FocusTarget::AccountManageCalDav),
-                        (&carddav_url, FocusTarget::AccountManageCardDav),
-                    ] {
-                        if url.as_deref().is_some_and(|u| !u.starts_with("https://")) {
-                            self.account_modal.error_msg =
-                                Some("DAV-Adressen müssen mit https:// beginnen.".into());
-                            self.focus = ft;
-                            self.dirty = true;
-                            return;
-                        }
-                    }
-                    let dav_changed = self
-                        .account_configs
-                        .iter()
-                        .find(|a| a.id == acc_id)
-                        .is_some_and(|a| {
-                            a.caldav_url != caldav_url || a.carddav_url != carddav_url
-                        });
-                    self.worker.send(WorkerCmd::SaveAccountSettings {
-                        account_id: acc_id,
-                        name,
-                        signature,
-                        reply_to,
-                        signature_html_file,
-                        crypto,
-                        caldav_url,
-                        carddav_url,
-                    });
-                    if dav_changed {
-                        // Pick the new calendar/address book up right away.
-                        self.worker.send(WorkerCmd::SyncCalendarAndContacts);
-                    }
-                }
-            }
-            UiHit::AccountRemove(id) => {
-                // Removing an account wipes its whole local cache: require a second click.
-                if self.confirm_destructive(UiHit::AccountRemove(id.clone())) {
-                    self.worker.send(WorkerCmd::RemoveAccount(id));
+                if self.save_manage_account() {
+                    self.set_status("Kontoeinstellungen gespeichert");
                 }
             }
             UiHit::CalendarPrevMonth => {
@@ -3727,6 +3911,7 @@ impl MailApp {
     fn open_settings(&mut self, page: SettingsPage) {
         let desktop = vexel_ui::query_wm_theme();
         self.settings.open_at(page, desktop.as_ref());
+        self.ensure_settings_account();
         if !self.compose.open {
             self.focus = FocusTarget::None;
         }
@@ -3862,6 +4047,8 @@ impl MailApp {
             };
             let settings_view = SettingsView {
                 accounts: &self.accounts,
+                account_colors: &self.account_colors,
+                focus: self.focus,
                 theme_id: (!self.follow_wm_theme).then_some(self.theme.meta.id.as_str()),
                 compact: self.compact,
                 spell_lang: if self.spell_enabled {
@@ -3877,6 +4064,7 @@ impl MailApp {
                 mode: self.mode,
                 theme: &self.theme,
                 accounts: &self.accounts,
+                account_colors: &self.account_colors,
                 account_unread: &self.account_unread,
                 folders: &self.folders,
                 counts: &self.counts,
@@ -3989,22 +4177,16 @@ impl MailApp {
             return;
         }
 
-        if ctrl && keysym == Keysym::comma {
+        if ctrl && keysym == Keysym::comma && !self.account_modal.auto_reply.open {
             if self.settings.open {
-                self.settings.open = false;
-                self.dirty = true;
+                self.close_settings();
             } else {
                 self.open_settings(SettingsPage::General);
             }
             return;
         }
-        if self.settings.open {
-            match keysym {
-                Keysym::Escape => self.settings.open = false,
-                Keysym::Down | Keysym::Next => self.settings.scroll_by(60.0),
-                Keysym::Up | Keysym::Prior => self.settings.scroll_by(-60.0),
-                _ => return,
-            }
+        if self.settings.open && !self.account_modal.auto_reply.open {
+            self.handle_settings_key(keysym, utf8);
             self.dirty = true;
             return;
         }
@@ -4178,7 +4360,7 @@ impl MailApp {
             return;
         }
 
-        if self.account_modal.open && self.account_modal.auto_reply.open {
+        if self.account_modal.auto_reply.open {
             let scheduled = self.account_modal.auto_reply.status == AutoReplyStatus::Scheduled;
             let mut order = vec![
                 FocusTarget::AutoReplyInternal,
@@ -4261,15 +4443,6 @@ impl MailApp {
                         FocusTarget::AccountM365ClientId => FocusTarget::AccountM365TenantId,
                         _ => FocusTarget::AccountM365ClientId,
                     },
-                    AccountModalTab::Manage => {
-                        let order = self.manage_field_order();
-                        let idx = order.iter().position(|f| *f == self.focus).unwrap_or(0);
-                        if backwards {
-                            order[(idx + order.len() - 1) % order.len()]
-                        } else {
-                            order[(idx + 1) % order.len()]
-                        }
-                    }
                 };
                 self.dirty = true;
                 return;
@@ -4286,15 +4459,6 @@ impl MailApp {
                 AccountModalTab::Exchange365 => match self.focus {
                     FocusTarget::AccountM365TenantId => &mut self.account_modal.m365_tenant_id,
                     _ => &mut self.account_modal.m365_client_id,
-                },
-                AccountModalTab::Manage => match self.focus {
-                    FocusTarget::AccountManageSignature => &mut self.account_modal.manage_signature,
-                    FocusTarget::AccountManageReplyTo => &mut self.account_modal.manage_reply_to,
-                    FocusTarget::AccountManageCalDav => &mut self.account_modal.manage_caldav,
-                    FocusTarget::AccountManageSigHtml => &mut self.account_modal.manage_sig_html,
-                    FocusTarget::AccountManageCrypto => &mut self.account_modal.manage_crypto,
-                    FocusTarget::AccountManageCardDav => &mut self.account_modal.manage_carddav,
-                    _ => &mut self.account_modal.manage_name,
                 },
             };
             match target.handle_key(key, utf8, ctrl, shift, alt) {
@@ -4316,13 +4480,6 @@ impl MailApp {
                             self.focus = FocusTarget::AccountM365TenantId;
                         } else {
                             self.start_m365_login(true);
-                        }
-                    }
-                    AccountModalTab::Manage => {
-                        let order = self.manage_field_order();
-                        match order.iter().position(|f| *f == self.focus) {
-                            Some(i) if i + 1 < order.len() => self.focus = order[i + 1],
-                            _ => self.handle_hit(UiHit::AccountManageSave),
                         }
                     }
                 },
@@ -5189,6 +5346,8 @@ fn main() {
         last_sync: None,
         accounts: Vec::new(),
         account_configs: Vec::new(),
+        account_colors: HashMap::new(),
+        sig_picker: None,
         account_unread: HashMap::new(),
         folders: Vec::new(),
         counts: MailboxCounts::default(),
@@ -5315,6 +5474,7 @@ fn main() {
         app.tick_undo();
         app.autosave_compose();
         app.poll_attachment_picker();
+        app.poll_sig_picker();
         app.poll_save_job();
         app.poll_print_job();
         app.tick_spell();
@@ -5407,29 +5567,15 @@ enum PickerResult {
 
 /// Runs zenity or kdialog (whichever exists) and returns the chosen files. Blocks: call it off
 /// the UI thread.
-fn run_native_file_picker() -> PickerResult {
-    let attempts: [(&str, &[&str]); 2] = [
-        (
-            "zenity",
-            &[
-                "--file-selection",
-                "--multiple",
-                "--separator=\n",
-                "--title=Anhang auswählen",
-            ],
-        ),
-        (
-            "kdialog",
-            &[
-                "--getopenfilename",
-                ".",
-                "--multiple",
-                "--separate-output",
-                "--title",
-                "Anhang auswählen",
-            ],
-        ),
-    ];
+fn run_native_file_picker(title: &str, multiple: bool) -> PickerResult {
+    let zenity_title = format!("--title={title}");
+    let mut zenity = vec!["--file-selection", "--separator=\n", zenity_title.as_str()];
+    let mut kdialog = vec!["--getopenfilename", ".", "--title", title];
+    if multiple {
+        zenity.push("--multiple");
+        kdialog.extend(["--multiple", "--separate-output"]);
+    }
+    let attempts: [(&str, &[&str]); 2] = [("zenity", &zenity), ("kdialog", &kdialog)];
     for (program, args) in attempts {
         let out = match Command::new(program)
             .args(args)

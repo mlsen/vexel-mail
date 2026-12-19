@@ -990,7 +990,7 @@ pub(crate) fn build_mime_message(
         .parse()
         .map_err(|e| CoreError::Backend(format!("Ungültige Absenderadresse: {e}")))?;
     // Mailbox::new quotes/encodes the display name, so names with `,`, `"` or umlauts work.
-    let display = cfg.name.trim();
+    let display = cfg.sender_display_name();
     let from_mb = Mailbox::new(
         (!display.is_empty()).then(|| display.to_string()),
         from_addr,

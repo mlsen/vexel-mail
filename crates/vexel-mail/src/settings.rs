@@ -4,13 +4,173 @@
 //! section headers and rows with label and description on the left, the control on the right.
 //! Every change applies at once and is written to `config.toml` by the caller.
 
-use vexel_mail_core::{Account, ProtocolKind};
-use vexel_protocol::Theme;
-use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle, UiRect};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
+use vexel_mail_core::{Account, AccountConfig, ProtocolKind};
+use vexel_protocol::Theme;
+use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect};
+
+use crate::textarea::TextArea;
 use crate::theme::{load_builtin_theme, short_theme_id, short_theme_name, BUILTIN_THEME_IDS};
-use crate::ui::{account_color, UiHit};
+use crate::ui::{account_color, FocusTarget, UiHit};
 use crate::views::ViewPalette;
+
+/// Account colours as written to `config.toml`, in palette order (accent, info, warn, ok, err).
+pub const ACCOUNT_COLOR_KEYS: [&str; 5] = ["mauve", "blue", "yellow", "green", "red"];
+
+/// Palette slot of a configured account colour.
+pub fn account_color_slot(key: Option<&str>) -> Option<usize> {
+    let key = key?.trim().to_ascii_lowercase();
+    ACCOUNT_COLOR_KEYS.iter().position(|k| *k == key)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CryptoChoice {
+    #[default]
+    Off,
+    Pgp,
+    Smime,
+}
+
+/// The account being edited on Einstellungen › Konten.
+#[derive(Default)]
+pub struct AccountForm {
+    pub account_id: Option<String>,
+    pub protocol: Option<ProtocolKind>,
+    pub email: String,
+    pub name: TextInput,
+    pub sender: TextInput,
+    pub reply_to: TextInput,
+    /// Chosen colour (palette slot); `None`: by position.
+    pub color: Option<usize>,
+    pub signature: TextArea,
+    pub sig_html: TextInput,
+    pub crypto: CryptoChoice,
+    pub crypto_key: TextInput,
+    pub caldav: TextInput,
+    pub carddav: TextInput,
+    pub error: Option<String>,
+    /// Fingerprint of the values as loaded or last saved.
+    saved: u64,
+    /// "Konto entfernen?" is asked.
+    pub confirm_remove: bool,
+    /// Not in `config.toml` (demo data): shown, but nothing is saved.
+    pub read_only: bool,
+}
+
+impl AccountForm {
+    pub fn load(&mut self, cfg: &AccountConfig) {
+        self.account_id = Some(cfg.id.clone());
+        self.protocol = Some(cfg.protocol);
+        self.email = cfg.email.clone();
+        self.name.set_text(&cfg.name);
+        self.sender.set_text(cfg.sender_display_name());
+        self.reply_to
+            .set_text(cfg.reply_to.as_deref().unwrap_or(""));
+        self.color = account_color_slot(cfg.color.as_deref());
+        // Older configs wrote line breaks as a literal "\n" (single-line field).
+        self.signature
+            .set_text(&cfg.signature.as_deref().unwrap_or("").replace("\\n", "\n"));
+        self.sig_html
+            .set_text(cfg.signature_html_file.as_deref().unwrap_or(""));
+        let raw = cfg.crypto.as_deref().unwrap_or("").trim();
+        let (kind, key) = raw.split_once(':').unwrap_or((raw, ""));
+        self.crypto = match kind.trim().to_ascii_lowercase().as_str() {
+            "pgp" | "openpgp" | "gpg" => CryptoChoice::Pgp,
+            "smime" | "s/mime" | "x509" => CryptoChoice::Smime,
+            _ => CryptoChoice::Off,
+        };
+        self.crypto_key.set_text(key.trim());
+        self.caldav
+            .set_text(cfg.caldav_url.as_deref().unwrap_or(""));
+        self.carddav
+            .set_text(cfg.carddav_url.as_deref().unwrap_or(""));
+        self.error = None;
+        self.confirm_remove = false;
+        self.read_only = false;
+        self.mark_saved();
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn fingerprint(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for t in [
+            &self.name,
+            &self.sender,
+            &self.reply_to,
+            &self.sig_html,
+            &self.crypto_key,
+            &self.caldav,
+            &self.carddav,
+        ] {
+            t.text().hash(&mut h);
+        }
+        self.signature.text().hash(&mut h);
+        self.color.hash(&mut h);
+        self.crypto.hash(&mut h);
+        h.finish()
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved = self.fingerprint();
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.account_id.is_some() && !self.read_only && self.fingerprint() != self.saved
+    }
+
+    /// `crypto` as written to `config.toml` (`pgp`, `smime:<key>`, …).
+    pub fn crypto_value(&self) -> Option<String> {
+        let kind = match self.crypto {
+            CryptoChoice::Off => return None,
+            CryptoChoice::Pgp => "pgp",
+            CryptoChoice::Smime => "smime",
+        };
+        let key = self.crypto_key.text().trim();
+        Some(if key.is_empty() {
+            kind.to_string()
+        } else {
+            format!("{kind}:{key}")
+        })
+    }
+
+    /// Fields in Tab order (DAV addresses only for IMAP, the key only with a method).
+    pub fn field_order(&self) -> Vec<FocusTarget> {
+        let mut order = vec![
+            FocusTarget::AccountManageName,
+            FocusTarget::AccountManageSender,
+            FocusTarget::AccountManageReplyTo,
+            FocusTarget::AccountManageSignature,
+            FocusTarget::AccountManageSigHtml,
+        ];
+        if self.crypto != CryptoChoice::Off {
+            order.push(FocusTarget::AccountManageCrypto);
+        }
+        if self.protocol == Some(ProtocolKind::Imap) {
+            order.push(FocusTarget::AccountManageCalDav);
+            order.push(FocusTarget::AccountManageCardDav);
+        }
+        order
+    }
+
+    /// The single-line field behind a focus target.
+    pub fn input_mut(&mut self, focus: FocusTarget) -> Option<&mut TextInput> {
+        Some(match focus {
+            FocusTarget::AccountManageName => &mut self.name,
+            FocusTarget::AccountManageSender => &mut self.sender,
+            FocusTarget::AccountManageReplyTo => &mut self.reply_to,
+            FocusTarget::AccountManageSigHtml => &mut self.sig_html,
+            FocusTarget::AccountManageCrypto => &mut self.crypto_key,
+            FocusTarget::AccountManageCalDav => &mut self.caldav,
+            FocusTarget::AccountManageCardDav => &mut self.carddav,
+            _ => return None,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsPage {
@@ -89,6 +249,8 @@ pub struct SettingsState {
     /// Scrollable area of the open page (for the mouse wheel).
     pub content_rect: UiRect,
     previews: Vec<ThemePreview>,
+    /// Einstellungen › Konten: the selected account's values.
+    pub form: AccountForm,
 }
 
 impl SettingsState {
@@ -124,6 +286,9 @@ impl SettingsState {
 /// Current values shown in the window.
 pub struct SettingsView<'a> {
     pub accounts: &'a [Account],
+    /// Chosen account colours (palette slot by account id).
+    pub account_colors: &'a HashMap<String, usize>,
+    pub focus: FocusTarget,
     /// Id of the active built-in theme; `None` while following VEXEL DE.
     pub theme_id: Option<&'a str>,
     pub compact: bool,
@@ -345,7 +510,14 @@ pub fn render_settings(
     );
 
     let top = cy + 72.0 * s;
-    let bottom = cy + ch - 16.0 * s;
+    let has_footer = state.page == SettingsPage::Accounts && state.form.account_id.is_some();
+    let foot_h = 58.0 * s;
+    let bottom = cy + ch
+        - if has_footer {
+            foot_h + 8.0 * s
+        } else {
+            16.0 * s
+        };
     state.content_rect = UiRect::new(px, top, pw, bottom - top);
     state.scroll = state.scroll.clamp(0.0, state.max_scroll);
     let mut flow = Flow {
@@ -366,8 +538,11 @@ pub fn render_settings(
     };
     match state.page {
         SettingsPage::General => general_page(&mut ctx, &mut flow, &state.previews, view),
-        SettingsPage::Accounts => accounts_page(&mut ctx, &mut flow, view),
+        SettingsPage::Accounts => accounts_page(&mut ctx, &mut flow, view, &mut state.form),
         SettingsPage::Shortcuts => shortcuts_page(&mut ctx, &mut flow),
+    }
+    if has_footer {
+        account_footer(&mut ctx, &state.form, cy + ch - foot_h, foot_h);
     }
     let content_h = flow.y + state.scroll - top;
     state.max_scroll = (content_h - (bottom - top)).max(0.0);
@@ -385,6 +560,16 @@ pub fn render_settings(
             2.0 * s,
             pal.text_muted.with_alpha(90),
         );
+    }
+
+    if state.page == SettingsPage::Accounts && state.form.confirm_remove {
+        let name = view
+            .accounts
+            .iter()
+            .find(|a| Some(a.id.as_str()) == state.form.account_id.as_deref())
+            .map(|a| a.display_name().to_string())
+            .unwrap_or_default();
+        render_remove_confirm(canvas, text, pal, &name, pointer, w, h, s, hits);
     }
 }
 
@@ -511,18 +696,30 @@ impl<'p> Ctx<'_, 'p> {
     }
 
     fn seg_widths(&mut self, options: &[(String, SettingsChange, bool)]) -> Vec<f32> {
+        self.seg_widths_of(options.iter().map(|(l, _, on)| (l.as_str(), *on)))
+    }
+
+    fn seg_widths_of<'a>(&mut self, options: impl Iterator<Item = (&'a str, bool)>) -> Vec<f32> {
         let pad = 12.0 * self.s;
         options
-            .iter()
-            .map(|(lbl, _, on)| {
-                let st = self.style(11.6, self.pal.text, *on);
+            .map(|(lbl, on)| {
+                let st = self.style(11.6, self.pal.text, on);
                 (self.text.measure_width(lbl, st) + pad * 2.0).round()
             })
             .collect()
     }
 
-    /// Segmented control, right-aligned at `y`.
+    /// Segmented control for a setting, right-aligned at `y`.
     fn segmented(&mut self, y: f32, options: &[(String, SettingsChange, bool)], widths: &[f32]) {
+        let opts: Vec<(String, UiHit, bool)> = options
+            .iter()
+            .map(|(l, c, on)| (l.clone(), UiHit::SettingsSet(c.clone()), *on))
+            .collect();
+        self.segmented_hits(y, &opts, widths);
+    }
+
+    /// Segmented control, right-aligned at `y`.
+    fn segmented_hits(&mut self, y: f32, options: &[(String, UiHit, bool)], widths: &[f32]) {
         let s = self.s;
         let h = 28.0 * s;
         let total: f32 = widths.iter().sum::<f32>() + 6.0 * s;
@@ -530,7 +727,7 @@ impl<'p> Ctx<'_, 'p> {
         self.canvas
             .fill_rounded_rect(x, y, total, h, 7.0 * s, self.pal.titlebar);
         x += 3.0 * s;
-        for ((lbl, change, on), &ow) in options.iter().zip(widths) {
+        for ((lbl, hit, on), &ow) in options.iter().zip(widths) {
             let r = UiRect::new(x, y + 3.0 * s, ow, h - 6.0 * s);
             if *on {
                 self.canvas
@@ -560,9 +757,100 @@ impl<'p> Ctx<'_, 'p> {
                 r.h as i32,
                 st,
             );
-            self.hits.push((r, UiHit::SettingsSet(change.clone())));
+            self.hits.push((r, hit.clone()));
             x += ow;
         }
+    }
+
+    fn palette(&self) -> [Color; 5] {
+        [
+            self.pal.accent,
+            self.pal.info,
+            self.pal.warn,
+            self.pal.ok,
+            self.pal.err,
+        ]
+    }
+
+    /// Outlined button.
+    fn button(&mut self, r: UiRect, label: &str, primary: bool, hit: UiHit) {
+        let s = self.s;
+        if primary {
+            self.canvas
+                .fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0 * s, self.pal.accent);
+        } else {
+            if r.contains(self.mx, self.my) {
+                self.canvas
+                    .fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0 * s, self.pal.hover);
+            }
+            self.canvas
+                .stroke_rounded_rect(r.x, r.y, r.w, r.h, 7.0 * s, 1.0, self.pal.border_soft);
+        }
+        let st = TextStyle {
+            align: TextAlign::Center,
+            ..self.style(
+                11.8,
+                if primary {
+                    self.pal.accent_text
+                } else {
+                    self.pal.text
+                },
+                primary,
+            )
+        };
+        self.text.draw_text(
+            self.canvas,
+            label,
+            r.x as i32,
+            r.y as i32,
+            r.w as i32,
+            r.h as i32,
+            st,
+        );
+        self.hits.push((r, hit));
+    }
+
+    /// A row with a text field on the right.
+    #[allow(clippy::too_many_arguments)]
+    fn input_row(
+        &mut self,
+        flow: &mut Flow,
+        label: &str,
+        desc: &str,
+        input: &mut TextInput,
+        target: FocusTarget,
+        focus: FocusTarget,
+        placeholder: &str,
+    ) {
+        let s = self.s;
+        let iw = (self.w * 0.52).min(330.0 * s).round();
+        let Some(y) = self.row(flow, label, desc, true, iw) else {
+            return;
+        };
+        input.focused = focus == target;
+        let res = input.render(
+            self.canvas,
+            self.text,
+            self.x + self.w - iw,
+            y - 1.0 * s,
+            iw,
+            30.0 * s,
+            s,
+            self.pal.theme,
+            placeholder,
+            12.0 * s,
+            None,
+        );
+        let hit = match target {
+            FocusTarget::AccountManageName => UiHit::AccountManageFieldName,
+            FocusTarget::AccountManageSender => UiHit::AccountManageFieldSender,
+            FocusTarget::AccountManageReplyTo => UiHit::AccountManageFieldReplyTo,
+            FocusTarget::AccountManageSigHtml => UiHit::AccountManageFieldSigHtml,
+            FocusTarget::AccountManageCrypto => UiHit::AccountManageFieldCrypto,
+            FocusTarget::AccountManageCalDav => UiHit::AccountManageFieldCalDav,
+            _ => UiHit::AccountManageFieldCardDav,
+        };
+        self.hits.push((res.box_rect, hit));
     }
 
     fn switch(&mut self, y: f32, on: bool, change: SettingsChange) {
@@ -814,78 +1102,567 @@ fn general_page(
     );
 }
 
-fn protocol_name(p: ProtocolKind) -> &'static str {
-    match p {
-        ProtocolKind::Imap => "IMAP",
-        ProtocolKind::Exchange365 => "Microsoft 365",
-        ProtocolKind::ExchangeOnPrem => "Exchange (Firmennetz)",
-    }
-}
-
-fn accounts_page(ctx: &mut Ctx<'_, '_>, flow: &mut Flow, view: &SettingsView<'_>) {
+fn accounts_page(
+    ctx: &mut Ctx<'_, '_>,
+    flow: &mut Flow,
+    view: &SettingsView<'_>,
+    form: &mut AccountForm,
+) {
     let s = ctx.s;
-    let palette = [
-        ctx.pal.accent,
-        ctx.pal.info,
-        ctx.pal.warn,
-        ctx.pal.ok,
-        ctx.pal.err,
-    ];
-    if view.accounts.is_empty() {
-        if let Some(y) = flow.take(30.0 * s) {
-            let st = ctx.style(12.0, ctx.pal.text_muted, false);
+    let palette = ctx.palette();
+
+    // Account chips (wrapping), "+ Konto hinzufügen" last.
+    let chip_h = 34.0 * s;
+    let gap = 8.0 * s;
+    let mut chips: Vec<(String, Option<Color>, UiHit, bool)> = view
+        .accounts
+        .iter()
+        .map(|acc| {
+            (
+                acc.display_name().to_string(),
+                Some(account_color(
+                    view.accounts,
+                    view.account_colors,
+                    &acc.id,
+                    &palette,
+                )),
+                UiHit::AccountManageSelect(acc.id.clone()),
+                form.account_id.as_deref() == Some(acc.id.as_str()),
+            )
+        })
+        .collect();
+    chips.push((
+        "+ Konto hinzufügen".to_string(),
+        None,
+        UiHit::SettingsAddAccount,
+        false,
+    ));
+    let widths: Vec<f32> = chips
+        .iter()
+        .map(|(lbl, dot, _, on)| {
+            let st = ctx.style(12.0, ctx.pal.text, *on);
+            ctx.text.measure_width(lbl, st) + if dot.is_some() { 40.0 } else { 26.0 } * s
+        })
+        .collect();
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut used = 0.0;
+    for (i, cw) in widths.iter().enumerate() {
+        if used + cw > ctx.w && !rows.last().unwrap().is_empty() {
+            rows.push(Vec::new());
+            used = 0.0;
+        }
+        rows.last_mut().unwrap().push(i);
+        used += cw + gap;
+    }
+    for row in rows {
+        let Some(y) = flow.take(chip_h + gap) else {
+            continue;
+        };
+        let mut x = ctx.x;
+        for i in row {
+            let (lbl, dot, hit, on) = &chips[i];
+            let r = UiRect::new(x, y, widths[i], chip_h);
+            let hovered = r.contains(ctx.mx, ctx.my);
+            if dot.is_none() {
+                ctx.canvas.stroke_rounded_rect(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    8.0 * s,
+                    1.0,
+                    ctx.pal.accent_border,
+                );
+                if hovered {
+                    ctx.canvas
+                        .fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * s, ctx.pal.accent_soft);
+                }
+            } else {
+                ctx.canvas.fill_rounded_rect(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    8.0 * s,
+                    if *on {
+                        ctx.pal.accent_soft
+                    } else if hovered {
+                        ctx.pal.hover
+                    } else {
+                        ctx.pal.titlebar
+                    },
+                );
+                if *on {
+                    ctx.canvas.stroke_rounded_rect(
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        8.0 * s,
+                        1.0,
+                        ctx.pal.accent_border,
+                    );
+                }
+            }
+            let mut tx = r.x + 13.0 * s;
+            if let Some(c) = dot {
+                let d = 8.0 * s;
+                ctx.canvas
+                    .fill_rounded_rect(tx, r.y + (chip_h - d) * 0.5, d, d, d * 0.5, *c);
+                tx += d + 9.0 * s;
+            }
+            let st = ctx.style(
+                12.0,
+                if dot.is_none() || *on {
+                    ctx.pal.accent
+                } else {
+                    ctx.pal.text
+                },
+                *on,
+            );
             ctx.text.draw_text(
                 ctx.canvas,
-                "Noch kein Konto eingerichtet.",
+                lbl,
+                tx as i32,
+                r.y as i32,
+                (r.x + r.w - tx) as i32,
+                r.h as i32,
+                st,
+            );
+            ctx.hits.push((r, hit.clone()));
+            x += widths[i] + gap;
+        }
+    }
+
+    if form.account_id.is_none() {
+        if let Some(y) = flow.take(40.0 * s) {
+            let st = ctx.style(12.0, ctx.pal.text_muted, false);
+            let msg = if view.accounts.is_empty() {
+                "Noch kein Konto eingerichtet."
+            } else {
+                "Wähle ein Konto, um es zu bearbeiten."
+            };
+            ctx.text.draw_text(
+                ctx.canvas,
+                msg,
                 ctx.x as i32,
-                y as i32,
+                (y + 12.0 * s) as i32,
                 ctx.w as i32,
                 (20.0 * s) as i32,
                 st,
             );
         }
+        return;
     }
-    let n = view.accounts.len();
-    for (i, acc) in view.accounts.iter().enumerate() {
-        let desc = format!("{}  ·  {}", acc.email, protocol_name(acc.protocol));
-        if let Some(y) = ctx.row(flow, acc.display_name(), &desc, i + 1 == n, 20.0 * s) {
-            let dot = 9.0 * s;
-            ctx.canvas.fill_rounded_rect(
-                ctx.x + ctx.w - dot - 4.0 * s,
-                y + (28.0 * s - dot) * 0.5,
-                dot,
-                dot,
-                dot * 0.5,
-                account_color(view.accounts, &acc.id, &palette),
-            );
+    let focus = view.focus;
+    let email = form.email.clone();
+
+    ctx.section(flow, "KONTO & ABSENDER", false);
+    ctx.input_row(
+        flow,
+        "Kontoname",
+        "In der Seitenleiste und in Listen",
+        &mut form.name,
+        FocusTarget::AccountManageName,
+        focus,
+        "",
+    );
+    ctx.input_row(
+        flow,
+        "Absendername",
+        "So sehen Empfänger dich",
+        &mut form.sender,
+        FocusTarget::AccountManageSender,
+        focus,
+        "",
+    );
+    ctx.input_row(
+        flow,
+        "Antworten gehen an",
+        "Optional, sonst die Kontoadresse",
+        &mut form.reply_to,
+        FocusTarget::AccountManageReplyTo,
+        focus,
+        "",
+    );
+    // Colour swatches
+    let sw = 22.0 * s;
+    let sw_gap = 9.0 * s;
+    let reserve = 5.0 * sw + 4.0 * sw_gap + 4.0 * s;
+    if let Some(y) = ctx.row(flow, "Farbe", "Punkt vor Konto und Mails", true, reserve) {
+        // Unset: the colour the account has by its position.
+        let current = form.color.or_else(|| {
+            let id = form.account_id.as_deref()?;
+            view.accounts
+                .iter()
+                .position(|a| a.id == id)
+                .map(|i| i % palette.len())
+        });
+        for (i, c) in palette.iter().enumerate() {
+            let x = ctx.x + ctx.w - reserve + 2.0 * s + i as f32 * (sw + sw_gap);
+            let r = UiRect::new(x, y + 3.0 * s, sw, sw);
+            if current == Some(i) {
+                ctx.canvas.fill_rounded_rect(
+                    r.x - 3.0 * s,
+                    r.y - 3.0 * s,
+                    r.w + 6.0 * s,
+                    r.h + 6.0 * s,
+                    (sw + 6.0 * s) * 0.5,
+                    *c,
+                );
+                ctx.canvas.fill_rounded_rect(
+                    r.x - 1.5 * s,
+                    r.y - 1.5 * s,
+                    r.w + 3.0 * s,
+                    r.h + 3.0 * s,
+                    (sw + 3.0 * s) * 0.5,
+                    ctx.pal.bg,
+                );
+            }
+            ctx.canvas
+                .fill_rounded_rect(r.x, r.y, r.w, r.h, sw * 0.5, *c);
+            ctx.hits.push((r, UiHit::SettingsAccountColor(i)));
         }
     }
-    if let Some(y) = flow.take(56.0 * s) {
-        let lbl = "Konten bearbeiten …";
-        let st = ctx.style(12.0, ctx.pal.accent_text, true);
-        let bw = ctx.text.measure_width(lbl, st) + 32.0 * s;
-        let r = UiRect::new(ctx.x, y + 18.0 * s, bw, 32.0 * s);
-        ctx.canvas.fill_rounded_rect(
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            7.0 * s,
-            if r.contains(ctx.mx, ctx.my) {
-                ctx.pal.accent.with_alpha(220)
-            } else {
-                ctx.pal.accent
-            },
+
+    ctx.section(flow, "SIGNATUR", false);
+    let area_h = 108.0 * s;
+    if let Some(y) = flow.take(area_h + 10.0 * s) {
+        form.signature.focused = focus == FocusTarget::AccountManageSignature;
+        let st = ctx.style(12.4, ctx.pal.text, false);
+        let r = form.signature.render(
+            ctx.canvas,
+            ctx.text,
+            UiRect::new(ctx.x, y, ctx.w, area_h),
+            s,
+            st,
+            ctx.pal.titlebar,
+            ctx.pal.border_soft,
+            ctx.pal.accent,
+            "Viele Grüße …",
+            ctx.pal.text_muted,
         );
-        let st = TextStyle {
-            align: TextAlign::Center,
-            ..st
-        };
-        ctx.text.draw_text(
-            ctx.canvas, lbl, r.x as i32, r.y as i32, r.w as i32, r.h as i32, st,
-        );
-        ctx.hits.push((r, UiHit::SettingsManageAccounts));
+        ctx.hits.push((r, UiHit::AccountManageFieldSignature));
     }
+    let html = form.sig_html.text().trim().to_string();
+    let has_html = !html.is_empty();
+    let btn_lbl = if has_html {
+        "Ändern …"
+    } else {
+        "Datei wählen …"
+    };
+    let btn_st = ctx.style(11.8, ctx.pal.text, false);
+    let btn_w = ctx.text.measure_width(btn_lbl, btn_st) + 26.0 * s;
+    let clear_w = if has_html { 30.0 * s } else { 0.0 };
+    let desc = if has_html {
+        std::path::Path::new(&html)
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or(html.clone())
+    } else {
+        "Optional: HTML-Datei, z. B. mit Logo, statt des Textes".to_string()
+    };
+    if let Some(y) = ctx.row(
+        flow,
+        "HTML-Signatur",
+        &desc,
+        true,
+        btn_w + clear_w + 6.0 * s,
+    ) {
+        let r = UiRect::new(ctx.x + ctx.w - btn_w - clear_w, y, btn_w, 28.0 * s);
+        ctx.button(r, btn_lbl, false, UiHit::SettingsPickSigHtml);
+        if has_html {
+            let cr = UiRect::new(
+                ctx.x + ctx.w - clear_w + 4.0 * s,
+                y,
+                clear_w - 4.0 * s,
+                28.0 * s,
+            );
+            ctx.button(cr, "✕", false, UiHit::SettingsClearSigHtml);
+        }
+    }
+
+    ctx.section(flow, "SIGNIEREN & VERSCHLÜSSELN", false);
+    let methods: Vec<(String, UiHit, bool)> = [
+        ("Aus", CryptoChoice::Off),
+        ("OpenPGP", CryptoChoice::Pgp),
+        ("S/MIME", CryptoChoice::Smime),
+    ]
+    .into_iter()
+    .map(|(l, c)| (l.to_string(), UiHit::SettingsCrypto(c), form.crypto == c))
+    .collect();
+    let widths = ctx.seg_widths_of(methods.iter().map(|(l, _, on)| (l.as_str(), *on)));
+    let total = widths.iter().sum::<f32>() + 6.0 * s;
+    if let Some(y) = ctx.row(
+        flow,
+        "Verfahren",
+        "Schlüssel und Zertifikate kommen aus GnuPG",
+        form.crypto == CryptoChoice::Off,
+        total,
+    ) {
+        ctx.segmented_hits(y, &methods, &widths);
+    }
+    if form.crypto != CryptoChoice::Off {
+        let ph = format!("Passend zu {email}");
+        ctx.input_row(
+            flow,
+            "Schlüssel",
+            "Schlüssel-ID oder Adresse",
+            &mut form.crypto_key,
+            FocusTarget::AccountManageCrypto,
+            focus,
+            &ph,
+        );
+    }
+
+    match form.protocol {
+        Some(ProtocolKind::Imap) => {
+            ctx.section(flow, "KALENDER & KONTAKTE", false);
+            ctx.input_row(
+                flow,
+                "CalDAV-Adresse",
+                "Kalender, gleiche Anmeldung wie die Mail",
+                &mut form.caldav,
+                FocusTarget::AccountManageCalDav,
+                focus,
+                "https://…",
+            );
+            ctx.input_row(
+                flow,
+                "CardDAV-Adresse",
+                "Adressbuch",
+                &mut form.carddav,
+                FocusTarget::AccountManageCardDav,
+                focus,
+                "https://…",
+            );
+        }
+        // Demo accounts have no Microsoft login to ask.
+        Some(ProtocolKind::Exchange365) if !form.read_only => {
+            ctx.section(flow, "ABWESENHEIT", false);
+            let lbl = "Einrichten …";
+            let st = ctx.style(11.8, ctx.pal.text, false);
+            let bw = ctx.text.measure_width(lbl, st) + 26.0 * s;
+            if let Some(y) = ctx.row(
+                flow,
+                "Automatische Antworten",
+                "Abwesenheitsnotiz in Microsoft 365",
+                true,
+                bw,
+            ) {
+                let r = UiRect::new(ctx.x + ctx.w - bw, y, bw, 28.0 * s);
+                ctx.button(r, lbl, false, UiHit::AutoReplyOpen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// "Konto entfernen …", state and "Speichern" below the page.
+fn account_footer(ctx: &mut Ctx<'_, '_>, form: &AccountForm, y0: f32, h: f32) {
+    let s = ctx.s;
+    ctx.canvas
+        .fill_rect(ctx.x, y0, ctx.w, 1.0, ctx.pal.border_soft.with_alpha(90));
+    let by = y0 + (h - 30.0 * s) * 0.5;
+
+    let rm = "Konto entfernen …";
+    let st = ctx.style(11.8, ctx.pal.err, false);
+    let rw = ctx.text.measure_width(rm, st) + 26.0 * s;
+    let rr = UiRect::new(ctx.x, by, rw, 30.0 * s);
+    if rr.contains(ctx.mx, ctx.my) {
+        ctx.canvas
+            .fill_rounded_rect(rr.x, rr.y, rr.w, rr.h, 7.0 * s, ctx.pal.err.with_alpha(30));
+    }
+    ctx.canvas.stroke_rounded_rect(
+        rr.x,
+        rr.y,
+        rr.w,
+        rr.h,
+        7.0 * s,
+        1.0,
+        ctx.pal.err.with_alpha(130),
+    );
+    let st = TextStyle {
+        align: TextAlign::Center,
+        ..st
+    };
+    ctx.text.draw_text(
+        ctx.canvas,
+        rm,
+        rr.x as i32,
+        rr.y as i32,
+        rr.w as i32,
+        rr.h as i32,
+        st,
+    );
+    ctx.hits.push((rr, UiHit::SettingsRemoveAccount));
+
+    let dirty = form.is_dirty();
+    let save = "Speichern";
+    let st = ctx.style(12.0, ctx.pal.accent_text, true);
+    let sw = ctx.text.measure_width(save, st) + 34.0 * s;
+    let sr = UiRect::new(ctx.x + ctx.w - sw, by, sw, 30.0 * s);
+    ctx.canvas.fill_rounded_rect(
+        sr.x,
+        sr.y,
+        sr.w,
+        sr.h,
+        7.0 * s,
+        if dirty {
+            ctx.pal.accent
+        } else {
+            ctx.pal.accent.with_alpha(90)
+        },
+    );
+    let st = TextStyle {
+        align: TextAlign::Center,
+        ..st
+    };
+    ctx.text.draw_text(
+        ctx.canvas,
+        save,
+        sr.x as i32,
+        sr.y as i32,
+        sr.w as i32,
+        sr.h as i32,
+        st,
+    );
+    ctx.hits.push((sr, UiHit::AccountManageSave));
+
+    let (msg, col) = if form.read_only {
+        (
+            "Demo-Konto  ·  Änderungen werden nicht gespeichert",
+            ctx.pal.text_muted,
+        )
+    } else if let Some(err) = &form.error {
+        (err.as_str(), ctx.pal.err)
+    } else if dirty {
+        ("Nicht gespeichert  ·  Strg+S", ctx.pal.warn)
+    } else {
+        ("Gespeichert", ctx.pal.text_muted)
+    };
+    let mx0 = rr.x + rr.w + 14.0 * s;
+    let st = TextStyle {
+        align: TextAlign::Right,
+        ..ctx.style(11.4, col, false)
+    };
+    ctx.text.draw_text_ellipsized(
+        ctx.canvas,
+        msg,
+        mx0 as i32,
+        by as i32,
+        (sr.x - 14.0 * s - mx0) as i32,
+        (30.0 * s) as i32,
+        st,
+    );
+}
+
+/// "„Privat“ entfernen?" over the settings card.
+#[allow(clippy::too_many_arguments)]
+pub fn render_remove_confirm(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    pal: &ViewPalette<'_>,
+    account_name: &str,
+    pointer: (f32, f32),
+    w: f32,
+    h: f32,
+    s: f32,
+    hits: &mut Vec<(UiRect, UiHit)>,
+) {
+    let (mx, my) = pointer;
+    hits.push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
+    canvas.fill_rect(0.0, 0.0, w, h, Color::rgba(10, 12, 20, 110));
+    let dw = (440.0 * s).min(w - 40.0 * s);
+    let dh = 150.0 * s;
+    let dx = ((w - dw) * 0.5).round();
+    let dy = ((h - dh) * 0.5).round();
+    canvas.fill_rounded_rect(dx, dy + 5.0 * s, dw, dh, 10.0 * s, Color::rgba(0, 0, 0, 90));
+    canvas.fill_rounded_rect(dx, dy, dw, dh, 10.0 * s, pal.bg);
+    canvas.stroke_rounded_rect(dx, dy, dw, dh, 10.0 * s, 1.0, pal.err.with_alpha(110));
+    let style = |size: f32, color: Color, bold: bool| TextStyle {
+        font_family: pal.ui_font,
+        size: size * s,
+        bold,
+        color,
+        ..TextStyle::default()
+    };
+    text.draw_text_ellipsized(
+        canvas,
+        &format!("„{account_name}“ entfernen?"),
+        (dx + 22.0 * s) as i32,
+        (dy + 18.0 * s) as i32,
+        (dw - 44.0 * s) as i32,
+        (24.0 * s) as i32,
+        style(14.0, pal.text, true),
+    );
+    text.draw_text_wrapped(
+        canvas,
+        "Die Mails bleiben auf dem Server. VEXEL Mail löscht die lokale Kopie und die \
+         gespeicherten Zugangsdaten dieses Kontos.",
+        (dx + 22.0 * s) as i32,
+        (dy + 50.0 * s) as i32,
+        (dw - 44.0 * s) as i32,
+        (60.0 * s) as i32,
+        1.4,
+        style(12.0, pal.text_sec, false),
+    );
+    let by = dy + dh - 48.0 * s;
+    let bh = 32.0 * s;
+    let rm_w = 110.0 * s;
+    let rm = UiRect::new(dx + dw - 22.0 * s - rm_w, by, rm_w, bh);
+    let cancel_w = 104.0 * s;
+    let cancel = UiRect::new(rm.x - 10.0 * s - cancel_w, by, cancel_w, bh);
+    canvas.fill_rounded_rect(
+        rm.x,
+        rm.y,
+        rm.w,
+        rm.h,
+        7.0 * s,
+        if rm.contains(mx, my) {
+            pal.err.with_alpha(220)
+        } else {
+            pal.err
+        },
+    );
+    text.draw_text(
+        canvas,
+        "Entfernen",
+        rm.x as i32,
+        rm.y as i32,
+        rm.w as i32,
+        rm.h as i32,
+        TextStyle {
+            align: TextAlign::Center,
+            ..style(12.0, pal.accent_text, true)
+        },
+    );
+    if cancel.contains(mx, my) {
+        canvas.fill_rounded_rect(cancel.x, cancel.y, cancel.w, cancel.h, 7.0 * s, pal.hover);
+    }
+    canvas.stroke_rounded_rect(
+        cancel.x,
+        cancel.y,
+        cancel.w,
+        cancel.h,
+        7.0 * s,
+        1.0,
+        pal.border_soft,
+    );
+    text.draw_text(
+        canvas,
+        "Abbrechen",
+        cancel.x as i32,
+        cancel.y as i32,
+        cancel.w as i32,
+        cancel.h as i32,
+        TextStyle {
+            align: TextAlign::Center,
+            ..style(12.0, pal.text, false)
+        },
+    );
+    hits.push((cancel, UiHit::SettingsRemoveCancel));
+    hits.push((rm, UiHit::SettingsRemoveConfirm));
 }
 
 fn shortcuts_page(ctx: &mut Ctx<'_, '_>, flow: &mut Flow) {

@@ -60,6 +60,13 @@ pub struct AccountConfig {
     /// CardDAV address book (or DAV root) of an IMAP account.
     #[serde(default)]
     pub carddav_url: Option<String>,
+    /// Name in the From of sent mails; unset: `name` (older configs used it for both).
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    /// Colour of the account in the app (`mauve`, `blue`, `yellow`, `green`, `red`); unset:
+    /// by its position in the list.
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 impl AccountConfig {
@@ -104,6 +111,8 @@ impl AccountConfig {
             signature_html_file: None,
             crypto: None,
             carddav_url: None,
+            sender_name: None,
+            color: None,
         }
     }
 
@@ -141,7 +150,18 @@ impl AccountConfig {
             signature_html_file: None,
             crypto: None,
             carddav_url: None,
+            sender_name: None,
+            color: None,
         }
+    }
+
+    /// Display name in the From header.
+    pub fn sender_display_name(&self) -> &str {
+        self.sender_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.name.trim())
     }
 
     pub fn effective_tenant_id(&self) -> &str {

@@ -11,12 +11,14 @@ use vexel_ui::{
     UiRect,
 };
 
-use crate::settings::{render_settings, SettingsChange, SettingsPage, SettingsState, SettingsView};
+use crate::settings::{
+    render_settings, CryptoChoice, SettingsChange, SettingsPage, SettingsState, SettingsView,
+};
 use crate::views::{
-    render_account_manage_tab, render_auto_reply_modal, render_calendar_view, render_contacts_view,
-    render_folder_modal, render_move_folder_modal, render_new_contact_modal,
-    render_new_event_modal, render_outbox_modal, AppMode, AutoReplyModalState, ContactFilter,
-    FolderModalState, MoveFolderModalState, NewContactModalState, NewEventModalState, ViewPalette,
+    render_auto_reply_modal, render_calendar_view, render_contacts_view, render_folder_modal,
+    render_move_folder_modal, render_new_contact_modal, render_new_event_modal,
+    render_outbox_modal, AppMode, AutoReplyModalState, ContactFilter, FolderModalState,
+    MoveFolderModalState, NewContactModalState, NewEventModalState, ViewPalette,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,7 @@ pub enum FocusTarget {
     AccountM365ClientId,
     AccountM365TenantId,
     AccountManageName,
+    AccountManageSender,
     AccountManageSignature,
     AccountManageReplyTo,
     AccountManageCrypto,
@@ -64,11 +67,27 @@ pub enum FocusTarget {
     ContactNotes,
 }
 
+impl FocusTarget {
+    /// A field of Einstellungen › Konten.
+    pub fn is_account_form(self) -> bool {
+        matches!(
+            self,
+            Self::AccountManageName
+                | Self::AccountManageSender
+                | Self::AccountManageSignature
+                | Self::AccountManageReplyTo
+                | Self::AccountManageCrypto
+                | Self::AccountManageSigHtml
+                | Self::AccountManageCalDav
+                | Self::AccountManageCardDav
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountModalTab {
     Imap,
     Exchange365,
-    Manage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,8 +106,16 @@ pub enum UiHit {
     SettingsClose,
     SettingsPage(SettingsPage),
     SettingsSet(SettingsChange),
-    /// Settings › Konten: open the account dialog.
-    SettingsManageAccounts,
+    /// Settings › Konten: add an account, pick a colour / crypto method, choose or drop the
+    /// HTML signature file, remove the account (asks first).
+    SettingsAddAccount,
+    SettingsAccountColor(usize),
+    SettingsCrypto(CryptoChoice),
+    SettingsPickSigHtml,
+    SettingsClearSigHtml,
+    SettingsRemoveAccount,
+    SettingsRemoveConfirm,
+    SettingsRemoveCancel,
     /// Compose: sign / encrypt this mail (OpenPGP or S/MIME of the account).
     ComposeToggleSign,
     ComposeToggleEncrypt,
@@ -180,6 +207,7 @@ pub enum UiHit {
     AccountM365OpenUrl,
     AccountManageSelect(String),
     AccountManageFieldName,
+    AccountManageFieldSender,
     AccountManageFieldSignature,
     AccountManageFieldReplyTo,
     AccountManageFieldCrypto,
@@ -189,7 +217,6 @@ pub enum UiHit {
     AccountManageFieldCalDav,
     AccountManageFieldCardDav,
     AccountManageSave,
-    AccountRemove(String),
     AccountSave,
     AccountCancel,
     CalendarPrevMonth,
@@ -264,15 +291,7 @@ pub struct AccountModalState {
     pub m365_client_id: TextInput,
     pub m365_tenant_id: TextInput,
     pub m365_prompt: Option<M365AuthUiPrompt>,
-    pub manage_selected_id: Option<String>,
-    pub manage_name: TextInput,
-    pub manage_signature: TextInput,
-    pub manage_reply_to: TextInput,
-    pub manage_caldav: TextInput,
-    pub manage_sig_html: TextInput,
-    pub manage_crypto: TextInput,
-    pub manage_carddav: TextInput,
-    /// Out-of-office sub-dialog of the selected Microsoft 365 account.
+    /// Out-of-office dialog of the Microsoft 365 account edited in the settings.
     pub auto_reply: AutoReplyModalState,
     pub error_msg: Option<String>,
 }
@@ -293,20 +312,6 @@ impl AccountModalState {
         m365_client_id.focused = false;
         let mut m365_tenant_id = TextInput::new();
         m365_tenant_id.focused = false;
-        let mut manage_name = TextInput::new();
-        manage_name.focused = false;
-        let mut manage_signature = TextInput::new();
-        manage_signature.focused = false;
-        let mut manage_reply_to = TextInput::new();
-        manage_reply_to.focused = false;
-        let mut manage_caldav = TextInput::new();
-        manage_caldav.focused = false;
-        let mut manage_sig_html = TextInput::new();
-        manage_sig_html.focused = false;
-        let mut manage_crypto = TextInput::new();
-        manage_crypto.focused = false;
-        let mut manage_carddav = TextInput::new();
-        manage_carddav.focused = false;
         Self {
             open: false,
             tab: AccountModalTab::Imap,
@@ -318,14 +323,6 @@ impl AccountModalState {
             m365_client_id,
             m365_tenant_id,
             m365_prompt: None,
-            manage_selected_id: None,
-            manage_name,
-            manage_signature,
-            manage_reply_to,
-            manage_caldav,
-            manage_carddav,
-            manage_sig_html,
-            manage_crypto,
             auto_reply: AutoReplyModalState::new(),
             error_msg: None,
         }
@@ -1169,6 +1166,8 @@ pub struct MailRenderInput<'a> {
     pub mode: AppMode,
     pub theme: &'a Theme,
     pub accounts: &'a [Account],
+    /// Account colours chosen in the settings (palette slot by account id).
+    pub account_colors: &'a HashMap<String, usize>,
     pub account_unread: &'a HashMap<String, usize>,
     pub folders: &'a [Folder],
     pub counts: &'a MailboxCounts,
@@ -1724,7 +1723,8 @@ impl MailRenderer {
                     canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.0 * s, c_hover);
                 }
 
-                let dot_col = account_color(input.accounts, &acc.id, &acc_palette);
+                let dot_col =
+                    account_color(input.accounts, input.account_colors, &acc.id, &acc_palette);
                 let dot_sz = 7.0 * s;
                 canvas.fill_rounded_rect(
                     rect.x + 8.0 * s,
@@ -2022,7 +2022,12 @@ impl MailRenderer {
                         let dot_col = if msg.unread {
                             c_accent
                         } else {
-                            account_color(input.accounts, &msg.account_id, &acc_palette)
+                            account_color(
+                                input.accounts,
+                                input.account_colors,
+                                &msg.account_id,
+                                &acc_palette,
+                            )
                         };
                         let dot_sz = 6.5 * s;
                         canvas.fill_rounded_rect(
@@ -2145,7 +2150,12 @@ impl MailRenderer {
                                     dot,
                                     dot,
                                     dot * 0.5,
-                                    account_color(input.accounts, &msg.account_id, &acc_palette),
+                                    account_color(
+                                        input.accounts,
+                                        input.account_colors,
+                                        &msg.account_id,
+                                        &acc_palette,
+                                    ),
                                 );
                                 let acc_name = input
                                     .accounts
@@ -3312,7 +3322,12 @@ impl MailRenderer {
                 // Row 3: Sender avatar + metadata row
                 let meta_y = body_y + 72.0 * s;
                 let av_sz = 30.0 * s;
-                let proto_col = account_color(input.accounts, &msg.account_id, &acc_palette);
+                let proto_col = account_color(
+                    input.accounts,
+                    input.account_colors,
+                    &msg.account_id,
+                    &acc_palette,
+                );
                 canvas.fill_rounded_rect(
                     reader_x + pad,
                     meta_y,
@@ -3417,7 +3432,7 @@ impl MailRenderer {
                         dot,
                         dot,
                         dot * 0.5,
-                        account_color(input.accounts, &acc.id, &acc_palette),
+                        account_color(input.accounts, input.account_colors, &acc.id, &acc_palette),
                     );
                 }
                 text.draw_text(
@@ -4000,7 +4015,12 @@ impl MailRenderer {
                 dot,
                 dot,
                 dot * 0.5,
-                account_color(input.accounts, &compose.account_id, &acc_palette),
+                account_color(
+                    input.accounts,
+                    input.account_colors,
+                    &compose.account_id,
+                    &acc_palette,
+                ),
             );
             if input.accounts.len() > 1 {
                 self.hits.push((from_r, UiHit::ComposeCycleAccount));
@@ -4883,27 +4903,6 @@ impl MailRenderer {
             let base_h = match account_modal.tab {
                 AccountModalTab::Imap => 362.0 * s,
                 AccountModalTab::Exchange365 => 278.0 * s + prompt_h,
-                // Grows with the account list (it used to show only the first four accounts).
-                AccountModalTab::Manage => {
-                    let selected = account_modal.manage_selected_id.as_deref();
-                    let extra = match input
-                        .accounts
-                        .iter()
-                        .find(|a| Some(a.id.as_str()) == selected)
-                        .map(|a| a.protocol)
-                    {
-                        // CalDAV + CardDAV rows / the "Abwesenheitsnotiz…" button.
-                        Some(ProtocolKind::Imap) => 66.0,
-                        Some(ProtocolKind::Exchange365) => 33.0,
-                        _ => 0.0,
-                    };
-                    // 447 fits four account rows; fewer accounts shrink the dialog.
-                    let rows = match input.accounts.len().min(MAX_MANAGED_ACCOUNTS_SHOWN) {
-                        0 => 4,
-                        n => n,
-                    };
-                    (447.0 + extra) * s + (rows as f32 - 4.0) * 34.0 * s
-                }
             };
             let mw = (510.0 * s).min(w - 32.0 * s);
             let mh = (base_h + if err_h > 0.0 { err_h + 10.0 * s } else { 0.0 }).min(h - 32.0 * s);
@@ -4930,11 +4929,7 @@ impl MailRenderer {
 
             text.draw_text(
                 canvas,
-                if account_modal.tab == AccountModalTab::Manage {
-                    "Konten verwalten"
-                } else {
-                    "E-Mail-Konto hinzufügen"
-                },
+                "E-Mail-Konto hinzufügen",
                 (mx0 + 14.0 * s) as i32,
                 my0 as i32,
                 (mw - 54.0 * s) as i32,
@@ -4976,14 +4971,13 @@ impl MailRenderer {
             );
             self.hits.push((close_r, UiHit::AccountClose));
 
-            // Protocol tab switcher (IMAP / SMTP · Exchange 365 · Verwalten)
+            // Protocol tab switcher (IMAP / SMTP · Exchange 365)
             let mut fy = my0 + head_h + 12.0 * s;
             let tab_h = 26.0 * s;
-            let tab_w = (mw - 40.0 * s) / 3.0;
+            let tab_w = (mw - 34.0 * s) / 2.0;
             for (idx, (lbl, tab)) in [
                 ("IMAP / SMTP", AccountModalTab::Imap),
                 ("Exchange 365", AccountModalTab::Exchange365),
-                ("Verwalten", AccountModalTab::Manage),
             ]
             .into_iter()
             .enumerate()
@@ -5339,30 +5333,6 @@ impl MailRenderer {
                         fy += ph + 8.0 * s;
                     }
                 }
-                AccountModalTab::Manage => {
-                    fy = render_account_manage_tab(
-                        canvas,
-                        text,
-                        &pal,
-                        input.accounts,
-                        account_modal.manage_selected_id.as_deref(),
-                        input.armed_delete,
-                        &mut account_modal.manage_name,
-                        &mut account_modal.manage_signature,
-                        &mut account_modal.manage_sig_html,
-                        &mut account_modal.manage_reply_to,
-                        &mut account_modal.manage_crypto,
-                        &mut account_modal.manage_caldav,
-                        &mut account_modal.manage_carddav,
-                        input.focus,
-                        input.pointer_pos,
-                        mx0,
-                        mw,
-                        fy,
-                        s,
-                        &mut self.hits,
-                    );
-                }
             }
 
             if let Some(ref err) = account_modal.error_msg {
@@ -5533,53 +5503,6 @@ impl MailRenderer {
                     self.hits.push((pkce_r, UiHit::AccountM365PkceLogin));
                     self.hits.push((dev_r, UiHit::AccountM365DeviceCodeLogin));
                 }
-                AccountModalTab::Manage => {
-                    let save_w = 112.0 * s;
-                    let cancel_w = 82.0 * s;
-                    let save_r = UiRect::new(mx0 + mw - 14.0 * s - save_w, by, save_w, 26.0 * s);
-                    let cancel_r =
-                        UiRect::new(save_r.x - 8.0 * s - cancel_w, by, cancel_w, 26.0 * s);
-                    draw_subtle_button(
-                        canvas,
-                        text,
-                        cancel_r,
-                        "Schließen",
-                        cancel_r.contains(mx, my),
-                        c_bg,
-                        c_hover,
-                        c_border_soft,
-                        c_text_sec,
-                        ui_font,
-                        11.6 * s,
-                        s,
-                    );
-                    canvas.fill_rounded_rect(
-                        save_r.x,
-                        save_r.y,
-                        save_r.w,
-                        save_r.h,
-                        5.0 * s,
-                        c_accent,
-                    );
-                    text.draw_text(
-                        canvas,
-                        "Speichern",
-                        save_r.x as i32,
-                        save_r.y as i32,
-                        save_r.w as i32,
-                        save_r.h as i32,
-                        TextStyle {
-                            font_family: ui_font,
-                            size: 11.8 * s,
-                            bold: true,
-                            color: c_accent_text,
-                            align: TextAlign::Center,
-                            ..TextStyle::default()
-                        },
-                    );
-                    self.hits.push((cancel_r, UiHit::AccountClose));
-                    self.hits.push((save_r, UiHit::AccountManageSave));
-                }
             }
         }
 
@@ -5594,29 +5517,6 @@ impl MailRenderer {
         {
             self.hits
                 .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
-        }
-        if account_modal.open && account_modal.auto_reply.open {
-            self.hits
-                .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
-            let name = input
-                .accounts
-                .iter()
-                .find(|a| a.id == account_modal.auto_reply.account_id)
-                .map(|a| a.name.clone())
-                .unwrap_or_default();
-            render_auto_reply_modal(
-                canvas,
-                text,
-                &pal,
-                &mut account_modal.auto_reply,
-                &name,
-                input.focus,
-                input.pointer_pos,
-                w,
-                h,
-                s,
-                &mut self.hits,
-            );
         }
         if input.outbox_open {
             render_outbox_modal(
@@ -5706,11 +5606,32 @@ impl MailRenderer {
                 &mut self.hits,
             );
         }
+        // Opened from Einstellungen › Konten: on top of the settings window.
+        if account_modal.auto_reply.open {
+            self.hits
+                .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
+            let name = input
+                .accounts
+                .iter()
+                .find(|a| a.id == account_modal.auto_reply.account_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            render_auto_reply_modal(
+                canvas,
+                text,
+                &pal,
+                &mut account_modal.auto_reply,
+                &name,
+                input.focus,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
     }
 }
-
-/// Intersects every hit rect pushed since `start` with `viewport`, dropping the invisible ones.
-pub(crate) const MAX_MANAGED_ACCOUNTS_SHOWN: usize = 10;
 
 /// Number of chip rows the reader's attachment list needs (same wrapping as when drawing).
 fn attachment_chip_rows(
@@ -5876,13 +5797,21 @@ pub(crate) fn draw_section_label(
     y + h + 2.0 * s
 }
 
-/// Colour of an account: by its position in the account list, so two accounts of the same
-/// kind are still told apart (the protocol used to decide, and was printed on every mail).
-pub(crate) fn account_color(accounts: &[Account], account_id: &str, palette: &[Color; 5]) -> Color {
-    let idx = accounts
-        .iter()
-        .position(|a| a.id == account_id)
-        .unwrap_or(0);
+/// Colour of an account: chosen in the settings, else by its position in the account list,
+/// so two accounts of the same kind are still told apart (the protocol used to decide, and
+/// was printed on every mail).
+pub(crate) fn account_color(
+    accounts: &[Account],
+    chosen: &HashMap<String, usize>,
+    account_id: &str,
+    palette: &[Color; 5],
+) -> Color {
+    let idx = chosen.get(account_id).copied().unwrap_or_else(|| {
+        accounts
+            .iter()
+            .position(|a| a.id == account_id)
+            .unwrap_or(0)
+    });
     palette[idx % palette.len()]
 }
 
@@ -5933,49 +5862,6 @@ fn draw_sync_icon(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, col: Color, s: 
                 col,
             );
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_proto_chip(
-    canvas: &mut Canvas,
-    text: &mut TextEngine,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    proto: ProtocolKind,
-    c_info: Color,
-    c_accent: Color,
-    c_warn: Color,
-    mono_font: Option<&str>,
-    s: f32,
-) {
-    let fg = protocol_color(proto, c_info, c_accent, c_warn);
-    canvas.fill_rounded_rect(x, y, w, h, 4.0 * s, fg.with_alpha(38));
-    text.draw_text(
-        canvas,
-        proto.badge_label(),
-        x as i32,
-        y as i32,
-        w as i32,
-        h as i32,
-        TextStyle {
-            font_family: mono_font,
-            monospace: true,
-            size: 9.2 * s,
-            bold: true,
-            color: fg,
-            align: TextAlign::Center,
-        },
-    );
-}
-
-fn protocol_color(proto: ProtocolKind, c_info: Color, c_accent: Color, c_warn: Color) -> Color {
-    match proto {
-        ProtocolKind::Imap => c_info,
-        ProtocolKind::Exchange365 => c_accent,
-        ProtocolKind::ExchangeOnPrem => c_warn,
     }
 }
 
@@ -6470,8 +6356,11 @@ mod tests {
         let mut event_modal = NewEventModalState::new();
         let mut contact_modal = NewContactModalState::new();
         let mut settings = SettingsState::default();
+        let no_colors = HashMap::new();
         let settings_view = SettingsView {
             accounts: &accounts,
+            account_colors: &no_colors,
+            focus: FocusTarget::None,
             theme_id: None,
             compact: false,
             spell_lang: "de_DE",
@@ -6485,6 +6374,7 @@ mod tests {
             mode: AppMode::Mail,
             theme: &theme,
             accounts: &accounts,
+            account_colors: &HashMap::new(),
             account_unread: &account_unread,
             folders: &folders,
             counts: &counts,
@@ -6698,6 +6588,94 @@ mod tests {
                 "{change:?} not offered"
             );
         }
+
+        // Konten: one account loaded, all its controls and the remove confirmation reachable.
+        settings.select_page(SettingsPage::Accounts);
+        let acc = &accounts[0];
+        let mut cfg = vexel_mail_core::AccountConfig::new_imap(
+            acc.id.clone(),
+            acc.name.clone(),
+            acc.email.clone(),
+            "imap.example.org",
+            993,
+            "smtp.example.org",
+            465,
+        );
+        cfg.signature = Some("Viele Grüße\nMax".into());
+        cfg.crypto = Some("smime:ABC123".into());
+        settings.form.load(&cfg);
+        assert_eq!(settings.form.crypto, CryptoChoice::Smime);
+        assert_eq!(settings.form.crypto_key.text(), "ABC123");
+        assert!(!settings.form.is_dirty());
+        let mut account_hits = Vec::new();
+        for _ in 0..2 {
+            renderer.render(
+                &mut canvas,
+                &mut text,
+                &input,
+                &mut search,
+                &mut quick_reply,
+                &mut compose,
+                &mut account_modal,
+                &move_modal,
+                &mut folder_modal,
+                &mut event_modal,
+                &mut contact_modal,
+                &mut settings,
+                &settings_view,
+                1.0,
+            );
+            account_hits.extend(renderer.hits.iter().map(|(_, h)| h.clone()));
+            settings.scroll_by(10_000.0);
+        }
+        for hit in [
+            UiHit::AccountManageSelect(accounts[1].id.clone()),
+            UiHit::SettingsAddAccount,
+            UiHit::AccountManageFieldName,
+            UiHit::AccountManageFieldSignature,
+            UiHit::SettingsAccountColor(3),
+            UiHit::SettingsCrypto(CryptoChoice::Pgp),
+            UiHit::AccountManageFieldCrypto,
+            UiHit::AccountManageFieldCardDav,
+            UiHit::SettingsRemoveAccount,
+            UiHit::AccountManageSave,
+        ] {
+            assert!(account_hits.contains(&hit), "{hit:?} not offered");
+        }
+        settings.form.color = Some(3);
+        assert!(settings.form.is_dirty());
+        assert_eq!(
+            settings.form.crypto_value().as_deref(),
+            Some("smime:ABC123")
+        );
+        settings.form.confirm_remove = true;
+        renderer.render(
+            &mut canvas,
+            &mut text,
+            &input,
+            &mut search,
+            &mut quick_reply,
+            &mut compose,
+            &mut account_modal,
+            &move_modal,
+            &mut folder_modal,
+            &mut event_modal,
+            &mut contact_modal,
+            &mut settings,
+            &settings_view,
+            1.0,
+        );
+        assert_eq!(
+            renderer.hit_test(600.0, 370.0).map(|h| matches!(
+                h,
+                UiHit::ModalBackdrop | UiHit::SettingsRemoveConfirm | UiHit::SettingsRemoveCancel
+            )),
+            Some(true)
+        );
+        assert!(renderer
+            .hits
+            .iter()
+            .any(|(_, h)| *h == UiHit::SettingsRemoveConfirm));
     }
 
     #[test]

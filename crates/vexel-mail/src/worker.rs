@@ -113,6 +113,8 @@ pub enum WorkerCmd {
     SaveAccountSettings {
         account_id: String,
         name: String,
+        sender_name: Option<String>,
+        color: Option<String>,
         signature: Option<String>,
         reply_to: Option<String>,
         signature_html_file: Option<String>,
@@ -1535,6 +1537,8 @@ fn run_worker_loop(
             WorkerCmd::SaveAccountSettings {
                 account_id,
                 name,
+                sender_name,
+                color,
                 signature,
                 reply_to,
                 signature_html_file,
@@ -1553,6 +1557,8 @@ fn run_worker_loop(
                     if !name.trim().is_empty() {
                         acc.name = name.trim().to_string();
                     }
+                    acc.sender_name = sender_name.filter(|s| !s.trim().is_empty());
+                    acc.color = color;
                     acc.signature = signature.filter(|s| !s.trim().is_empty());
                     acc.reply_to = reply_to.filter(|s| !s.trim().is_empty());
                     acc.signature_html_file = signature_html_file;
