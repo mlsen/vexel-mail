@@ -1059,6 +1059,71 @@ impl MailApp {
         };
     }
 
+    /// Puts a suggested address in place of the recipient being typed, ready for the next one.
+    fn pick_autocomplete(&mut self, ft: FocusTarget, email: &str) {
+        let input = match ft {
+            FocusTarget::ComposeCc => &mut self.compose.cc,
+            FocusTarget::ComposeBcc => &mut self.compose.bcc,
+            _ => &mut self.compose.to,
+        };
+        let existing = input.text().to_string();
+        let next_val = match existing.rfind([',', ';']) {
+            Some(pos) => format!("{}, {email}, ", existing[..pos].trim_end()),
+            None => format!("{email}, "),
+        };
+        input.set_text(next_val);
+        self.compose.ac_index = None;
+        self.compose.ac_dismissed = false;
+        self.focus = ft;
+        self.dirty = true;
+    }
+
+    /// ↑/↓ walk the recipient suggestions, Enter/Tab take the highlighted one, Esc hides them.
+    /// Returns whether the key was used.
+    fn handle_autocomplete_key(&mut self, keysym: Keysym, shift: bool) -> bool {
+        let raw = match self.focus {
+            FocusTarget::ComposeTo => self.compose.to.text(),
+            FocusTarget::ComposeCc => self.compose.cc.text(),
+            FocusTarget::ComposeBcc => self.compose.bcc.text(),
+            _ => return false,
+        };
+        if self.compose.ac_dismissed {
+            return false;
+        }
+        let emails: Vec<String> = ui::autocomplete_matches(&self.contacts, raw)
+            .into_iter()
+            .map(|c| c.email.clone())
+            .collect();
+        if emails.is_empty() {
+            self.compose.ac_index = None;
+            return false;
+        }
+        let n = emails.len();
+        let current = self.compose.ac_index.filter(|&i| i < n);
+        match keysym {
+            Keysym::Down => {
+                self.compose.ac_index = Some(current.map_or(0, |i| (i + 1) % n));
+            }
+            Keysym::Up => {
+                self.compose.ac_index = Some(current.map_or(n - 1, |i| (i + n - 1) % n));
+            }
+            Keysym::Return | Keysym::KP_Enter | Keysym::Tab if !shift => {
+                let Some(i) = current else {
+                    return false;
+                };
+                let ft = self.focus;
+                self.pick_autocomplete(ft, &emails[i]);
+            }
+            Keysym::Escape => {
+                self.compose.ac_dismissed = true;
+                self.compose.ac_index = None;
+            }
+            _ => return false,
+        }
+        self.dirty = true;
+        true
+    }
+
     fn request_close_compose(&mut self) {
         let draft = self.compose_to_draft();
         if draft.has_content() && !draft.account_id.is_empty() {
@@ -3151,22 +3216,7 @@ impl MailApp {
                 self.dirty = true;
             }
             UiHit::ComposeAttachPathConfirm => self.confirm_attachment_path(),
-            UiHit::ComposePickAutocomplete(ft, email) => {
-                let input = match ft {
-                    FocusTarget::ComposeCc => &mut self.compose.cc,
-                    FocusTarget::ComposeBcc => &mut self.compose.bcc,
-                    _ => &mut self.compose.to,
-                };
-                let existing = input.text().to_string();
-                let next_val = if let Some(pos) = existing.rfind([',', ';']) {
-                    format!("{}, {email}", existing[..pos].trim_end())
-                } else {
-                    email
-                };
-                input.set_text(next_val);
-                self.focus = ft;
-                self.dirty = true;
-            }
+            UiHit::ComposePickAutocomplete(ft, email) => self.pick_autocomplete(ft, &email),
             UiHit::ComposeFieldBody => {
                 self.focus = FocusTarget::ComposeBody;
                 self.compose_goal_x = None;
@@ -4098,12 +4148,17 @@ impl MailApp {
 
         // Compose modal keyboard handling
         if self.compose.open {
+            if !ctrl && !alt && self.handle_autocomplete_key(keysym, shift) {
+                return;
+            }
             if keysym == Keysym::Escape {
                 self.request_close_compose();
                 return;
             }
             if keysym == Keysym::Tab || keysym == Keysym::ISO_Left_Tab {
                 let backwards = shift || keysym == Keysym::ISO_Left_Tab;
+                self.compose.ac_index = None;
+                self.compose.ac_dismissed = false;
                 self.focus = if backwards {
                     match self.focus {
                         FocusTarget::ComposeTo => FocusTarget::ComposeBody,
@@ -4201,7 +4256,11 @@ impl MailApp {
                     };
                 }
                 TextInputEvent::Cancelled => self.request_close_compose(),
-                TextInputEvent::Changed | TextInputEvent::Moved | TextInputEvent::Ignored => {}
+                TextInputEvent::Changed => {
+                    self.compose.ac_index = None;
+                    self.compose.ac_dismissed = false;
+                }
+                TextInputEvent::Moved | TextInputEvent::Ignored => {}
             }
             self.dirty = true;
             return;

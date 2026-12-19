@@ -839,6 +839,40 @@ pub struct ComposeState {
     /// Sign / encrypt when sending (only offered if the account has OpenPGP/S/MIME).
     pub sign: bool,
     pub encrypt: bool,
+    /// Recipient suggestion picked with ↑/↓ (Enter/Tab takes it).
+    pub ac_index: Option<usize>,
+    /// Esc hid the suggestions; they come back with the next keystroke.
+    pub ac_dismissed: bool,
+}
+
+/// Contacts suggested for the recipient being typed: the text after the last `,`/`;`.
+/// Addresses already in the field are left out; names or addresses where a word starts with
+/// the typed text come first ("ann" → Anna before Hartmann).
+pub fn autocomplete_matches<'a>(contacts: &'a [Contact], raw_text: &str) -> Vec<&'a Contact> {
+    let mut parts = raw_text.rsplit([',', ';']);
+    let token = parts.next().unwrap_or("").trim().to_lowercase();
+    if token.chars().count() < 2 {
+        return Vec::new();
+    }
+    let taken: Vec<String> = parts.map(|p| p.trim().to_lowercase()).collect();
+    let word_starts = |hay: &str| {
+        hay.split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.starts_with(&token))
+    };
+    let mut found: Vec<(bool, &Contact)> = contacts
+        .iter()
+        .filter_map(|c| {
+            let email = c.email.to_lowercase();
+            let name = c.display_name.to_lowercase();
+            let hit = !email.is_empty()
+                && email != token
+                && (name.contains(&token) || email.contains(&token))
+                && !taken.iter().any(|t| t.contains(&email));
+            hit.then(|| (!(word_starts(&name) || word_starts(&email)), c))
+        })
+        .collect();
+    found.sort_by_key(|(later, _)| *later);
+    found.into_iter().take(4).map(|(_, c)| c).collect()
 }
 
 impl ComposeState {
@@ -871,6 +905,8 @@ impl ComposeState {
             sign: false,
             encrypt: false,
             draft_id: None,
+            ac_index: None,
+            ac_dismissed: false,
         }
     }
 
@@ -896,6 +932,8 @@ impl ComposeState {
         self.draft_id = None;
         self.sign = false;
         self.encrypt = false;
+        self.ac_index = None;
+        self.ac_dismissed = false;
         if let Some(sig) = signature.map(str::trim).filter(|s| !s.is_empty()) {
             let expanded = sig.replace("\\n", "\n");
             self.body.insert_str(&format!("\n\n-- \n{expanded}"));
@@ -4614,25 +4652,9 @@ impl MailRenderer {
                 }
                 _ => None,
             };
-            if let Some((ft, raw_text, pop_y)) = ac_target {
-                let token = raw_text
-                    .rsplit([',', ';'])
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_lowercase();
-                if token.len() >= 2 {
-                    let matches: Vec<&Contact> = input
-                        .contacts
-                        .iter()
-                        .filter(|c| {
-                            !c.email.is_empty()
-                                && (c.display_name.to_lowercase().contains(&token)
-                                    || c.email.to_lowercase().contains(&token))
-                                && c.email.to_lowercase() != token
-                        })
-                        .take(4)
-                        .collect();
+            if let Some((ft, raw_text, pop_y)) = ac_target.filter(|_| !compose.ac_dismissed) {
+                {
+                    let matches = autocomplete_matches(input.contacts, raw_text);
                     if !matches.is_empty() {
                         let row_h = 24.0 * s;
                         let pop_h = (matches.len() as f32) * row_h + 6.0 * s;
@@ -4660,7 +4682,8 @@ impl MailRenderer {
                                 field_w - 6.0 * s,
                                 row_h,
                             );
-                            if r.contains(mx, my) {
+                            let lit = r.contains(mx, my) || compose.ac_index == Some(idx);
+                            if lit {
                                 canvas.fill_rounded_rect(
                                     r.x,
                                     r.y,
@@ -4681,7 +4704,7 @@ impl MailRenderer {
                                 TextStyle {
                                     font_family: ui_font,
                                     size: 11.2 * s,
-                                    color: if r.contains(mx, my) { c_accent } else { c_text },
+                                    color: if lit { c_accent } else { c_text },
                                     ..TextStyle::default()
                                 },
                             );
@@ -6157,6 +6180,39 @@ fn draw_rich_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contact(name: &str, email: &str) -> Contact {
+        Contact {
+            id: email.into(),
+            account_id: String::new(),
+            remote_id: String::new(),
+            display_name: name.into(),
+            email: email.into(),
+            phone: String::new(),
+            company: String::new(),
+            job_title: String::new(),
+            notes: String::new(),
+            source: vexel_mail_core::model::ContactSource::Local,
+        }
+    }
+
+    #[test]
+    fn autocomplete_prefers_word_starts_and_skips_taken_addresses() {
+        let contacts = vec![
+            contact("Lukas Hartmann", "lukas@mailbox.org"),
+            contact("Anna Weber", "a.weber@acme-corp.de"),
+        ];
+        let names = |raw: &str| -> Vec<String> {
+            autocomplete_matches(&contacts, raw)
+                .iter()
+                .map(|c| c.display_name.clone())
+                .collect()
+        };
+        assert_eq!(names("ann"), ["Anna Weber", "Lukas Hartmann"]);
+        assert_eq!(names("lukas@mailbox.org, ann"), ["Anna Weber"]);
+        assert!(names("a").is_empty());
+        assert!(names("lukas@mailbox.org").is_empty());
+    }
 
     #[test]
     fn compose_body_survives_empty_selection_then_backspace() {
