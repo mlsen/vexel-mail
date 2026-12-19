@@ -1223,6 +1223,60 @@ impl GraphBackend {
         info!(account = %self.cfg.id, contacts = count, "synced Graph contacts");
         Ok(count)
     }
+
+    /// Creates or updates a contact in Microsoft 365 (`/me/contacts`).
+    pub fn upsert_contact(&self, store: &MailStore, ct: &Contact) -> Result<Contact> {
+        let emails = if ct.email.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![json!({
+                "address": ct.email.trim(),
+                "name": ct.display_name.trim(),
+            })]
+        };
+        let payload = json!({
+            "displayName": ct.display_name.trim(),
+            "givenName": ct.display_name.trim(),
+            "emailAddresses": emails,
+            "mobilePhone": ct.phone.trim(),
+            "companyName": ct.company.trim(),
+            "jobTitle": ct.job_title.trim(),
+            "personalNotes": ct.notes.trim(),
+        });
+        let saved = if ct.source == ContactSource::Graph && !ct.remote_id.is_empty() {
+            let url = format!("{GRAPH_BASE}/me/contacts/{}", ct.remote_id);
+            graph_patch_json(&url, &self.access_token, &payload)?;
+            ct.clone()
+        } else {
+            let url = format!("{GRAPH_BASE}/me/contacts");
+            let created: GraphContactItem =
+                graph_post_json_returning(&url, &self.access_token, &payload)?;
+            Contact {
+                id: graph_contact_id(&self.cfg.id, &created.id),
+                account_id: self.cfg.id.clone(),
+                remote_id: created.id,
+                source: ContactSource::Graph,
+                ..ct.clone()
+            }
+        };
+        store.upsert_contact(&saved)?;
+        Ok(saved)
+    }
+
+    /// Deletes a contact in Microsoft 365 (`DELETE /me/contacts/{remote_id}`).
+    pub fn delete_contact(
+        &self,
+        store: &MailStore,
+        contact_id: &str,
+        remote_id: &str,
+    ) -> Result<()> {
+        if !remote_id.is_empty() {
+            let url = format!("{GRAPH_BASE}/me/contacts/{remote_id}");
+            graph_request("DELETE", &url, &self.access_token, None, false)?;
+        }
+        store.delete_contact(contact_id)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]

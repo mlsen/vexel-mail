@@ -1639,21 +1639,75 @@ fn run_worker_loop(
             }
 
             WorkerCmd::SaveContact(ct) => {
-                if let Err(err) = store.upsert_contact(&ct) {
-                    emit(WorkerEvent::Error(tf(
-                        "mail.worker.contact.error",
-                        &[("err", &err.to_string())],
-                    )));
-                } else {
-                    emit(WorkerEvent::StoreChanged);
-                    emit(WorkerEvent::Info(tf(
-                        "mail.worker.contact.saved",
-                        &[("name", &ct.display_name)],
-                    )));
+                let mut saved_remote = false;
+                if let Some(acc) = accounts.iter().find(|a| a.id == ct.account_id).cloned() {
+                    if acc.protocol == ProtocolKind::Exchange365 {
+                        match GraphBackend::from_config(&acc, &secrets)
+                            .and_then(|gb| gb.upsert_contact(&store, &ct))
+                        {
+                            Ok(_) => saved_remote = true,
+                            Err(err) => {
+                                warn!(account = %acc.id, error = %err, "Graph upsert_contact failed, saving locally")
+                            }
+                        }
+                    } else if let Some(url) =
+                        acc.carddav_url.as_deref().filter(|u| !u.trim().is_empty())
+                    {
+                        match DavClient::from_config(&acc, &secrets)
+                            .and_then(|dav| dav.upsert_contact(url.trim(), &ct))
+                        {
+                            Ok(remote_ct) => {
+                                if remote_ct.id != ct.id {
+                                    let _ = store.delete_contact(&ct.id);
+                                }
+                                let _ = store.upsert_contact(&remote_ct);
+                                saved_remote = true;
+                            }
+                            Err(err) => {
+                                warn!(account = %acc.id, error = %err, "CardDAV upsert_contact failed, saving locally")
+                            }
+                        }
+                    }
                 }
+                if !saved_remote {
+                    if let Err(err) = store.upsert_contact(&ct) {
+                        emit(WorkerEvent::Error(tf(
+                            "mail.worker.contact.error",
+                            &[("err", &err.to_string())],
+                        )));
+                        continue;
+                    }
+                }
+                emit(WorkerEvent::StoreChanged);
+                emit(WorkerEvent::Info(tf(
+                    "mail.worker.contact.saved",
+                    &[("name", &ct.display_name)],
+                )));
             }
 
             WorkerCmd::DeleteContact(id) => {
+                let existing = store
+                    .list_contacts("")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|c| c.id == id);
+                if let Some(ct) = existing {
+                    if let Some(acc) = accounts.iter().find(|a| a.id == ct.account_id).cloned() {
+                        if acc.protocol == ProtocolKind::Exchange365 && !ct.remote_id.is_empty() {
+                            if let Ok(gb) = GraphBackend::from_config(&acc, &secrets) {
+                                let _ = gb.delete_contact(&store, &ct.id, &ct.remote_id);
+                            }
+                        } else if let Some(url) =
+                            acc.carddav_url.as_deref().filter(|u| !u.trim().is_empty())
+                        {
+                            if !ct.remote_id.is_empty() {
+                                if let Ok(dav) = DavClient::from_config(&acc, &secrets) {
+                                    let _ = dav.delete_contact(url.trim(), &ct.remote_id);
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Err(err) = store.delete_contact(&id) {
                     emit(WorkerEvent::Error(tf(
                         "mail.worker.contact.delete_failed",

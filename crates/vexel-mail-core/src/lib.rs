@@ -17,7 +17,7 @@ pub mod store;
 
 pub use backend::{seed_demo_data_if_empty, SyncSummary};
 pub use config::{guess_imap_smtp_hosts, AccountConfig, AppConfig, MailRule, TlsMode};
-pub use dav::DavClient;
+pub use dav::{contact_to_vcard, contacts_to_vcards, parse_vcards, DavClient};
 pub use error::{CoreError, Result};
 pub use graph_auth::{
     delete_token_bundle, ensure_valid_access_token, load_token_bundle, login_pkce_loopback,

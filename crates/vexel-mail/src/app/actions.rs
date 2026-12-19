@@ -1668,27 +1668,145 @@ impl MailApp {
             self.dirty = true;
             return;
         }
-        let account_id = self
-            .accounts
-            .first()
-            .map(|a| a.id.clone())
+        let base = self.contact_modal.editing.take();
+        let account_id = base
+            .as_ref()
+            .map(|c| c.account_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.accounts.first().map(|a| a.id.clone()))
             .unwrap_or_else(|| "local".into());
         let display_name = if name.is_empty() { email.clone() } else { name };
         let ct = Contact {
-            id: format!("local-ct-{}", uuid::Uuid::new_v4()),
+            id: base
+                .as_ref()
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| format!("local-ct-{}", uuid::Uuid::new_v4())),
             account_id,
-            remote_id: String::new(),
+            remote_id: base
+                .as_ref()
+                .map(|c| c.remote_id.clone())
+                .unwrap_or_default(),
             display_name,
             email,
             phone: self.contact_modal.phone.text().trim().to_string(),
             company: self.contact_modal.company.text().trim().to_string(),
             job_title: self.contact_modal.job_title.text().trim().to_string(),
             notes: self.contact_modal.notes.text().trim().to_string(),
-            source: ContactSource::Local,
+            source: base
+                .as_ref()
+                .map(|c| c.source)
+                .unwrap_or(ContactSource::Local),
         };
         self.contact_modal.open = false;
         self.focus = FocusTarget::None;
         self.worker.send(WorkerCmd::SaveContact(ct));
+    }
+
+    pub(super) fn pick_vcard_import(&mut self) {
+        if self.vcard_picker.is_some() {
+            return;
+        }
+        let title = t("mail.views.contacts.import_vcard");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_native_file_picker(&title, false));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        self.vcard_picker = Some(rx);
+    }
+
+    pub(crate) fn poll_vcard_picker(&mut self) {
+        let Some(rx) = self.vcard_picker.as_ref() else {
+            return;
+        };
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.vcard_picker = None;
+                return;
+            }
+        };
+        self.vcard_picker = None;
+        let PickerResult::Picked(paths) = res else {
+            return;
+        };
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let parsed = vexel_mail_core::parse_vcards(&raw);
+        let account_id = self
+            .accounts
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| "local".into());
+        let mut imported = 0usize;
+        for vc in parsed {
+            let email = vc.emails.into_iter().next().unwrap_or_default();
+            if vc.full_name.trim().is_empty() && email.trim().is_empty() {
+                continue;
+            }
+            let ct = Contact {
+                id: format!("local-ct-{}", uuid::Uuid::new_v4()),
+                account_id: account_id.clone(),
+                remote_id: String::new(),
+                display_name: if vc.full_name.trim().is_empty() {
+                    email.clone()
+                } else {
+                    vc.full_name
+                },
+                email,
+                phone: vc.phones.into_iter().next().unwrap_or_default(),
+                company: vc.org,
+                job_title: vc.title,
+                notes: vc.note,
+                source: ContactSource::Local,
+            };
+            if self.store.upsert_contact(&ct).is_ok() {
+                imported += 1;
+            }
+        }
+        if imported > 0 {
+            self.reload_from_store();
+            self.set_status(tf(
+                "mail.app.status.vcard_imported",
+                &[("count", &imported.to_string())],
+            ));
+        } else {
+            self.set_status(t("mail.app.status.vcard_empty"));
+        }
+    }
+
+    pub(super) fn export_vcards(&mut self) {
+        if self.contacts.is_empty() {
+            self.set_status(t("mail.app.status.vcard_empty"));
+            return;
+        }
+        let content = vexel_mail_core::contacts_to_vcards(&self.contacts);
+        let dir = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let mut target = dir.join("vexel-contacts.vcf");
+        if target.exists() {
+            let stamp = Local::now().format("%Y%m%d-%H%M%S");
+            target = dir.join(format!("vexel-contacts-{stamp}.vcf"));
+        }
+        if std::fs::write(&target, content).is_ok() {
+            self.set_status(tf(
+                "mail.app.status.vcard_exported",
+                &[
+                    ("count", &self.contacts.len().to_string()),
+                    ("path", &target.display().to_string()),
+                ],
+            ));
+        }
     }
 
     /// The mails an action applies to: the multi-selection (in list order), else the open one.
@@ -2959,11 +3077,20 @@ impl MailApp {
                 self.dirty = true;
             }
             UiHit::ComposeToContact(email) => self.open_compose_to_email(&email),
+            UiHit::EditContact(id) => {
+                if let Some(ct) = self.contacts.iter().find(|c| c.id == id).cloned() {
+                    self.contact_modal.open_edit(&ct);
+                    self.focus = FocusTarget::ContactName;
+                    self.dirty = true;
+                }
+            }
             UiHit::DeleteContact(id) => {
                 if self.confirm_destructive(UiHit::DeleteContact(id.clone())) {
                     self.worker.send(WorkerCmd::DeleteContact(id));
                 }
             }
+            UiHit::ImportVCard => self.pick_vcard_import(),
+            UiHit::ExportVCard => self.export_vcards(),
             UiHit::NewContactClose => {
                 self.contact_modal.open = false;
                 self.focus = FocusTarget::None;

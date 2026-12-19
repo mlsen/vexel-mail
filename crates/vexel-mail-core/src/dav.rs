@@ -425,6 +425,147 @@ impl DavClient {
             ))),
         }
     }
+
+    /// Creates or updates a contact via CardDAV (`PUT <uid>.vcf`).
+    pub fn upsert_contact(&self, url: &str, ct: &Contact) -> Result<Contact> {
+        let (target, uid, href) = if !ct.remote_id.is_empty() && ct.remote_id.contains('/') {
+            let target = resolve(url, &ct.remote_id)?;
+            let uid = ct
+                .remote_id
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.strip_suffix(".vcf"))
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("{}@vexel-mail", uuid::Uuid::new_v4()));
+            (target, uid, ct.remote_id.clone())
+        } else {
+            let book = self
+                .find_collections(url, Collection::AddressBook)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    CoreError::Backend(tf("mail.core.dav.no_address_book", &[("url", url)]))
+                })?;
+            let uid = format!("{}@vexel-mail", uuid::Uuid::new_v4());
+            let target = resolve(
+                &format!("{}/", book.trim_end_matches('/')),
+                &format!("{uid}.vcf"),
+            )?;
+            let href = url::Url::parse(&target)
+                .map(|u| u.path().to_string())
+                .unwrap_or_else(|_| target.clone());
+            (target, uid, href)
+        };
+        let vcard = contact_to_vcard(ct, &uid);
+        let resp = https_agent()?
+            .request("PUT", &target)
+            .set("Authorization", &self.auth)
+            .set("Content-Type", "text/vcard; charset=utf-8")
+            .send_string(&vcard);
+        match resp {
+            Ok(_) => {}
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(CoreError::Backend(format!("CardDAV PUT: HTTP {code}")))
+            }
+            Err(err) => {
+                return Err(CoreError::Backend(tf(
+                    "mail.core.dav.network_error",
+                    &[("err", &err.to_string())],
+                )))
+            }
+        }
+        Ok(Contact {
+            id: if ct.source == ContactSource::CardDav && !ct.id.is_empty() {
+                ct.id.clone()
+            } else {
+                format!("carddav-{}-{:016x}", self.account_id, fnv(&href))
+            },
+            account_id: self.account_id.clone(),
+            remote_id: href,
+            source: ContactSource::CardDav,
+            ..ct.clone()
+        })
+    }
+
+    /// Deletes a CardDAV contact resource (HTTP DELETE).
+    pub fn delete_contact(&self, base_url: &str, remote_id: &str) -> Result<()> {
+        if remote_id.is_empty() || !remote_id.contains('/') {
+            return Ok(());
+        }
+        let target = resolve(base_url, remote_id)?;
+        let resp = https_agent()?
+            .request("DELETE", &target)
+            .set("Authorization", &self.auth)
+            .call();
+        match resp {
+            Ok(_) | Err(ureq::Error::Status(404 | 410, _)) => Ok(()),
+            Err(ureq::Error::Status(code, _)) => {
+                Err(CoreError::Backend(format!("CardDAV DELETE: HTTP {code}")))
+            }
+            Err(err) => Err(CoreError::Backend(tf(
+                "mail.core.dav.network_error",
+                &[("err", &err.to_string())],
+            ))),
+        }
+    }
+}
+
+/// Serializes one `Contact` to vCard 3.0.
+pub fn contact_to_vcard(ct: &Contact, uid: &str) -> String {
+    let esc = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace(';', "\\;")
+            .replace(',', "\\,")
+            .replace('\n', "\\n")
+    };
+    let mut out = String::from("BEGIN:VCARD\r\nVERSION:3.0\r\n");
+    out.push_str(&format!("UID:{uid}\r\n"));
+    let fn_val = if ct.display_name.trim().is_empty() {
+        ct.email.trim()
+    } else {
+        ct.display_name.trim()
+    };
+    out.push_str(&format!("FN:{}\r\n", esc(fn_val)));
+    let mut parts = fn_val.split_whitespace();
+    let first = parts.next().unwrap_or("");
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        out.push_str(&format!("N:{};;;;\r\n", esc(first)));
+    } else {
+        out.push_str(&format!("N:{};{};;;\r\n", esc(&rest.join(" ")), esc(first)));
+    }
+    if !ct.email.trim().is_empty() {
+        out.push_str(&format!("EMAIL;TYPE=INTERNET:{}\r\n", ct.email.trim()));
+    }
+    if !ct.phone.trim().is_empty() {
+        out.push_str(&format!("TEL;TYPE=CELL:{}\r\n", ct.phone.trim()));
+    }
+    if !ct.company.trim().is_empty() {
+        out.push_str(&format!("ORG:{}\r\n", esc(ct.company.trim())));
+    }
+    if !ct.job_title.trim().is_empty() {
+        out.push_str(&format!("TITLE:{}\r\n", esc(ct.job_title.trim())));
+    }
+    if !ct.notes.trim().is_empty() {
+        out.push_str(&format!("NOTE:{}\r\n", esc(ct.notes.trim())));
+    }
+    out.push_str("END:VCARD\r\n");
+    out
+}
+
+/// Serializes a list of contacts into a multi-card `.vcf` string.
+pub fn contacts_to_vcards(contacts: &[Contact]) -> String {
+    let mut out = String::new();
+    for ct in contacts {
+        let uid = if !ct.id.is_empty() {
+            ct.id.as_str()
+        } else {
+            ct.email.as_str()
+        };
+        out.push_str(&contact_to_vcard(ct, uid));
+    }
+    out
 }
 
 /// iCalendar object for a new event (times in UTC, attendees invited by the server if it
@@ -735,5 +876,29 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
         assert!(ics.contains("ATTENDEE;"));
         let back = parse_ics_events(&ics);
         assert_eq!(back[0].summary, "Review; Q1, final");
+    }
+
+    #[test]
+    fn vcard_export_round_trips_through_parser() {
+        let ct = Contact {
+            id: "c1".into(),
+            account_id: "a".into(),
+            remote_id: String::new(),
+            display_name: "Anna Weber".into(),
+            email: "anna@acme.de".into(),
+            phone: "+49 30 555".into(),
+            company: "ACME; GmbH".into(),
+            job_title: "Architect".into(),
+            notes: "Zeile 1\nZeile 2".into(),
+            source: ContactSource::Local,
+        };
+        let vcf = contacts_to_vcards(&[ct]);
+        let parsed = parse_vcards(&vcf);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].full_name, "Anna Weber");
+        assert_eq!(parsed[0].emails, vec!["anna@acme.de"]);
+        assert_eq!(parsed[0].phones, vec!["+49 30 555"]);
+        assert_eq!(parsed[0].title, "Architect");
+        assert_eq!(parsed[0].note, "Zeile 1\nZeile 2");
     }
 }

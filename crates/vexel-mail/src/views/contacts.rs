@@ -10,6 +10,8 @@ use super::{source_badge, ContactFilter, ViewPalette};
 
 pub struct NewContactModalState {
     pub open: bool,
+    /// When `Some`, saving updates this contact (preserving id, account_id, remote_id, source).
+    pub editing: Option<Contact>,
     pub display_name: TextInput,
     pub email: TextInput,
     pub phone: TextInput,
@@ -35,6 +37,7 @@ impl NewContactModalState {
         notes.focused = false;
         Self {
             open: false,
+            editing: None,
             display_name,
             email,
             phone,
@@ -46,12 +49,25 @@ impl NewContactModalState {
     }
 
     pub fn open_fresh(&mut self) {
+        self.editing = None;
         self.display_name.clear();
         self.email.clear();
         self.phone.clear();
         self.company.clear();
         self.job_title.clear();
         self.notes.clear();
+        self.error_msg = None;
+        self.open = true;
+    }
+
+    pub fn open_edit(&mut self, ct: &Contact) {
+        self.editing = Some(ct.clone());
+        self.display_name.set_text(&ct.display_name);
+        self.email.set_text(&ct.email);
+        self.phone.set_text(&ct.phone);
+        self.company.set_text(&ct.company);
+        self.job_title.set_text(&ct.job_title);
+        self.notes.set_text(&ct.notes);
         self.error_msg = None;
         self.open = true;
     }
@@ -174,6 +190,46 @@ pub fn render_contacts_view(
         );
         hits.push((rect, UiHit::SetContactFilter(flt)));
         sy += row_h + 2.0 * s;
+    }
+
+    // vCard Import / Export buttons at the bottom of the contacts sidebar
+    let vc_h = (26.0 * s).round();
+    let exp_y = body_y + body_h - pad - vc_h;
+    let imp_y = exp_y - 6.0 * s - vc_h;
+    if imp_y > sy + 12.0 * s {
+        let imp_r = UiRect::new(pad, imp_y, sw, vc_h);
+        draw_subtle_button(
+            canvas,
+            text,
+            imp_r,
+            &t("mail.views.contacts.import_vcard"),
+            imp_r.contains(mx, my),
+            pal.bg,
+            pal.hover,
+            pal.border_soft,
+            pal.text_sec,
+            pal.ui_font,
+            11.0 * s,
+            s,
+        );
+        hits.push((imp_r, UiHit::ImportVCard));
+
+        let exp_r = UiRect::new(pad, exp_y, sw, vc_h);
+        draw_subtle_button(
+            canvas,
+            text,
+            exp_r,
+            &t("mail.views.contacts.export_vcard"),
+            exp_r.contains(mx, my),
+            pal.bg,
+            pal.hover,
+            pal.border_soft,
+            pal.text_sec,
+            pal.ui_font,
+            11.0 * s,
+            s,
+        );
+        hits.push((exp_r, UiHit::ExportVCard));
     }
 
     // Filtered list
@@ -451,12 +507,34 @@ pub fn render_contacts_view(
         );
         hits.push((write_r, UiHit::ComposeToContact(ct.email.clone())));
 
-        let del_r = if write_r.x + write_r.w + 8.0 * s + 84.0 * s > detail_x + detail_w - dpad {
-            // No room beside "E-Mail schreiben": next row instead of past the panel edge.
+        let edit_w = 88.0 * s;
+        let edit_r = if write_r.x + write_r.w + 8.0 * s + edit_w > detail_x + detail_w - dpad {
+            dy += 28.0 * s + 8.0 * s;
+            UiRect::new(detail_x + dpad, dy, edit_w, 28.0 * s)
+        } else {
+            UiRect::new(write_r.x + write_r.w + 8.0 * s, dy, edit_w, 28.0 * s)
+        };
+        draw_subtle_button(
+            canvas,
+            text,
+            edit_r,
+            &t("mail.views.contacts.edit"),
+            edit_r.contains(mx, my),
+            pal.surface,
+            pal.hover,
+            pal.border_soft,
+            pal.text,
+            pal.ui_font,
+            11.4 * s,
+            s,
+        );
+        hits.push((edit_r, UiHit::EditContact(ct.id.clone())));
+
+        let del_r = if edit_r.x + edit_r.w + 8.0 * s + 84.0 * s > detail_x + detail_w - dpad {
             dy += 28.0 * s + 8.0 * s;
             UiRect::new(detail_x + dpad, dy, 84.0 * s, 28.0 * s)
         } else {
-            UiRect::new(write_r.x + write_r.w + 8.0 * s, dy, 84.0 * s, 28.0 * s)
+            UiRect::new(edit_r.x + edit_r.w + 8.0 * s, dy, 84.0 * s, 28.0 * s)
         };
         let del_hit = UiHit::DeleteContact(ct.id.clone());
         let armed = armed_delete == Some(&del_hit);
@@ -610,7 +688,11 @@ pub fn render_new_contact_modal(
     );
     text.draw_text(
         canvas,
-        &t("mail.views.contact_form.title"),
+        &if modal.editing.is_some() {
+            t("mail.views.contact_form.edit_title")
+        } else {
+            t("mail.views.contact_form.title")
+        },
         (mx0 + 14.0 * s) as i32,
         my0 as i32,
         (mw - 50.0 * s) as i32,

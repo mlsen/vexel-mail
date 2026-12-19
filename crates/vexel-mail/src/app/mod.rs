@@ -130,6 +130,8 @@ pub(crate) struct MailApp {
     pub(crate) account_colors: HashMap<String, usize>,
     /// File picker for the HTML signature (Einstellungen › Konten), runs on its own thread.
     pub(crate) sig_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
+    /// File picker for importing a `.vcf` vCard file in Contacts.
+    pub(crate) vcard_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
     /// "Konto hinzufügen": provider lookup of the address, runs on its own thread.
     pub(crate) discover_rx: Option<std::sync::mpsc::Receiver<vexel_mail_core::discover::Discovery>>,
     pub(crate) account_unread: HashMap<String, usize>,

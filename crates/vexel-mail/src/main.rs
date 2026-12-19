@@ -184,6 +184,7 @@ fn main() {
         account_configs: Vec::new(),
         account_colors: HashMap::new(),
         sig_picker: None,
+        vcard_picker: None,
         discover_rx: None,
         account_unread: HashMap::new(),
         folders: Vec::new(),
@@ -332,6 +333,7 @@ fn main() {
         app.autosave_compose();
         app.poll_attachment_picker();
         app.poll_sig_picker();
+        app.poll_vcard_picker();
         app.poll_discovery();
         app.poll_save_job();
         app.poll_print_job();

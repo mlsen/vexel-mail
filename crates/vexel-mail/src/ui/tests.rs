@@ -1332,4 +1332,33 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
         .hits
         .iter()
         .any(|(_, h)| *h == UiHit::EventCycleRecurrence));
+    event_modal.open = false;
+
+    // Contacts Edit + vCard Import/Export hit targets
+    input.mode = AppMode::Contacts;
+    input.selected_contact_id = contacts.first().map(|c| c.id.as_str());
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input,
+        &mut search,
+        &mut quick_reply,
+        &mut reader_find,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut source_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| matches!(h, UiHit::EditContact(_))));
+    assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::ImportVCard));
+    assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::ExportVCard));
 }
