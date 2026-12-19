@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use vexel_mail_core::i18n::{t, tf, tn};
 use vexel_mail_core::{Account, AccountConfig, ProtocolKind};
 use vexel_protocol::Theme;
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect};
@@ -183,21 +184,19 @@ pub enum SettingsPage {
 impl SettingsPage {
     const ALL: [SettingsPage; 3] = [Self::General, Self::Accounts, Self::Shortcuts];
 
-    fn title(self) -> &'static str {
+    fn title(self) -> String {
         match self {
-            Self::General => "Allgemein",
-            Self::Accounts => "Konten",
-            Self::Shortcuts => "Tastenkürzel",
+            Self::General => t("mail.settings.page.general"),
+            Self::Accounts => t("mail.settings.page.accounts"),
+            Self::Shortcuts => t("mail.settings.page.shortcuts"),
         }
     }
 
-    fn subtitle(self) -> &'static str {
+    fn subtitle(self) -> String {
         match self {
-            Self::General => {
-                "Darstellung, Verfassen, Kalender und Abruf. Änderungen gelten sofort."
-            }
-            Self::Accounts => "E-Mail, Kalender und Kontakte deiner Konten.",
-            Self::Shortcuts => "Einzelne Buchstaben wirken nur, wenn kein Textfeld aktiv ist.",
+            Self::General => t("mail.settings.page.general_desc"),
+            Self::Accounts => t("mail.settings.page.accounts_desc"),
+            Self::Shortcuts => t("mail.settings.page.shortcuts_desc"),
         }
     }
 }
@@ -260,9 +259,12 @@ impl SettingsState {
         self.page = page;
         self.scroll = 0.0;
         self.previews.clear();
-        if let Some(t) = desktop_theme {
-            self.previews
-                .push(ThemePreview::of(t, None, "Desktop".to_string()));
+        if let Some(theme) = desktop_theme {
+            self.previews.push(ThemePreview::of(
+                theme,
+                None,
+                t("mail.settings.general.theme_desktop"),
+            ));
         }
         for &id in BUILTIN_THEME_IDS {
             if let Some(t) = load_builtin_theme(id) {
@@ -315,46 +317,61 @@ impl Flow {
     }
 }
 
-const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
-    (
-        "ALLGEMEIN",
-        &[
-            ("Strg+,", "Einstellungen"),
-            ("?", "Diese Übersicht"),
-            ("Alt+1 / 2 / 3", "Mail, Kalender, Kontakte"),
-            ("/  ·  Strg+F", "Suchen"),
-            ("F5", "Abrufen"),
-            ("c", "Neue Mail"),
-            ("Strg+Q", "Beenden"),
-        ],
-    ),
-    (
-        "MAIL",
-        &[
-            ("j / k  ·  ↓ / ↑", "Nächste / vorherige Mail"),
-            ("Umschalt+j / k", "Auswahl erweitern"),
-            ("r", "Antworten"),
-            ("a", "Allen antworten"),
-            ("f", "Weiterleiten"),
-            ("e", "Archivieren"),
-            ("m", "Verschieben"),
-            ("d  ·  Entf", "Löschen"),
-            ("s", "Markieren"),
-            ("u", "Gelesen / ungelesen"),
-            ("!", "Spam"),
-            ("Strg+A", "Alle auswählen"),
-            ("Strg+Z", "Rückgängig"),
-            ("Strg+P", "Drucken"),
-        ],
-    ),
-    (
-        "VERFASSEN",
-        &[
-            ("Strg+Enter", "Senden"),
-            ("Esc", "Schließen, Entwurf wird gespeichert"),
-        ],
-    ),
-];
+/// The shortcut list: sections of (keys, what they do). Key names follow the language
+/// (Strg / Ctrl); single letters stay as they are.
+fn shortcuts() -> Vec<(String, Vec<(String, String)>)> {
+    let ctrl = |k: &str| format!("{}+{k}", t("mail.settings.keys.ctrl"));
+    let row = |keys: &str, what: String| (keys.to_string(), what);
+    vec![
+        (
+            t("mail.settings.shortcuts.general"),
+            vec![
+                (ctrl(","), t("mail.settings.shortcuts.settings")),
+                row("?", t("mail.settings.shortcuts.overview")),
+                row("Alt+1 / 2 / 3", t("mail.settings.shortcuts.views")),
+                (
+                    format!("/  ·  {}", ctrl("F")),
+                    t("mail.settings.shortcuts.search"),
+                ),
+                row("F5", t("mail.settings.shortcuts.fetch")),
+                row("c", t("mail.settings.shortcuts.new_mail")),
+                (ctrl("Q"), t("mail.settings.shortcuts.quit")),
+            ],
+        ),
+        (
+            t("mail.settings.shortcuts.mail"),
+            vec![
+                row("j / k  ·  ↓ / ↑", t("mail.settings.shortcuts.next_prev")),
+                (
+                    format!("{}+j / k", t("mail.settings.keys.shift")),
+                    t("mail.settings.shortcuts.extend"),
+                ),
+                row("r", t("mail.settings.shortcuts.reply")),
+                row("a", t("mail.settings.shortcuts.reply_all")),
+                row("f", t("mail.settings.shortcuts.forward")),
+                row("e", t("mail.settings.shortcuts.archive")),
+                row("m", t("mail.settings.shortcuts.move")),
+                (
+                    format!("d  ·  {}", t("mail.settings.keys.delete")),
+                    t("mail.settings.shortcuts.delete"),
+                ),
+                row("s", t("mail.settings.shortcuts.flag")),
+                row("u", t("mail.settings.shortcuts.read_unread")),
+                row("!", t("mail.settings.shortcuts.spam")),
+                (ctrl("A"), t("mail.settings.shortcuts.select_all")),
+                (ctrl("Z"), t("mail.settings.shortcuts.undo")),
+                (ctrl("P"), t("mail.settings.shortcuts.print")),
+            ],
+        ),
+        (
+            t("mail.settings.shortcuts.compose"),
+            vec![
+                (ctrl("Enter"), t("mail.settings.shortcuts.send")),
+                row("Esc", t("mail.settings.shortcuts.close_draft")),
+            ],
+        ),
+    ]
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings(
@@ -398,7 +415,7 @@ pub fn render_settings(
     canvas.fill_rect(cx + nav_w, cy + 1.0, 1.0, ch - 2.0, pal.border_soft);
     text.draw_text(
         canvas,
-        "Einstellungen",
+        &t("mail.settings.title"),
         (cx + 20.0 * s) as i32,
         (cy + 14.0 * s) as i32,
         (nav_w - 30.0 * s) as i32,
@@ -430,7 +447,7 @@ pub fn render_settings(
         }
         text.draw_text(
             canvas,
-            page.title(),
+            &page.title(),
             (r.x + 14.0 * s) as i32,
             r.y as i32,
             (r.w - 20.0 * s) as i32,
@@ -481,7 +498,7 @@ pub fn render_settings(
     let pw = cw - nav_w - 56.0 * s;
     text.draw_text(
         canvas,
-        state.page.title(),
+        &state.page.title(),
         px as i32,
         (cy + 16.0 * s) as i32,
         (pw - 30.0 * s) as i32,
@@ -496,7 +513,7 @@ pub fn render_settings(
     );
     text.draw_text_ellipsized(
         canvas,
-        state.page.subtitle(),
+        &state.page.subtitle(),
         px as i32,
         (cy + 42.0 * s) as i32,
         pw as i32,
@@ -893,14 +910,14 @@ fn general_page(
     view: &SettingsView<'_>,
 ) {
     let s = ctx.s;
-    ctx.section(flow, "DARSTELLUNG", true);
+    ctx.section(flow, &t("mail.settings.general.appearance"), true);
 
     // Colour scheme cards
     if let Some(y) = flow.take(24.0 * s) {
         let st = ctx.style(12.4, ctx.pal.text, false);
         ctx.text.draw_text(
             ctx.canvas,
-            "Farbschema",
+            &t("mail.settings.general.color_scheme"),
             ctx.x as i32,
             y as i32,
             ctx.w as i32,
@@ -998,34 +1015,37 @@ fn general_page(
     }
     ctx.seg_row(
         flow,
-        "Listendichte",
-        "Kompakt zeigt mehr Mails auf einmal",
+        &t("mail.settings.general.density"),
+        &t("mail.settings.general.density_desc"),
         &[
             (
-                "Komfortabel".into(),
+                t("mail.settings.general.comfortable"),
                 SettingsChange::Compact(false),
                 !view.compact,
             ),
             (
-                "Kompakt".into(),
+                t("mail.settings.general.compact"),
                 SettingsChange::Compact(true),
                 view.compact,
             ),
         ],
     );
 
-    ctx.section(flow, "VERFASSEN", false);
-    let mut spell: Vec<(String, SettingsChange, bool)> =
-        [("Deutsch", "de_DE"), ("Englisch", "en_US"), ("Aus", "off")]
-            .iter()
-            .map(|(lbl, id)| {
-                (
-                    lbl.to_string(),
-                    SettingsChange::SpellLang(id.to_string()),
-                    view.spell_lang == *id,
-                )
-            })
-            .collect();
+    ctx.section(flow, &t("mail.settings.general.compose"), false);
+    let mut spell: Vec<(String, SettingsChange, bool)> = [
+        (t("mail.settings.general.spell_german"), "de_DE"),
+        (t("mail.settings.general.spell_english"), "en_US"),
+        (t("mail.settings.general.spell_off"), "off"),
+    ]
+    .into_iter()
+    .map(|(lbl, id)| {
+        (
+            lbl,
+            SettingsChange::SpellLang(id.to_string()),
+            view.spell_lang == id,
+        )
+    })
+    .collect();
     if !spell.iter().any(|(_, _, on)| *on) {
         // A language set in config.toml that has no button of its own.
         spell.insert(
@@ -1039,46 +1059,46 @@ fn general_page(
     }
     ctx.seg_row(
         flow,
-        "Rechtschreibprüfung",
-        "Unterstreicht Tippfehler beim Schreiben",
+        &t("mail.settings.general.spell_check"),
+        &t("mail.settings.general.spell_check_desc"),
         &spell,
     );
 
-    ctx.section(flow, "KALENDER", false);
+    ctx.section(flow, &t("mail.settings.general.calendar"), false);
     let reminders: Vec<(String, SettingsChange, bool)> = [
-        ("Keine", -1i64),
-        ("5 Min.", 5),
-        ("15 Min.", 15),
-        ("30 Min.", 30),
-        ("1 Std.", 60),
+        (t("mail.settings.general.reminder_none"), -1i64),
+        (tn("mail.settings.general.reminder_minutes", 5), 5),
+        (tn("mail.settings.general.reminder_minutes", 15), 15),
+        (tn("mail.settings.general.reminder_minutes", 30), 30),
+        (tn("mail.settings.general.reminder_hours", 1), 60),
     ]
-    .iter()
+    .into_iter()
     .map(|(lbl, m)| {
-        let on = if *m < 0 {
+        let on = if m < 0 {
             view.reminder_minutes < 0
         } else {
-            view.reminder_minutes == *m
+            view.reminder_minutes == m
         };
-        (lbl.to_string(), SettingsChange::ReminderMinutes(*m), on)
+        (lbl, SettingsChange::ReminderMinutes(m), on)
     })
     .collect();
     ctx.seg_row(
         flow,
-        "Erinnerung an Termine",
-        "Exchange-Termine bringen ihre eigene mit",
+        &t("mail.settings.general.reminder"),
+        &t("mail.settings.general.reminder_desc"),
         &reminders,
     );
 
-    ctx.section(flow, "BENACHRICHTIGUNGEN", false);
+    ctx.section(flow, &t("mail.settings.general.notifications"), false);
     ctx.switch_row(
         flow,
-        "Neue Mails melden",
-        "Desktop-Benachrichtigung, wenn neue Mails eingehen",
+        &t("mail.settings.general.notify_new_mail"),
+        &t("mail.settings.general.notify_new_mail_desc"),
         view.notify_new_mail,
         SettingsChange::NotifyNewMail(!view.notify_new_mail),
     );
 
-    ctx.section(flow, "ABRUF", false);
+    ctx.section(flow, &t("mail.settings.general.sync"), false);
     let mut limits = vec![50usize, 200, 500, 1000];
     if !limits.contains(&view.sync_limit) {
         limits.push(view.sync_limit);
@@ -1096,8 +1116,8 @@ fn general_page(
         .collect();
     ctx.seg_row(
         flow,
-        "Mails pro Ordner",
-        "Ältere holt „Ältere Nachrichten laden“",
+        &t("mail.settings.general.sync_limit"),
+        &t("mail.settings.general.sync_limit_desc"),
         &limits,
     );
 }
@@ -1132,7 +1152,7 @@ fn accounts_page(
         })
         .collect();
     chips.push((
-        "+ Konto hinzufügen".to_string(),
+        t("mail.settings.accounts.add"),
         None,
         UiHit::SettingsAddAccount,
         false,
@@ -1238,13 +1258,13 @@ fn accounts_page(
         if let Some(y) = flow.take(40.0 * s) {
             let st = ctx.style(12.0, ctx.pal.text_muted, false);
             let msg = if view.accounts.is_empty() {
-                "Noch kein Konto eingerichtet."
+                t("mail.settings.accounts.none_yet")
             } else {
-                "Wähle ein Konto, um es zu bearbeiten."
+                t("mail.settings.accounts.choose")
             };
             ctx.text.draw_text(
                 ctx.canvas,
-                msg,
+                &msg,
                 ctx.x as i32,
                 (y + 12.0 * s) as i32,
                 ctx.w as i32,
@@ -1257,11 +1277,11 @@ fn accounts_page(
     let focus = view.focus;
     let email = form.email.clone();
 
-    ctx.section(flow, "KONTO & ABSENDER", false);
+    ctx.section(flow, &t("mail.settings.accounts.account_sender"), false);
     ctx.input_row(
         flow,
-        "Kontoname",
-        "In der Seitenleiste und in Listen",
+        &t("mail.settings.accounts.name"),
+        &t("mail.settings.accounts.name_desc"),
         &mut form.name,
         FocusTarget::AccountManageName,
         focus,
@@ -1269,8 +1289,8 @@ fn accounts_page(
     );
     ctx.input_row(
         flow,
-        "Absendername",
-        "So sehen Empfänger dich",
+        &t("mail.settings.accounts.sender"),
+        &t("mail.settings.accounts.sender_desc"),
         &mut form.sender,
         FocusTarget::AccountManageSender,
         focus,
@@ -1278,8 +1298,8 @@ fn accounts_page(
     );
     ctx.input_row(
         flow,
-        "Antworten gehen an",
-        "Optional, sonst die Kontoadresse",
+        &t("mail.settings.accounts.reply_to"),
+        &t("mail.settings.accounts.reply_to_desc"),
         &mut form.reply_to,
         FocusTarget::AccountManageReplyTo,
         focus,
@@ -1289,7 +1309,13 @@ fn accounts_page(
     let sw = 22.0 * s;
     let sw_gap = 9.0 * s;
     let reserve = 5.0 * sw + 4.0 * sw_gap + 4.0 * s;
-    if let Some(y) = ctx.row(flow, "Farbe", "Punkt vor Konto und Mails", true, reserve) {
+    if let Some(y) = ctx.row(
+        flow,
+        &t("mail.settings.accounts.color"),
+        &t("mail.settings.accounts.color_desc"),
+        true,
+        reserve,
+    ) {
         // Unset: the colour the account has by its position.
         let current = form.color.or_else(|| {
             let id = form.account_id.as_deref()?;
@@ -1325,7 +1351,7 @@ fn accounts_page(
         }
     }
 
-    ctx.section(flow, "SIGNATUR", false);
+    ctx.section(flow, &t("mail.settings.accounts.signature"), false);
     let area_h = 108.0 * s;
     if let Some(y) = flow.take(area_h + 10.0 * s) {
         form.signature.focused = focus == FocusTarget::AccountManageSignature;
@@ -1339,7 +1365,7 @@ fn accounts_page(
             ctx.pal.titlebar,
             ctx.pal.border_soft,
             ctx.pal.accent,
-            "Viele Grüße …",
+            &t("mail.settings.accounts.signature_placeholder"),
             ctx.pal.text_muted,
         );
         ctx.hits.push((r, UiHit::AccountManageFieldSignature));
@@ -1347,12 +1373,12 @@ fn accounts_page(
     let html = form.sig_html.text().trim().to_string();
     let has_html = !html.is_empty();
     let btn_lbl = if has_html {
-        "Ändern …"
+        t("mail.settings.accounts.html_change")
     } else {
-        "Datei wählen …"
+        t("mail.settings.accounts.html_choose")
     };
     let btn_st = ctx.style(11.8, ctx.pal.text, false);
-    let btn_w = ctx.text.measure_width(btn_lbl, btn_st) + 26.0 * s;
+    let btn_w = ctx.text.measure_width(&btn_lbl, btn_st) + 26.0 * s;
     let clear_w = if has_html { 30.0 * s } else { 0.0 };
     let desc = if has_html {
         std::path::Path::new(&html)
@@ -1360,17 +1386,17 @@ fn accounts_page(
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or(html.clone())
     } else {
-        "Optional: HTML-Datei, z. B. mit Logo, statt des Textes".to_string()
+        t("mail.settings.accounts.html_signature_desc")
     };
     if let Some(y) = ctx.row(
         flow,
-        "HTML-Signatur",
+        &t("mail.settings.accounts.html_signature"),
         &desc,
         true,
         btn_w + clear_w + 6.0 * s,
     ) {
         let r = UiRect::new(ctx.x + ctx.w - btn_w - clear_w, y, btn_w, 28.0 * s);
-        ctx.button(r, btn_lbl, false, UiHit::SettingsPickSigHtml);
+        ctx.button(r, &btn_lbl, false, UiHit::SettingsPickSigHtml);
         if has_html {
             let cr = UiRect::new(
                 ctx.x + ctx.w - clear_w + 4.0 * s,
@@ -1382,32 +1408,35 @@ fn accounts_page(
         }
     }
 
-    ctx.section(flow, "SIGNIEREN & VERSCHLÜSSELN", false);
+    ctx.section(flow, &t("mail.settings.accounts.crypto"), false);
     let methods: Vec<(String, UiHit, bool)> = [
-        ("Aus", CryptoChoice::Off),
-        ("OpenPGP", CryptoChoice::Pgp),
-        ("S/MIME", CryptoChoice::Smime),
+        (t("mail.settings.accounts.crypto_off"), CryptoChoice::Off),
+        ("OpenPGP".to_string(), CryptoChoice::Pgp),
+        ("S/MIME".to_string(), CryptoChoice::Smime),
     ]
     .into_iter()
-    .map(|(l, c)| (l.to_string(), UiHit::SettingsCrypto(c), form.crypto == c))
+    .map(|(l, c)| (l, UiHit::SettingsCrypto(c), form.crypto == c))
     .collect();
     let widths = ctx.seg_widths_of(methods.iter().map(|(l, _, on)| (l.as_str(), *on)));
     let total = widths.iter().sum::<f32>() + 6.0 * s;
     if let Some(y) = ctx.row(
         flow,
-        "Verfahren",
-        "Schlüssel und Zertifikate kommen aus GnuPG",
+        &t("mail.settings.accounts.crypto_method"),
+        &t("mail.settings.accounts.crypto_method_desc"),
         form.crypto == CryptoChoice::Off,
         total,
     ) {
         ctx.segmented_hits(y, &methods, &widths);
     }
     if form.crypto != CryptoChoice::Off {
-        let ph = format!("Passend zu {email}");
+        let ph = tf(
+            "mail.settings.accounts.crypto_key_placeholder",
+            &[("email", &email)],
+        );
         ctx.input_row(
             flow,
-            "Schlüssel",
-            "Schlüssel-ID oder Adresse",
+            &t("mail.settings.accounts.crypto_key"),
+            &t("mail.settings.accounts.crypto_key_desc"),
             &mut form.crypto_key,
             FocusTarget::AccountManageCrypto,
             focus,
@@ -1417,11 +1446,11 @@ fn accounts_page(
 
     match form.protocol {
         Some(ProtocolKind::Imap) => {
-            ctx.section(flow, "KALENDER & KONTAKTE", false);
+            ctx.section(flow, &t("mail.settings.accounts.calendar_contacts"), false);
             ctx.input_row(
                 flow,
-                "CalDAV-Adresse",
-                "Kalender, gleiche Anmeldung wie die Mail",
+                &t("mail.settings.accounts.caldav"),
+                &t("mail.settings.accounts.caldav_desc"),
                 &mut form.caldav,
                 FocusTarget::AccountManageCalDav,
                 focus,
@@ -1429,8 +1458,8 @@ fn accounts_page(
             );
             ctx.input_row(
                 flow,
-                "CardDAV-Adresse",
-                "Adressbuch",
+                &t("mail.settings.accounts.carddav"),
+                &t("mail.settings.accounts.carddav_desc"),
                 &mut form.carddav,
                 FocusTarget::AccountManageCardDav,
                 focus,
@@ -1439,19 +1468,19 @@ fn accounts_page(
         }
         // Demo accounts have no Microsoft login to ask.
         Some(ProtocolKind::Exchange365) if !form.read_only => {
-            ctx.section(flow, "ABWESENHEIT", false);
-            let lbl = "Einrichten …";
+            ctx.section(flow, &t("mail.settings.accounts.out_of_office"), false);
+            let lbl = t("mail.settings.accounts.auto_reply_setup");
             let st = ctx.style(11.8, ctx.pal.text, false);
-            let bw = ctx.text.measure_width(lbl, st) + 26.0 * s;
+            let bw = ctx.text.measure_width(&lbl, st) + 26.0 * s;
             if let Some(y) = ctx.row(
                 flow,
-                "Automatische Antworten",
-                "Abwesenheitsnotiz in Microsoft 365",
+                &t("mail.settings.accounts.auto_reply"),
+                &t("mail.settings.accounts.auto_reply_desc"),
                 true,
                 bw,
             ) {
                 let r = UiRect::new(ctx.x + ctx.w - bw, y, bw, 28.0 * s);
-                ctx.button(r, lbl, false, UiHit::AutoReplyOpen);
+                ctx.button(r, &lbl, false, UiHit::AutoReplyOpen);
             }
         }
         _ => {}
@@ -1465,9 +1494,9 @@ fn account_footer(ctx: &mut Ctx<'_, '_>, form: &AccountForm, y0: f32, h: f32) {
         .fill_rect(ctx.x, y0, ctx.w, 1.0, ctx.pal.border_soft.with_alpha(90));
     let by = y0 + (h - 30.0 * s) * 0.5;
 
-    let rm = "Konto entfernen …";
+    let rm = t("mail.settings.accounts.remove");
     let st = ctx.style(11.8, ctx.pal.err, false);
-    let rw = ctx.text.measure_width(rm, st) + 26.0 * s;
+    let rw = ctx.text.measure_width(&rm, st) + 26.0 * s;
     let rr = UiRect::new(ctx.x, by, rw, 30.0 * s);
     if rr.contains(ctx.mx, ctx.my) {
         ctx.canvas
@@ -1488,7 +1517,7 @@ fn account_footer(ctx: &mut Ctx<'_, '_>, form: &AccountForm, y0: f32, h: f32) {
     };
     ctx.text.draw_text(
         ctx.canvas,
-        rm,
+        &rm,
         rr.x as i32,
         rr.y as i32,
         rr.w as i32,
@@ -1498,9 +1527,9 @@ fn account_footer(ctx: &mut Ctx<'_, '_>, form: &AccountForm, y0: f32, h: f32) {
     ctx.hits.push((rr, UiHit::SettingsRemoveAccount));
 
     let dirty = form.is_dirty();
-    let save = "Speichern";
+    let save = t("mail.settings.accounts.save");
     let st = ctx.style(12.0, ctx.pal.accent_text, true);
-    let sw = ctx.text.measure_width(save, st) + 34.0 * s;
+    let sw = ctx.text.measure_width(&save, st) + 34.0 * s;
     let sr = UiRect::new(ctx.x + ctx.w - sw, by, sw, 30.0 * s);
     ctx.canvas.fill_rounded_rect(
         sr.x,
@@ -1520,7 +1549,7 @@ fn account_footer(ctx: &mut Ctx<'_, '_>, form: &AccountForm, y0: f32, h: f32) {
     };
     ctx.text.draw_text(
         ctx.canvas,
-        save,
+        &save,
         sr.x as i32,
         sr.y as i32,
         sr.w as i32,
@@ -1530,16 +1559,13 @@ fn account_footer(ctx: &mut Ctx<'_, '_>, form: &AccountForm, y0: f32, h: f32) {
     ctx.hits.push((sr, UiHit::AccountManageSave));
 
     let (msg, col) = if form.read_only {
-        (
-            "Demo-Konto  ·  Änderungen werden nicht gespeichert",
-            ctx.pal.text_muted,
-        )
+        (t("mail.settings.accounts.demo"), ctx.pal.text_muted)
     } else if let Some(err) = &form.error {
-        (err.as_str(), ctx.pal.err)
+        (err.clone(), ctx.pal.err)
     } else if dirty {
-        ("Nicht gespeichert  ·  Strg+S", ctx.pal.warn)
+        (t("mail.settings.accounts.unsaved"), ctx.pal.warn)
     } else {
-        ("Gespeichert", ctx.pal.text_muted)
+        (t("mail.settings.accounts.saved"), ctx.pal.text_muted)
     };
     let mx0 = rr.x + rr.w + 14.0 * s;
     let st = TextStyle {
@@ -1548,7 +1574,7 @@ fn account_footer(ctx: &mut Ctx<'_, '_>, form: &AccountForm, y0: f32, h: f32) {
     };
     ctx.text.draw_text_ellipsized(
         ctx.canvas,
-        msg,
+        &msg,
         mx0 as i32,
         by as i32,
         (sr.x - 14.0 * s - mx0) as i32,
@@ -1589,7 +1615,7 @@ pub fn render_remove_confirm(
     };
     text.draw_text_ellipsized(
         canvas,
-        &format!("„{account_name}“ entfernen?"),
+        &tf("mail.settings.remove.title", &[("name", account_name)]),
         (dx + 22.0 * s) as i32,
         (dy + 18.0 * s) as i32,
         (dw - 44.0 * s) as i32,
@@ -1598,8 +1624,7 @@ pub fn render_remove_confirm(
     );
     text.draw_text_wrapped(
         canvas,
-        "Die Mails bleiben auf dem Server. VEXEL Mail löscht die lokale Kopie und die \
-         gespeicherten Zugangsdaten dieses Kontos.",
+        &t("mail.settings.remove.body"),
         (dx + 22.0 * s) as i32,
         (dy + 50.0 * s) as i32,
         (dw - 44.0 * s) as i32,
@@ -1627,7 +1652,7 @@ pub fn render_remove_confirm(
     );
     text.draw_text(
         canvas,
-        "Entfernen",
+        &t("mail.settings.remove.confirm"),
         rm.x as i32,
         rm.y as i32,
         rm.w as i32,
@@ -1651,7 +1676,7 @@ pub fn render_remove_confirm(
     );
     text.draw_text(
         canvas,
-        "Abbrechen",
+        &t("mail.settings.remove.cancel"),
         cancel.x as i32,
         cancel.y as i32,
         cancel.w as i32,
@@ -1667,7 +1692,7 @@ pub fn render_remove_confirm(
 
 fn shortcuts_page(ctx: &mut Ctx<'_, '_>, flow: &mut Flow) {
     let s = ctx.s;
-    for (si, (section, rows)) in SHORTCUTS.iter().enumerate() {
+    for (si, (section, rows)) in shortcuts().iter().enumerate() {
         ctx.section(flow, section, si == 0);
         for (keys, what) in rows.iter() {
             let Some(y) = flow.take(30.0 * s) else {
