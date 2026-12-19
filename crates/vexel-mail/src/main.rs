@@ -3078,6 +3078,9 @@ impl MailApp {
                         self.set_status("Verschieben geht nur innerhalb eines Kontos");
                         return;
                     }
+                    let from = first.folder_id.clone();
+                    self.move_modal.from_folder_id =
+                        targets.iter().all(|m| m.folder_id == from).then_some(from);
                     self.move_modal.message_ids = targets.into_iter().map(|m| m.id).collect();
                     self.move_modal.account_id = account_id;
                     self.move_modal.open = true;

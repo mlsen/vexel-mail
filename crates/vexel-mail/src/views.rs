@@ -30,6 +30,8 @@ pub struct MoveFolderModalState {
     /// The mails the dialog was opened for (the open one or a multi-selection).
     pub message_ids: Vec<String>,
     pub account_id: String,
+    /// The folder all of them are in: not offered as a target.
+    pub from_folder_id: Option<String>,
 }
 
 impl MoveFolderModalState {
@@ -38,6 +40,7 @@ impl MoveFolderModalState {
             open: false,
             message_ids: Vec::new(),
             account_id: String::new(),
+            from_folder_id: None,
         }
     }
 }
@@ -1453,7 +1456,9 @@ pub fn render_move_folder_modal(
     let (mx, my) = pointer;
     let acc_folders: Vec<&Folder> = folders
         .iter()
-        .filter(|f| f.account_id == modal.account_id)
+        .filter(|f| {
+            f.account_id == modal.account_id && modal.from_folder_id.as_ref() != Some(&f.id)
+        })
         .collect();
     let row_h = 28.0 * s;
     let row_step = row_h + 4.0 * s;
