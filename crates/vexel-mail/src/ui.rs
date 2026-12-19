@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use vexel_mail_core::discover::Discovery;
+use vexel_mail_core::i18n::t;
 use vexel_mail_core::{
     count_external_images, parse_message_blocks, Account, AccountConfig, AutoReplyStatus,
     CalendarEvent, Contact, EventResponseStatus, Folder, FolderRole, FolderSelection, ListFilter,
@@ -1600,33 +1601,33 @@ impl MailRenderer {
                 s,
             );
 
-            let unified_items: &[(&str, FolderSelection, Option<usize>, bool)] = &[
+            let unified_items: &[(String, FolderSelection, Option<usize>, bool)] = &[
                 (
-                    "Alle Posteingänge",
+                    t("mail.folder.all_inboxes"),
                     FolderSelection::UnifiedInbox,
                     (input.counts.unread_inbox > 0).then_some(input.counts.unread_inbox),
                     true,
                 ),
                 (
-                    "Markiert",
+                    t("mail.folder.flagged"),
                     FolderSelection::UnifiedFlagged,
                     (input.counts.flagged_total > 0).then_some(input.counts.flagged_total),
                     false,
                 ),
                 (
-                    "Gesendet",
+                    t("mail.folder.sent"),
                     FolderSelection::UnifiedSent,
                     (input.counts.sent_total > 0).then_some(input.counts.sent_total),
                     false,
                 ),
                 (
-                    "Entwürfe",
+                    t("mail.folder.drafts"),
                     FolderSelection::UnifiedDrafts,
                     (input.counts.drafts_total > 0).then_some(input.counts.drafts_total),
                     false,
                 ),
-                ("Archiv", FolderSelection::UnifiedArchive, None, false),
-                ("Papierkorb", FolderSelection::UnifiedTrash, None, false),
+                (t("mail.folder.archive"), FolderSelection::UnifiedArchive, None, false),
+                (t("mail.folder.trash"), FolderSelection::UnifiedTrash, None, false),
             ];
 
             for (label, sel, badge, accent_badge) in unified_items {
@@ -1916,7 +1917,7 @@ impl MailRenderer {
                     };
                     text.draw_text_ellipsized(
                         canvas,
-                        &folder.name,
+                        &folder.display_name(),
                         (rect.x + 10.0 * s) as i32,
                         rect.y as i32,
                         (rect.w - 18.0 * s - f_badge_w) as i32,

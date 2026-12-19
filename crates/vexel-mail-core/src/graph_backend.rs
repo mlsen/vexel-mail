@@ -347,7 +347,7 @@ impl GraphBackend {
             let folder = Folder {
                 id: graph_folder_id(&self.cfg.id, &gf.id),
                 account_id: self.cfg.id.clone(),
-                name: display_name_for_graph_folder(&gf.display_name, role),
+                name: gf.display_name.clone(),
                 remote_name: gf.id,
                 role,
                 unread_count: 0,
@@ -1626,17 +1626,6 @@ pub fn classify_graph_folder(display_name: &str) -> FolderRole {
     }
 }
 
-fn display_name_for_graph_folder(display_name: &str, role: FolderRole) -> String {
-    match role {
-        FolderRole::Inbox => "Posteingang".into(),
-        FolderRole::Sent => "Gesendet".into(),
-        FolderRole::Drafts => "Entwürfe".into(),
-        FolderRole::Archive => "Archiv".into(),
-        FolderRole::Trash => "Papierkorb".into(),
-        FolderRole::Spam => "Spam".into(),
-        FolderRole::Custom => display_name.to_string(),
-    }
-}
 
 #[cfg(test)]
 mod auto_reply_tests {

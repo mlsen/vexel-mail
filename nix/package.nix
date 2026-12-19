@@ -56,9 +56,12 @@ pkgs.rustPlatform.buildRustPackage {
     cp -r ${mailSrc}/. $out/vexel-mail/
     cp -r ${deSub "crates/vexel-ui"} $out/vexel-de/crates/vexel-ui
     cp -r ${deSub "crates/vexel-protocol"} $out/vexel-de/crates/vexel-protocol
+    cp -r ${deSub "crates/vexel-i18n"} $out/vexel-de/crates/vexel-i18n
+    # vexel-i18n embeds the desktop's catalogs from here.
+    cp -r ${deSub "locales"} $out/vexel-de/locales
     # vexel-ui/-protocol inherit version/edition/deps from the vexel-de workspace, so cargo
-    # needs its root manifest; restrict the member list to the two crates vendored above.
-    sed '/^members = \[/,/^\]/c members = ["crates/vexel-protocol", "crates/vexel-ui"]' \
+    # needs its root manifest; restrict the member list to the crates vendored above.
+    sed '/^members = \[/,/^\]/c members = ["crates/vexel-protocol", "crates/vexel-ui", "crates/vexel-i18n"]' \
       ${deSub "Cargo.toml"} > $out/vexel-de/Cargo.toml
     chmod -R u+w $out
   '';

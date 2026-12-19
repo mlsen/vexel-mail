@@ -1,0 +1,18 @@
+# Texte, die mehrere Teile der App teilen. Jeder Bereich hat seine eigene Datei (core, app, ui, …).
+
+[mail.common]
+app_name = "VEXEL Mail"
+folder = "Ordner"
+
+# Namen der besonderen Ordner, gezeigt statt des Namens auf dem Server.
+[mail.folder]
+inbox = "Posteingang"
+sent = "Gesendet"
+drafts = "Entwürfe"
+archive = "Archiv"
+trash = "Papierkorb"
+spam = "Spam"
+flagged = "Markiert"
+unified_inbox = "Posteingang (Alle Konten)"
+account_inbox = "Posteingang — {email}"
+all_inboxes = "Alle Posteingänge"

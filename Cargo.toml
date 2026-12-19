@@ -34,6 +34,7 @@ url = "2"
 # Local path dependencies into the sibling vexel-de repo (can be switched to git/flake input for standalone releases).
 vexel-protocol = { path = "../vexel-de/crates/vexel-protocol" }
 vexel-ui = { path = "../vexel-de/crates/vexel-ui" }
+vexel-i18n = { path = "../vexel-de/crates/vexel-i18n" }
 vexel-mail-core = { path = "crates/vexel-mail-core" }
 
 [profile.release]

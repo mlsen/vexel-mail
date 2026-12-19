@@ -150,7 +150,7 @@ impl ImapBackend {
             // classification & display, keep the raw name for SELECT/MOVE.
             let decoded_name = decode_modified_utf7(&remote_name);
             let role = classify_imap_folder(&decoded_name, mb.attributes());
-            let display_name = display_name_for_folder(&decoded_name, role);
+            let display_name = display_name_for_folder(&decoded_name);
             let folder = Folder {
                 id: folder_id_for(&self.cfg.id, &remote_name),
                 account_id: self.cfg.id.clone(),
@@ -679,7 +679,7 @@ impl ImapBackend {
         Folder {
             id: folder_id_for(&self.cfg.id, &remote_name),
             account_id: self.cfg.id.clone(),
-            name: display_name_for_folder(&decoded, FolderRole::Custom),
+            name: display_name_for_folder(&decoded),
             remote_name,
             role: FolderRole::Custom,
             unread_count: 0,
@@ -1512,20 +1512,14 @@ pub fn validate_folder_name(name: &str, delim: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-fn display_name_for_folder(remote_name: &str, role: FolderRole) -> String {
-    match role {
-        FolderRole::Inbox => "Posteingang".into(),
-        FolderRole::Sent => "Gesendet".into(),
-        FolderRole::Drafts => "Entwürfe".into(),
-        FolderRole::Archive => "Archiv".into(),
-        FolderRole::Trash => "Papierkorb".into(),
-        FolderRole::Spam => "Spam".into(),
-        FolderRole::Custom => remote_name
-            .rsplit(['/', '.'])
-            .next()
-            .unwrap_or(remote_name)
-            .to_string(),
-    }
+/// The folder's own name: the last part of its path (`INBOX.Rechnungen` → `Rechnungen`). The
+/// app shows special folders by their role (`Folder::display_name`), not by this.
+fn display_name_for_folder(remote_name: &str) -> String {
+    remote_name
+        .rsplit(['/', '.'])
+        .next()
+        .unwrap_or(remote_name)
+        .to_string()
 }
 
 #[cfg(test)]

@@ -1032,7 +1032,8 @@ impl MailApp {
         let renaming = self.folder_modal.renaming.clone();
         let taken = self.folders.iter().any(|f| {
             f.account_id == account_id
-                && f.name.eq_ignore_ascii_case(&name)
+                && (f.name.eq_ignore_ascii_case(&name)
+                    || f.display_name().eq_ignore_ascii_case(&name))
                 && renaming.as_deref() != Some(f.id.as_str())
         });
         if taken {
@@ -2967,7 +2968,7 @@ impl MailApp {
     }
 
     fn move_messages_to_folder(&mut self, message_ids: &[String], target_folder_id: &str) {
-        let Some(tf) = self
+        let Some(dest) = self
             .folders
             .iter()
             .find(|f| f.id == target_folder_id)
@@ -2980,13 +2981,13 @@ impl MailApp {
         let moves: Vec<(String, String)> = message_ids
             .iter()
             .filter_map(|id| self.store.get_message(id).ok().flatten())
-            .filter(|m| m.folder_id != tf.id && m.account_id == tf.account_id)
-            .map(|m| (m.id, tf.id.clone()))
+            .filter(|m| m.folder_id != dest.id && m.account_id == dest.account_id)
+            .map(|m| (m.id, dest.id.clone()))
             .collect();
         let label = match moves.len() {
             0 => return,
-            1 => format!("Verschoben nach {}", tf.name),
-            n => format!("{n} Nachrichten verschoben nach {}", tf.name),
+            1 => format!("Verschoben nach {}", dest.display_name()),
+            n => format!("{n} Nachrichten verschoben nach {}", dest.display_name()),
         };
         self.stage_moves(moves, label);
     }
@@ -2996,13 +2997,9 @@ impl MailApp {
         if targets.is_empty() {
             return;
         }
-        let what = match target_role {
-            FolderRole::Trash => "Papierkorb",
-            FolderRole::Archive => "Archiv",
-            FolderRole::Spam => "Spam",
-            FolderRole::Inbox => "Posteingang",
-            _ => "Zielordner",
-        };
+        let what = target_role
+            .label()
+            .unwrap_or_else(|| "Zielordner".to_string());
         let mut dests: HashMap<String, Option<Folder>> = HashMap::new();
         let mut moves = Vec::new();
         let mut already = 0usize;

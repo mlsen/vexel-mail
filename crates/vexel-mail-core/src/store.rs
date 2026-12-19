@@ -1906,9 +1906,9 @@ impl MailStore {
             .find(|a| a.id == draft.account_id)
             .ok_or_else(|| CoreError::NotFound(draft.account_id.clone()))?;
 
-        let (suffix, name, remote) = match role {
-            FolderRole::Drafts => ("drafts", "Entwürfe", "Drafts"),
-            _ => ("sent", "Gesendet", "Sent"),
+        let (suffix, remote) = match role {
+            FolderRole::Drafts => ("drafts", "Drafts"),
+            _ => ("sent", "Sent"),
         };
         let sent_folder = match self.folder_by_role(&account.id, role)? {
             Some(f) => f.id,
@@ -1917,7 +1917,7 @@ impl MailStore {
                 self.upsert_folder(&Folder {
                     id: id.clone(),
                     account_id: account.id.clone(),
-                    name: name.into(),
+                    name: remote.into(),
                     remote_name: remote.into(),
                     role,
                     unread_count: 0,

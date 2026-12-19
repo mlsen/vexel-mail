@@ -601,7 +601,7 @@ fn run_worker_loop(
                 };
                 emit(WorkerEvent::SyncStarted(format!(
                     "Lade Ordner {}...",
-                    folder.name
+                    folder.display_name()
                 )));
                 let res = match acc.protocol {
                     ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets).and_then(|b| {
@@ -614,12 +614,12 @@ fn run_worker_loop(
                 match res {
                     Ok(s) => {
                         emit(WorkerEvent::SyncFinished {
-                            summary: format!("{}: {} neu", folder.name, s.fetched),
+                            summary: format!("{}: {} neu", folder.display_name(), s.fetched),
                             fetched: s.fetched,
                         });
                     }
                     Err(err) => {
-                        emit(WorkerEvent::Error(format!("{}: {err}", folder.name)));
+                        emit(WorkerEvent::Error(format!("{}: {err}", folder.display_name())));
                     }
                 }
             }
@@ -654,7 +654,7 @@ fn run_worker_loop(
                         Ok(s) => total += s.fetched,
                         Err(err) => {
                             failed = true;
-                            emit(WorkerEvent::Error(format!("{}: {err}", folder.name)));
+                            emit(WorkerEvent::Error(format!("{}: {err}", folder.display_name())));
                         }
                     }
                 }

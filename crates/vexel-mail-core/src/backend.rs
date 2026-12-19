@@ -103,20 +103,17 @@ pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
     for acc in &accounts {
         store.upsert_account(acc)?;
         for (suffix, name, role) in [
-            ("inbox", "Posteingang", FolderRole::Inbox),
-            ("sent", "Gesendet", FolderRole::Sent),
-            ("drafts", "Entwürfe", FolderRole::Drafts),
-            ("archive", "Archiv", FolderRole::Archive),
-            ("trash", "Papierkorb", FolderRole::Trash),
+            ("inbox", "INBOX", FolderRole::Inbox),
+            ("sent", "Sent", FolderRole::Sent),
+            ("drafts", "Drafts", FolderRole::Drafts),
+            ("archive", "Archive", FolderRole::Archive),
+            ("trash", "Trash", FolderRole::Trash),
         ] {
             store.upsert_folder(&Folder {
                 id: format!("{}-{suffix}", acc.id),
                 account_id: acc.id.clone(),
                 name: name.into(),
-                remote_name: match role {
-                    FolderRole::Inbox => "INBOX".into(),
-                    _ => name.into(),
-                },
+                remote_name: name.into(),
                 role,
                 unread_count: 0,
             })?;

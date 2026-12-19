@@ -1,6 +1,8 @@
 use chrono::{DateTime, Datelike, Local, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{t, tf};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolKind {
@@ -92,6 +94,21 @@ impl FolderRole {
             _ => Self::Custom,
         }
     }
+
+    /// Name the app shows for a special folder, in the user's language, whatever the server
+    /// calls it; `None` for a folder of the user's own.
+    pub fn label(self) -> Option<String> {
+        let key = match self {
+            Self::Inbox => "mail.folder.inbox",
+            Self::Sent => "mail.folder.sent",
+            Self::Drafts => "mail.folder.drafts",
+            Self::Archive => "mail.folder.archive",
+            Self::Trash => "mail.folder.trash",
+            Self::Spam => "mail.folder.spam",
+            Self::Custom => return None,
+        };
+        Some(t(key))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +121,14 @@ pub struct Folder {
     pub remote_name: String,
     pub role: FolderRole,
     pub unread_count: usize,
+}
+
+impl Folder {
+    /// What the app shows: the translated name of a special folder (`name` holds what the
+    /// server calls it, e.g. `INBOX` or `Gesendete Elemente`), else `name`.
+    pub fn display_name(&self) -> String {
+        self.role.label().unwrap_or_else(|| self.name.clone())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1003,22 +1028,22 @@ pub enum FolderSelection {
 impl FolderSelection {
     pub fn title(&self, accounts: &[Account], folders: &[Folder]) -> String {
         match self {
-            Self::UnifiedInbox => "Posteingang (Alle Konten)".to_string(),
-            Self::UnifiedFlagged => "Markiert".to_string(),
-            Self::UnifiedSent => "Gesendet".to_string(),
-            Self::UnifiedDrafts => "Entwürfe".to_string(),
-            Self::UnifiedArchive => "Archiv".to_string(),
-            Self::UnifiedTrash => "Papierkorb".to_string(),
+            Self::UnifiedInbox => t("mail.folder.unified_inbox"),
+            Self::UnifiedFlagged => t("mail.folder.flagged"),
+            Self::UnifiedSent => t("mail.folder.sent"),
+            Self::UnifiedDrafts => t("mail.folder.drafts"),
+            Self::UnifiedArchive => t("mail.folder.archive"),
+            Self::UnifiedTrash => t("mail.folder.trash"),
             Self::AccountInbox(acc_id) => accounts
                 .iter()
                 .find(|a| &a.id == acc_id)
-                .map(|a| format!("Posteingang — {}", a.email))
-                .unwrap_or_else(|| "Posteingang".to_string()),
+                .map(|a| tf("mail.folder.account_inbox", &[("email", &a.email)]))
+                .unwrap_or_else(|| t("mail.folder.inbox")),
             Self::CustomFolder { folder_id, .. } => folders
                 .iter()
                 .find(|f| &f.id == folder_id)
-                .map(|f| f.name.clone())
-                .unwrap_or_else(|| "Ordner".to_string()),
+                .map(Folder::display_name)
+                .unwrap_or_else(|| t("mail.common.folder")),
         }
     }
 }
@@ -1055,6 +1080,21 @@ mod subject_tests {
         ] {
             assert!(!is_plausible_recipient(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn special_folders_show_their_role_not_the_server_name() {
+        let folder = |name: &str, role| Folder {
+            id: "f".into(),
+            account_id: "a".into(),
+            name: name.into(),
+            remote_name: name.into(),
+            role,
+            unread_count: 0,
+        };
+        assert_eq!(folder("INBOX", FolderRole::Inbox).display_name(), "Posteingang");
+        assert_eq!(folder("Sent Items", FolderRole::Sent).display_name(), "Gesendet");
+        assert_eq!(folder("Rechnungen", FolderRole::Custom).display_name(), "Rechnungen");
     }
 
     #[test]

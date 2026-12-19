@@ -1,0 +1,18 @@
+# Texts several parts of the app share. Every area has its own file (core, app, ui, …).
+
+[mail.common]
+app_name = "VEXEL Mail"
+folder = "Folder"
+
+# Names of the special folders, shown instead of the server's name.
+[mail.folder]
+inbox = "Inbox"
+sent = "Sent"
+drafts = "Drafts"
+archive = "Archive"
+trash = "Trash"
+spam = "Spam"
+flagged = "Flagged"
+unified_inbox = "Inbox (all accounts)"
+account_inbox = "Inbox — {email}"
+all_inboxes = "All inboxes"

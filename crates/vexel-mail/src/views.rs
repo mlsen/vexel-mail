@@ -1532,7 +1532,7 @@ pub fn render_move_folder_modal(
         }
         text.draw_text_ellipsized(
             canvas,
-            &f.name,
+            &f.display_name(),
             (r.x + 10.0 * s) as i32,
             r.y as i32,
             (r.w - 20.0 * s) as i32,
@@ -2262,7 +2262,7 @@ pub fn render_folder_modal(
         let ren_r = UiRect::new(del_r.x - ren_w - 6.0 * s, del_r.y, ren_w, del_r.h);
         text.draw_text_ellipsized(
             canvas,
-            &f.name,
+            &f.display_name(),
             (r.x + 10.0 * s) as i32,
             r.y as i32,
             (ren_r.x - r.x - 16.0 * s) as i32,
