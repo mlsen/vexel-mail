@@ -1787,12 +1787,22 @@ impl MailApp {
         }
     }
 
-    /// The account a new mail is sent from: the one whose inbox is open, else the first.
+    /// The account a new mail is sent from: the one whose inbox or folder is open, else the
+    /// one of the mail being read, else the first that can send (on-prem Exchange can't yet).
     fn default_compose_account(&self) -> Option<Account> {
+        let can_send = |a: &&Account| a.protocol != ProtocolKind::ExchangeOnPrem;
+        let by_id = |id: &str| self.accounts.iter().find(|a| a.id == id).filter(can_send);
         match &self.selection {
-            FolderSelection::AccountInbox(id) => self.accounts.iter().find(|a| &a.id == id),
+            FolderSelection::AccountInbox(id)
+            | FolderSelection::CustomFolder { account_id: id, .. } => by_id(id),
             _ => None,
         }
+        .or_else(|| {
+            self.selected_message()
+                .filter(|_| self.mode == AppMode::Mail)
+                .and_then(|m| by_id(&m.account_id))
+        })
+        .or_else(|| self.accounts.iter().find(can_send))
         .or_else(|| self.accounts.first())
         .cloned()
     }
@@ -1870,7 +1880,18 @@ impl MailApp {
     }
 
     fn open_compose_to_email(&mut self, email: &str) {
-        let acc = self.accounts.first().cloned();
+        // A contact from an account's address book is written to from that account.
+        let acc = self
+            .contacts
+            .iter()
+            .filter(|c| c.email.eq_ignore_ascii_case(email))
+            .find_map(|c| {
+                self.accounts
+                    .iter()
+                    .find(|a| a.id == c.account_id && a.protocol != ProtocolKind::ExchangeOnPrem)
+            })
+            .cloned()
+            .or_else(|| self.default_compose_account());
         let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
         self.mode = AppMode::Mail;
         self.compose.open_new(acc.as_ref(), sig.as_deref());
