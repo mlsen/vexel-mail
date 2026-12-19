@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -183,6 +183,8 @@ pub struct SyncWorker {
     evt_rx: Receiver<WorkerEvent>,
     stop_all: Arc<AtomicBool>,
     oauth_cancel: Arc<AtomicBool>,
+    /// Mails fetched per folder; the settings change it while running.
+    sync_limit: Arc<AtomicUsize>,
     /// Signalled when the worker thread has finished.
     done_rx: Receiver<()>,
 }
@@ -202,6 +204,8 @@ impl SyncWorker {
         let oauth_cancel = Arc::new(AtomicBool::new(false));
 
         let idle_tx = cmd_tx.clone();
+        let sync_limit = Arc::new(AtomicUsize::new(sync_limit));
+        let sync_limit_clone = Arc::clone(&sync_limit);
         let stop_clone = Arc::clone(&stop_all);
         let oauth_cancel_clone = Arc::clone(&oauth_cancel);
         let waker_clone = waker.clone();
@@ -222,7 +226,7 @@ impl SyncWorker {
                             &db_path,
                             &attachments_dir,
                             accounts.clone(),
-                            sync_limit.max(10),
+                            &sync_limit_clone,
                             &cmd_rx,
                             &idle_tx,
                             &evt_tx,
@@ -254,8 +258,14 @@ impl SyncWorker {
             evt_rx,
             stop_all,
             oauth_cancel,
+            sync_limit,
             done_rx,
         }
+    }
+
+    /// Applies from the next sync on.
+    pub fn set_sync_limit(&self, limit: usize) {
+        self.sync_limit.store(limit, Ordering::Relaxed);
     }
 
     pub fn send(&self, cmd: WorkerCmd) {
@@ -426,7 +436,7 @@ fn run_worker_loop(
     db_path: &Path,
     attachments_dir: &Path,
     mut accounts: Vec<AccountConfig>,
-    sync_limit: usize,
+    sync_limit_cell: &AtomicUsize,
     cmd_rx: &Receiver<WorkerCmd>,
     self_cmd_tx: &Sender<WorkerCmd>,
     evt_tx: &Sender<WorkerEvent>,
@@ -465,6 +475,8 @@ fn run_worker_loop(
             continue;
         };
         coalesce_pending(&cmd, &mut pending);
+        // Changed in the settings while running.
+        let sync_limit = sync_limit_cell.load(Ordering::Relaxed).max(10);
 
         match cmd {
             WorkerCmd::Shutdown => break,
@@ -482,8 +494,7 @@ fn run_worker_loop(
                     .collect();
                 if syncable.is_empty() {
                     emit(WorkerEvent::SyncFinished {
-                        summary: "Demo-Modus · Füge ein IMAP- oder M365-Konto über '+ Konto' hinzu"
-                            .into(),
+                        summary: "Demo-Modus · Eigene Konten unter Einstellungen › Konten".into(),
                         fetched: 0,
                     });
                     continue;

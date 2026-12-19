@@ -1,5 +1,6 @@
 mod print;
 mod save;
+mod settings;
 mod spell;
 mod theme;
 mod ui;
@@ -62,7 +63,8 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::theme::{is_last_builtin_theme, next_builtin_theme, resolve_initial_theme};
+use crate::settings::{SettingsChange, SettingsPage, SettingsState, SettingsView};
+use crate::theme::{load_builtin_theme, resolve_initial_theme};
 use crate::ui::{
     AccountModalState, AccountModalTab, ComposeState, FocusTarget, M365AuthUiPrompt,
     MailRenderInput, MailRenderer, UiHit,
@@ -706,6 +708,11 @@ struct MailApp {
     selected_contact_id: Option<String>,
     contacts_scroll: f32,
     compact: bool,
+    settings: SettingsState,
+    /// Desktop notification for new mail (config `notify_new_mail`).
+    notify_new_mail: bool,
+    /// Mails fetched per folder (config `sync_limit`).
+    sync_limit: usize,
 
     search_input: TextInput,
     quick_reply_input: TextInput,
@@ -755,6 +762,7 @@ impl MailApp {
             || self.outbox_open
             || self.event_modal.open
             || self.contact_modal.open
+            || self.settings.open
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -1300,7 +1308,7 @@ impl MailApp {
                         self.next_outbox_flush = Instant::now() + OUTBOX_RETRY_INTERVAL;
                     }
                     self.set_status(summary);
-                    if fetched > 0 {
+                    if fetched > 0 && self.notify_new_mail {
                         let body = if fetched == 1 {
                             "1 neue E-Mail eingegangen".to_string()
                         } else {
@@ -2792,6 +2800,20 @@ impl MailApp {
         }
         match hit {
             UiHit::ModalBackdrop => {}
+            UiHit::SettingsOpen(page) => self.open_settings(page),
+            UiHit::SettingsClose => {
+                self.settings.open = false;
+                self.dirty = true;
+            }
+            UiHit::SettingsPage(page) => {
+                self.settings.select_page(page);
+                self.dirty = true;
+            }
+            UiHit::SettingsSet(change) => self.apply_setting(change),
+            UiHit::SettingsManageAccounts => {
+                self.settings.open = false;
+                self.handle_hit(UiHit::AddAccountBtn);
+            }
             UiHit::ManageFolders => self.open_folder_modal(),
             UiHit::OpenConversationMessage(id) => {
                 if !self.multi_selected.is_empty() {
@@ -3000,23 +3022,6 @@ impl MailApp {
             UiHit::SearchBox => {
                 self.focus = FocusTarget::Search;
                 self.dirty = true;
-            }
-            UiHit::CycleTheme => {
-                // Frappé → Macchiato → Mocha → Latte → back to following VEXEL DE (if running
-                // there); once left, the DE theme used to be gone until a restart.
-                let wm_theme = (!self.follow_wm_theme
-                    && is_last_builtin_theme(&self.theme.meta.id))
-                .then(vexel_ui::query_wm_theme)
-                .flatten();
-                if let Some(t) = wm_theme {
-                    self.theme = t;
-                    self.follow_wm_theme = true;
-                    self.set_status(format!("Theme: wie VEXEL DE ({})", self.theme.meta.name));
-                } else {
-                    self.follow_wm_theme = false;
-                    self.theme = next_builtin_theme(&self.theme.meta.id);
-                    self.set_status(format!("Theme: {}", self.theme.meta.name));
-                }
             }
             UiHit::SelectFolder(sel) => {
                 if let FolderSelection::CustomFolder {
@@ -3719,6 +3724,70 @@ impl MailApp {
         }
     }
 
+    fn open_settings(&mut self, page: SettingsPage) {
+        let desktop = vexel_ui::query_wm_theme();
+        self.settings.open_at(page, desktop.as_ref());
+        if !self.compose.open {
+            self.focus = FocusTarget::None;
+        }
+        self.dirty = true;
+    }
+
+    /// Applies a value changed in the settings window and writes it to `config.toml`.
+    fn apply_setting(&mut self, change: SettingsChange) {
+        match &change {
+            SettingsChange::Theme(None) => {
+                let Some(t) = vexel_ui::query_wm_theme() else {
+                    self.set_status("VEXEL DE ist nicht erreichbar");
+                    return;
+                };
+                self.theme = t;
+                self.follow_wm_theme = true;
+            }
+            SettingsChange::Theme(Some(id)) => {
+                let Some(t) = load_builtin_theme(id) else {
+                    return;
+                };
+                self.theme = t;
+                self.follow_wm_theme = false;
+            }
+            SettingsChange::Compact(c) => self.compact = *c,
+            SettingsChange::SpellLang(lang) if lang == "off" => self.spell_enabled = false,
+            SettingsChange::SpellLang(lang) => {
+                self.spell_enabled = true;
+                if *lang != self.spell_lang {
+                    // Restarted with the new dictionary on the next check.
+                    self.spell_lang = lang.clone();
+                    self.spell = None;
+                    self.spell_error_shown = false;
+                }
+            }
+            SettingsChange::ReminderMinutes(m) => self.reminder_default = *m,
+            SettingsChange::NotifyNewMail(on) => self.notify_new_mail = *on,
+            SettingsChange::SyncLimit(n) => {
+                self.sync_limit = *n;
+                self.worker.set_sync_limit(*n);
+            }
+        }
+        self.dirty = true;
+        let saved = AppConfig::load_for_update().and_then(|mut cfg| {
+            match change {
+                SettingsChange::Theme(t) => cfg.theme = t,
+                SettingsChange::Compact(c) => {
+                    cfg.density = if c { "compact" } else { "comfortable" }.to_string();
+                }
+                SettingsChange::SpellLang(lang) => cfg.spell_lang = Some(lang),
+                SettingsChange::ReminderMinutes(m) => cfg.reminder_minutes = m,
+                SettingsChange::NotifyNewMail(on) => cfg.notify_new_mail = on,
+                SettingsChange::SyncLimit(n) => cfg.sync_limit = n,
+            }
+            cfg.save_default()
+        });
+        if let Err(err) = saved {
+            self.set_status(format!("Einstellung nicht gespeichert: {err}"));
+        }
+    }
+
     fn sync_theme_from_wm(&mut self) {
         if !self.follow_wm_theme {
             return;
@@ -3791,6 +3860,19 @@ impl MailApp {
                 Some(UiHit::OpenUrl(ref u)) => Some(u.as_str()),
                 _ => None,
             };
+            let settings_view = SettingsView {
+                accounts: &self.accounts,
+                theme_id: (!self.follow_wm_theme).then_some(self.theme.meta.id.as_str()),
+                compact: self.compact,
+                spell_lang: if self.spell_enabled {
+                    &self.spell_lang
+                } else {
+                    "off"
+                },
+                reminder_minutes: self.reminder_default,
+                notify_new_mail: self.notify_new_mail,
+                sync_limit: self.sync_limit,
+            };
             let render_in = MailRenderInput {
                 mode: self.mode,
                 theme: &self.theme,
@@ -3848,6 +3930,8 @@ impl MailApp {
                 &mut self.folder_modal,
                 &mut self.event_modal,
                 &mut self.contact_modal,
+                &mut self.settings,
+                &settings_view,
                 scale,
             );
             if self.mode == AppMode::Calendar {
@@ -3902,6 +3986,26 @@ impl MailApp {
 
         if ctrl && matches!(keysym, Keysym::q | Keysym::Q) {
             self.exit = true;
+            return;
+        }
+
+        if ctrl && keysym == Keysym::comma {
+            if self.settings.open {
+                self.settings.open = false;
+                self.dirty = true;
+            } else {
+                self.open_settings(SettingsPage::General);
+            }
+            return;
+        }
+        if self.settings.open {
+            match keysym {
+                Keysym::Escape => self.settings.open = false,
+                Keysym::Down | Keysym::Next => self.settings.scroll_by(60.0),
+                Keysym::Up | Keysym::Prior => self.settings.scroll_by(-60.0),
+                _ => return,
+            }
+            self.dirty = true;
             return;
         }
 
@@ -4407,7 +4511,7 @@ impl MailApp {
         // only fire without Ctrl/Alt/Super (Ctrl+C must not open compose, Ctrl+D not delete).
         let plain = !ctrl && !alt && !self.modifiers.logo;
         if !plain
-            && !(alt && !ctrl && matches!(keysym, Keysym::_1 | Keysym::_2 | Keysym::_3 | Keysym::t))
+            && !(alt && !ctrl && matches!(keysym, Keysym::_1 | Keysym::_2 | Keysym::_3))
             && !matches!(keysym, Keysym::F5 | Keysym::Down | Keysym::Up)
         {
             if ctrl && matches!(keysym, Keysym::f | Keysym::F) {
@@ -4462,8 +4566,8 @@ impl MailApp {
             Keysym::u if self.mode == AppMode::Mail => self.handle_hit(UiHit::ToggleUnreadBtn),
             Keysym::e if self.mode == AppMode::Mail => self.handle_hit(UiHit::ArchiveBtn),
             Keysym::exclam if self.mode == AppMode::Mail => self.handle_hit(UiHit::SpamBtn),
-            Keysym::t if alt => self.handle_hit(UiHit::CycleTheme),
             Keysym::F5 => self.handle_hit(UiHit::SyncBtn),
+            Keysym::question => self.open_settings(SettingsPage::Shortcuts),
             _ => {}
         }
     }
@@ -4875,6 +4979,18 @@ impl PointerHandler for MailApp {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.settings.open {
+                        if self.settings.content_rect.contains(px, py) {
+                            let delta = if vertical.discrete != 0 {
+                                (vertical.discrete as f32) * 42.0 * bs
+                            } else {
+                                (vertical.absolute as f32) * 2.2 * bs
+                            };
+                            self.settings.scroll_by(delta);
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     if self.compose.open
                         || self.account_modal.open
                         || self.move_modal.open
@@ -5106,6 +5222,9 @@ fn main() {
         decrypt_job: None,
         reminder_default: cfg.reminder_minutes,
         next_reminder_check: Instant::now(),
+        settings: SettingsState::default(),
+        notify_new_mail: cfg.notify_new_mail,
+        sync_limit: cfg.sync_limit,
         events: Vec::new(),
         selected_event_id: None,
         cal_year: today_now.year(),

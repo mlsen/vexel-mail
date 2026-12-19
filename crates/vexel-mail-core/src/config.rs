@@ -253,7 +253,8 @@ pub fn guess_imap_smtp_hosts(email: &str) -> (String, u16, String, u16) {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Optional theme override when running outside VEXEL DE (`frappe`, `macchiato`, `mocha`, `latte`).
+    /// Colour scheme (`frappe`, `macchiato`, `mocha`, `latte`); unset: follow VEXEL DE (or
+    /// Frappé outside of it).
     #[serde(default)]
     pub theme: Option<String>,
     /// UI density (`comfortable` or `compact`).
@@ -274,8 +275,15 @@ pub struct AppConfig {
     /// the locale.
     #[serde(default)]
     pub spell_lang: Option<String>,
+    /// Desktop notification when a sync brings new mail.
+    #[serde(default = "default_true")]
+    pub notify_new_mail: bool,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_reminder_minutes() -> i64 {
@@ -299,6 +307,7 @@ impl Default for AppConfig {
             sync_limit: default_sync_limit(),
             reminder_minutes: default_reminder_minutes(),
             spell_lang: None,
+            notify_new_mail: true,
             accounts: Vec::new(),
         }
     }

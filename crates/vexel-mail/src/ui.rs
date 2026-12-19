@@ -11,6 +11,7 @@ use vexel_ui::{
     UiRect,
 };
 
+use crate::settings::{render_settings, SettingsChange, SettingsPage, SettingsState, SettingsView};
 use crate::views::{
     render_account_manage_tab, render_auto_reply_modal, render_calendar_view, render_contacts_view,
     render_folder_modal, render_move_folder_modal, render_new_contact_modal,
@@ -81,6 +82,13 @@ pub enum ComposeFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiHit {
+    /// Settings window: open (on a page), close, switch page, change a value.
+    SettingsOpen(SettingsPage),
+    SettingsClose,
+    SettingsPage(SettingsPage),
+    SettingsSet(SettingsChange),
+    /// Settings › Konten: open the account dialog.
+    SettingsManageAccounts,
     /// Compose: sign / encrypt this mail (OpenPGP or S/MIME of the account).
     ComposeToggleSign,
     ComposeToggleEncrypt,
@@ -103,7 +111,6 @@ pub enum UiHit {
     SyncBtn,
     AddAccountBtn,
     SearchBox,
-    CycleTheme,
     SelectFolder(FolderSelection),
     SetFilter(ListFilter),
     SelectMessage(String),
@@ -1397,6 +1404,8 @@ impl MailRenderer {
         folder_modal: &mut FolderModalState,
         event_modal: &mut NewEventModalState,
         contact_modal: &mut NewContactModalState,
+        settings: &mut SettingsState,
+        settings_view: &SettingsView<'_>,
         buf_scale: f32,
     ) {
         self.hits.clear();
@@ -3604,23 +3613,27 @@ impl MailRenderer {
 
         // Right-hand group: sync state, then the accounts / settings entry. Theme and density
         // are no longer toolbar buttons: they are set once (and follow VEXEL DE by default).
-        let set_w = (68.0 * s).round();
+        let set_w = btn_h;
         let set_rect = UiRect::new(w - pad_x - set_w, btn_y, set_w, btn_h);
-        draw_subtle_button(
+        if set_rect.contains(mx, my) {
+            canvas.fill_rounded_rect(
+                set_rect.x,
+                set_rect.y,
+                set_rect.w,
+                set_rect.h,
+                5.0 * s,
+                c_hover,
+            );
+        }
+        draw_gear_icon(
             canvas,
-            text,
-            set_rect,
-            "Konten",
-            set_rect.contains(mx, my),
-            c_bg,
-            c_hover,
-            c_border_soft,
+            set_rect.x + set_w * 0.5,
+            set_rect.y + btn_h * 0.5,
+            7.5 * s,
             c_text_sec,
-            ui_font,
-            11.5 * s,
-            s,
         );
-        self.hits.push((set_rect, UiHit::AddAccountBtn));
+        self.hits
+            .push((set_rect, UiHit::SettingsOpen(SettingsPage::General)));
 
         let sync_lbl = if input.syncing {
             "Synchronisiere …".to_string()
@@ -3755,11 +3768,8 @@ impl MailRenderer {
         }
         // Shortcuts of the current view; the left status text gets whatever room they leave
         // (both used to claim >50 % of the width and overlapped on long status messages).
-        let right_hints = match input.mode {
-            AppMode::Mail => "j/k Navigieren  ·  / Suche  ·  c Neu  ·  r Antworten  ·  s Stern",
-            AppMode::Calendar => "/ Filtern  ·  Alt+1/2/3 Ansicht  ·  F5 Sync",
-            AppMode::Contacts => "/ Suche  ·  c Neue Mail  ·  Alt+1/2/3 Ansicht",
-        };
+        // The full list lives in Einstellungen › Tastenkürzel.
+        let right_hints = "Tastenkürzel: ?";
         let hints_style = TextStyle {
             font_family: ui_font,
             size: 10.4 * s,
@@ -5682,6 +5692,20 @@ impl MailRenderer {
                 &mut self.hits,
             );
         }
+        if settings.open {
+            render_settings(
+                canvas,
+                text,
+                &pal,
+                settings,
+                settings_view,
+                input.pointer_pos,
+                w,
+                h,
+                s,
+                &mut self.hits,
+            );
+        }
     }
 }
 
@@ -5875,6 +5899,16 @@ fn idle_status_text(input: &MailRenderInput<'_>) -> String {
         }
         // Agenda and contact list carry their own counts.
         AppMode::Calendar | AppMode::Contacts => String::new(),
+    }
+}
+
+/// Cog wheel for the settings button: ring with eight teeth.
+fn draw_gear_icon(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, col: Color) {
+    use std::f32::consts::PI;
+    canvas.fill_annular_sector(cx, cy, r * 0.3, r * 0.74, 0.0, 2.0 * PI, col);
+    for i in 0..8 {
+        let a = i as f32 * PI / 4.0 - PI / 14.0;
+        canvas.fill_annular_sector(cx, cy, r * 0.6, r, a, PI / 7.0, col);
     }
 }
 
@@ -6435,6 +6469,16 @@ mod tests {
         let mut folder_modal = FolderModalState::new();
         let mut event_modal = NewEventModalState::new();
         let mut contact_modal = NewContactModalState::new();
+        let mut settings = SettingsState::default();
+        let settings_view = SettingsView {
+            accounts: &accounts,
+            theme_id: None,
+            compact: false,
+            spell_lang: "de_DE",
+            reminder_minutes: 15,
+            notify_new_mail: true,
+            sync_limit: 50,
+        };
 
         let multi = HashSet::new();
         let mut input = MailRenderInput {
@@ -6491,6 +6535,8 @@ mod tests {
             &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
+            &mut settings,
+            &settings_view,
             1.0,
         );
 
@@ -6521,6 +6567,8 @@ mod tests {
             &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
+            &mut settings,
+            &settings_view,
             1.0,
         );
         assert!(renderer
@@ -6549,6 +6597,8 @@ mod tests {
             &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
+            &mut settings,
+            &settings_view,
             1.0,
         );
         assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::NewEventBtn));
@@ -6571,6 +6621,8 @@ mod tests {
             &mut folder_modal,
             &mut event_modal,
             &mut contact_modal,
+            &mut settings,
+            &settings_view,
             1.0,
         );
         assert!(renderer
@@ -6581,6 +6633,71 @@ mod tests {
             .hits
             .iter()
             .any(|(_, h)| matches!(h, UiHit::ComposeToContact(_))));
+
+        // The settings window draws every page on top and offers its controls.
+        settings.open_at(SettingsPage::General, None);
+        for page in [
+            SettingsPage::General,
+            SettingsPage::Accounts,
+            SettingsPage::Shortcuts,
+        ] {
+            settings.select_page(page);
+            renderer.render(
+                &mut canvas,
+                &mut text,
+                &input,
+                &mut search,
+                &mut quick_reply,
+                &mut compose,
+                &mut account_modal,
+                &move_modal,
+                &mut folder_modal,
+                &mut event_modal,
+                &mut contact_modal,
+                &mut settings,
+                &settings_view,
+                1.0,
+            );
+            assert!(renderer
+                .hits
+                .iter()
+                .any(|(_, h)| *h == UiHit::SettingsClose));
+        }
+        // General page, top and scrolled to the end (it is taller than the window).
+        settings.select_page(SettingsPage::General);
+        let mut general_hits = Vec::new();
+        for _ in 0..2 {
+            renderer.render(
+                &mut canvas,
+                &mut text,
+                &input,
+                &mut search,
+                &mut quick_reply,
+                &mut compose,
+                &mut account_modal,
+                &move_modal,
+                &mut folder_modal,
+                &mut event_modal,
+                &mut contact_modal,
+                &mut settings,
+                &settings_view,
+                1.0,
+            );
+            general_hits.extend(renderer.hits.iter().map(|(_, h)| h.clone()));
+            settings.scroll_by(10_000.0);
+        }
+        for change in [
+            SettingsChange::Theme(Some("latte".into())),
+            SettingsChange::Compact(true),
+            SettingsChange::SpellLang("off".into()),
+            SettingsChange::ReminderMinutes(30),
+            SettingsChange::SyncLimit(500),
+        ] {
+            assert!(
+                general_hits.contains(&UiHit::SettingsSet(change.clone())),
+                "{change:?} not offered"
+            );
+        }
     }
 
     #[test]
