@@ -37,6 +37,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use vexel_mail_core::store::DEFAULT_LIST_LIMIT;
 use vexel_mail_core::{
     delete_token_bundle, fetch_profile, guess_imap_smtp_hosts, login_pkce_loopback,
     parse_mailto_uri, poll_device_code, sanitize_html_for_browser, save_token_bundle,
@@ -626,6 +627,8 @@ struct MailApp {
     selection: FolderSelection,
     filter: ListFilter,
     messages: Vec<(Message, usize)>,
+    /// Rows the mail list loads from the cache; "Ältere laden" raises it.
+    list_limit: usize,
     selected_id: Option<String>,
     selected_message: Option<Message>,
     /// List index of the selection when it was last seen in `messages`; used to pick the
@@ -710,7 +713,12 @@ impl MailApp {
         }
         self.messages = self
             .store
-            .query_message_headers(&self.selection, self.filter, self.search_input.text())
+            .query_message_headers_limited(
+                &self.selection,
+                self.filter,
+                self.search_input.text(),
+                self.list_limit,
+            )
             .unwrap_or_default();
 
         let had_selection = self.selected_id.is_some();
@@ -1089,6 +1097,42 @@ impl MailApp {
             self.list_scroll =
                 (bottom - view_h + 6.0 * s).clamp(0.0, self.renderer.list_max_scroll);
         }
+    }
+
+    /// Shows more cached mails and fetches older ones from the servers of the folders the
+    /// current view lists.
+    fn load_older_mail(&mut self) {
+        self.list_limit += 100;
+        let folder_ids: Vec<String> = self
+            .store
+            .folders_for_selection(&self.selection)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| {
+                self.accounts.iter().any(|a| {
+                    a.id == f.account_id
+                        && matches!(a.protocol, ProtocolKind::Imap | ProtocolKind::Exchange365)
+                })
+            })
+            .map(|f| f.id)
+            .collect();
+        self.reload_from_store();
+        if folder_ids.is_empty() {
+            self.set_status("Kein Server-Ordner für diese Ansicht");
+            return;
+        }
+        self.syncing = true;
+        self.worker.send(WorkerCmd::LoadOlder { folder_ids });
+    }
+
+    fn search_on_server(&mut self) {
+        let query = self.search_input.text().trim().to_string();
+        if query.chars().count() < 2 {
+            self.set_status("Für die Serversuche mindestens 2 Zeichen eingeben");
+            return;
+        }
+        self.syncing = true;
+        self.worker.send(WorkerCmd::SearchServer { query });
     }
 
     fn send_quick_reply(&mut self) {
@@ -1725,6 +1769,7 @@ impl MailApp {
                     });
                 }
                 self.selection = sel;
+                self.list_limit = DEFAULT_LIST_LIMIT;
                 self.list_scroll = 0.0;
                 self.reader_scroll = 0.0;
                 self.focus = FocusTarget::None;
@@ -1733,6 +1778,7 @@ impl MailApp {
             }
             UiHit::SetFilter(flt) => {
                 self.filter = flt;
+                self.list_limit = DEFAULT_LIST_LIMIT;
                 self.list_scroll = 0.0;
                 self.reset_selection();
                 self.reload_from_store();
@@ -1741,6 +1787,8 @@ impl MailApp {
                 self.focus = FocusTarget::None;
                 self.select_message_by_id(id);
             }
+            UiHit::LoadOlder => self.load_older_mail(),
+            UiHit::SearchServer => self.search_on_server(),
             UiHit::ReplyBtn => self.open_compose_reply(),
             UiHit::ReplyAllBtn => self.open_compose_reply_all(),
             UiHit::ForwardBtn => self.open_compose_forward(),
@@ -2770,6 +2818,9 @@ impl MailApp {
                 }
                 TextInputEvent::Submitted => {
                     self.focus = FocusTarget::None;
+                    if self.mode == AppMode::Mail {
+                        self.search_on_server();
+                    }
                     self.dirty = true;
                 }
                 TextInputEvent::Moved => {
@@ -3418,6 +3469,7 @@ fn main() {
         selection: FolderSelection::UnifiedInbox,
         filter: ListFilter::All,
         messages: Vec::new(),
+        list_limit: DEFAULT_LIST_LIMIT,
         selected_id: None,
         selected_message: None,
         selected_idx: 0,

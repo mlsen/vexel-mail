@@ -82,6 +82,10 @@ pub enum UiHit {
     SelectFolder(FolderSelection),
     SetFilter(ListFilter),
     SelectMessage(String),
+    /// "Ältere Nachrichten laden" at the end of the mail list.
+    LoadOlder,
+    /// "Auf dem Server suchen" at the end of a search result list (also Enter in the search box).
+    SearchServer,
     ReplyBtn,
     ReplyAllBtn,
     ForwardBtn,
@@ -1544,7 +1548,8 @@ impl MailRenderer {
             let custom_folders: Vec<&Folder> = input
                 .folders
                 .iter()
-                .filter(|f| f.role == FolderRole::Custom)
+                // Junk is listed too: it is synced, and false positives must be findable.
+                .filter(|f| matches!(f.role, FolderRole::Custom | FolderRole::Spam))
                 .collect();
             if !custom_folders.is_empty() && sy + 40.0 * s < body_y + body_h {
                 sy += 10.0 * s;
@@ -1658,7 +1663,24 @@ impl MailRenderer {
 
             let card_h = if input.compact { 68.0 * s } else { 82.0 * s };
             let card_gap = 4.0 * s;
-            let content_h = (input.messages.len() as f32) * (card_h + card_gap) + 12.0 * s;
+            // Footer button below the last card: fetch older mail from the server, or run the
+            // current search on the server (mails that were never synced).
+            let searching = !search_input.text().trim().is_empty();
+            let footer = if searching {
+                Some(("Auf dem Server suchen  ↵", UiHit::SearchServer))
+            } else if *input.selection != FolderSelection::UnifiedFlagged {
+                Some(("Ältere Nachrichten laden", UiHit::LoadOlder))
+            } else {
+                None
+            };
+            let footer_h = if footer.is_some() { 40.0 * s } else { 0.0 };
+            let empty_h = if input.messages.is_empty() {
+                64.0 * s
+            } else {
+                0.0
+            };
+            let content_h =
+                (input.messages.len() as f32) * (card_h + card_gap) + 12.0 * s + footer_h + empty_h;
             self.list_max_scroll = (content_h - cards_h).max(0.0);
             let scroll = input.list_scroll.clamp(0.0, self.list_max_scroll);
 
@@ -1871,6 +1893,30 @@ impl MailRenderer {
                         }
                     }
                     cy += card_h + card_gap;
+                }
+            }
+
+            if let Some((label, hit)) = footer {
+                let fy = cards_y + 6.0 * s - scroll
+                    + (input.messages.len() as f32) * (card_h + card_gap)
+                    + empty_h;
+                let r = UiRect::new(list_x + 14.0 * s, fy + 4.0 * s, list_w - 34.0 * s, 28.0 * s);
+                if r.y + r.h > cards_y && r.y < cards_y + cards_h {
+                    draw_subtle_button(
+                        canvas,
+                        text,
+                        r,
+                        label,
+                        r.contains(mx, my),
+                        c_surface,
+                        c_hover,
+                        c_border_soft,
+                        if searching { c_info } else { c_text_sec },
+                        ui_font,
+                        11.2 * s,
+                        s,
+                    );
+                    self.hits.push((r, hit));
                 }
             }
 

@@ -13,6 +13,17 @@ pub struct SyncSummary {
     pub updated: usize,
 }
 
+/// How many of the newest mails of a folder the regular sync keeps current.
+pub fn sync_limit_for_role(role: FolderRole, max_per_folder: usize) -> usize {
+    match role {
+        FolderRole::Inbox => max_per_folder.max(10),
+        FolderRole::Sent | FolderRole::Drafts => (max_per_folder / 2).clamp(10, 30),
+        FolderRole::Archive | FolderRole::Trash => 15,
+        FolderRole::Custom => (max_per_folder / 2).clamp(10, 25),
+        FolderRole::Spam => 15,
+    }
+}
+
 /// Core protocol-agnostic mail backend trait.
 ///
 /// Milestone 2 implements `ImapBackend` (IMAP + SMTP),

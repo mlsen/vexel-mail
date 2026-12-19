@@ -13,6 +13,9 @@ use crate::model::{
     ProtocolKind,
 };
 
+/// Rows the mail list shows before "Ältere laden" is used.
+pub const DEFAULT_LIST_LIMIT: usize = 250;
+
 pub const DEMO_ACCOUNT_IDS: &[&str] = &["acc-m365", "acc-imap", "acc-ews"];
 
 pub struct MailStore {
@@ -169,6 +172,11 @@ impl MailStore {
         let _ = self
             .conn
             .execute("ALTER TABLE folders ADD COLUMN uid_validity INTEGER", []);
+        // IMAP `STATUS (MESSAGES UIDNEXT)` of the last sync: unchanged secondary folders
+        // (custom, spam) are skipped instead of re-SELECTed on every IDLE wake-up.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE folders ADD COLUMN status_key TEXT", []);
         // Without it every list query (attachment count subquery), every upsert and every
         // cascade delete scanned the whole attachments table.
         self.conn.execute(
@@ -447,6 +455,66 @@ impl MailStore {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Folders whose mails a list selection shows (to load older mails for exactly those).
+    pub fn folders_for_selection(&self, selection: &FolderSelection) -> Result<Vec<Folder>> {
+        let role = match selection {
+            FolderSelection::UnifiedInbox | FolderSelection::AccountInbox(_) => FolderRole::Inbox,
+            FolderSelection::UnifiedSent => FolderRole::Sent,
+            FolderSelection::UnifiedDrafts => FolderRole::Drafts,
+            FolderSelection::UnifiedArchive => FolderRole::Archive,
+            FolderSelection::UnifiedTrash => FolderRole::Trash,
+            FolderSelection::UnifiedFlagged => return Ok(Vec::new()),
+            FolderSelection::CustomFolder { folder_id, .. } => {
+                return Ok(self.folder_by_id(folder_id)?.into_iter().collect())
+            }
+        };
+        Ok(self
+            .list_folders()?
+            .into_iter()
+            .filter(|f| f.role == role)
+            .filter(|f| match selection {
+                FolderSelection::AccountInbox(acc) => &f.account_id == acc,
+                _ => true,
+            })
+            .collect())
+    }
+
+    /// Receive time of the oldest cached mail of a folder (lower bound for "load older").
+    pub fn oldest_received_in_folder(&self, folder_id: &str) -> Result<Option<DateTime<Utc>>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT MIN(received_at) FROM messages WHERE folder_id = ?1",
+                params![folder_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|d| d.with_timezone(&Utc)))
+    }
+
+    pub fn folder_status_key(&self, folder_id: &str) -> Result<Option<String>> {
+        let v: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT status_key FROM folders WHERE id = ?1",
+                params![folder_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.flatten())
+    }
+
+    pub fn set_folder_status_key(&self, folder_id: &str, key: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE folders SET status_key = ?1 WHERE id = ?2",
+            params![key, folder_id],
+        )?;
+        Ok(())
     }
 
     /// Returns `remote_uid -> (message_id, unread, flagged, html_synced)` for a folder so
@@ -772,6 +840,18 @@ impl MailStore {
         filter: ListFilter,
         search_query: &str,
     ) -> Result<Vec<(Message, usize)>> {
+        self.query_message_headers_limited(selection, filter, search_query, DEFAULT_LIST_LIMIT)
+    }
+
+    /// Like [`Self::query_message_headers`] with an explicit row limit ("Ältere laden" raises
+    /// it step by step).
+    pub fn query_message_headers_limited(
+        &self,
+        selection: &FolderSelection,
+        filter: ListFilter,
+        search_query: &str,
+        limit: usize,
+    ) -> Result<Vec<(Message, usize)>> {
         let mut clauses: Vec<String> = Vec::new();
         let mut binds: Vec<String> = Vec::new();
 
@@ -839,7 +919,7 @@ impl MailStore {
             JOIN folders f ON f.id = m.folder_id
             {where_sql}
             ORDER BY m.received_at DESC
-            LIMIT 250
+            LIMIT {limit}
             "#
         );
 
@@ -1646,6 +1726,46 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fts_rows, msg_rows);
+    }
+
+    #[test]
+    fn folders_for_selection_and_oldest_mail() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+        let inboxes = store
+            .folders_for_selection(&FolderSelection::UnifiedInbox)
+            .unwrap();
+        assert!(inboxes.len() >= 2);
+        assert!(inboxes.iter().all(|f| f.role == FolderRole::Inbox));
+        let one = store
+            .folders_for_selection(&FolderSelection::AccountInbox(
+                inboxes[0].account_id.clone(),
+            ))
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        assert!(store
+            .folders_for_selection(&FolderSelection::UnifiedFlagged)
+            .unwrap()
+            .is_empty());
+        let oldest = store.oldest_received_in_folder(&inboxes[0].id).unwrap();
+        let all = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+            .unwrap();
+        let min = all
+            .iter()
+            .filter(|(m, _)| m.folder_id == inboxes[0].id)
+            .map(|(m, _)| m.received_at)
+            .min();
+        assert_eq!(oldest.map(|d| d.timestamp()), min.map(|d| d.timestamp()));
+        let limited = store
+            .query_message_headers_limited(&FolderSelection::UnifiedInbox, ListFilter::All, "", 1)
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+        store.set_folder_status_key(&inboxes[0].id, "3:17").unwrap();
+        assert_eq!(
+            store.folder_status_key(&inboxes[0].id).unwrap().as_deref(),
+            Some("3:17")
+        );
     }
 
     #[test]

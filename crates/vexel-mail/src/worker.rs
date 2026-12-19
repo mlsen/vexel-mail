@@ -18,6 +18,9 @@ use vexel_mail_core::{
 
 use crate::waker::Waker;
 
+/// Mails per folder that one "Ältere laden" click fetches from the server.
+const LOAD_OLDER_BATCH: usize = 50;
+
 #[derive(Debug)]
 pub enum WorkerCmd {
     SyncAll,
@@ -25,6 +28,14 @@ pub enum WorkerCmd {
     SyncFolder {
         account_id: String,
         folder_id: String,
+    },
+    /// Fetch mails older than the oldest cached one in these folders ("Ältere laden").
+    LoadOlder {
+        folder_ids: Vec<String>,
+    },
+    /// Full-text search on the servers of all accounts; hits are cached for the local search.
+    SearchServer {
+        query: String,
     },
     SendDraft(OutgoingDraft),
     SetRead {
@@ -532,6 +543,80 @@ fn run_worker_loop(
                         emit(WorkerEvent::Error(format!("{}: {err}", folder.name)));
                     }
                 }
+            }
+
+            WorkerCmd::LoadOlder { folder_ids } => {
+                emit(WorkerEvent::SyncStarted(
+                    "Lade ältere Nachrichten...".into(),
+                ));
+                let mut total = 0usize;
+                for folder_id in folder_ids {
+                    let Ok(Some(folder)) = store.folder_by_id(&folder_id) else {
+                        continue;
+                    };
+                    let Some(acc) = accounts.iter().find(|a| a.id == folder.account_id).cloned()
+                    else {
+                        continue;
+                    };
+                    let res = match acc.protocol {
+                        ProtocolKind::Imap => {
+                            ImapBackend::from_config(&acc, &secrets).and_then(|b| {
+                                b.load_older(&store, &attachments_dir, &folder, LOAD_OLDER_BATCH)
+                            })
+                        }
+                        ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
+                            .and_then(|b| {
+                                b.load_older(&store, &attachments_dir, &folder, LOAD_OLDER_BATCH)
+                            }),
+                        ProtocolKind::ExchangeOnPrem => continue,
+                    };
+                    match res {
+                        Ok(s) => total += s.fetched,
+                        Err(err) => {
+                            emit(WorkerEvent::Error(format!("{}: {err}", folder.name)));
+                        }
+                    }
+                }
+                // `fetched: 0`: old mail must not trigger a "new mail" notification.
+                emit(WorkerEvent::SyncFinished {
+                    summary: if total == 0 {
+                        "Keine älteren Nachrichten auf dem Server".into()
+                    } else {
+                        format!("{total} ältere Nachrichten geladen")
+                    },
+                    fetched: 0,
+                });
+            }
+
+            WorkerCmd::SearchServer { query } => {
+                emit(WorkerEvent::SyncStarted(format!(
+                    "Suche „{query}“ auf dem Server..."
+                )));
+                let mut total = 0usize;
+                for acc in accounts.clone() {
+                    let res = match acc.protocol {
+                        ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
+                            .and_then(|b| b.search_server(&store, &attachments_dir, &query, 30)),
+                        ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
+                            .and_then(|b| b.search_server(&store, &attachments_dir, &query, 100)),
+                        ProtocolKind::ExchangeOnPrem => continue,
+                    };
+                    match res {
+                        Ok(s) => total += s.fetched,
+                        Err(err) => emit(WorkerEvent::Error(format!(
+                            "Serversuche {}: {err}",
+                            acc.email
+                        ))),
+                    }
+                }
+                emit(WorkerEvent::SyncFinished {
+                    summary: if total == 0 {
+                        format!("Serversuche „{query}“: keine weiteren Treffer")
+                    } else {
+                        format!("Serversuche „{query}“: {total} weitere Treffer geladen")
+                    },
+                    fetched: 0,
+                });
             }
 
             WorkerCmd::SendDraft(draft) => {

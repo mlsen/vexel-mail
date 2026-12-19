@@ -16,7 +16,7 @@ use native_tls::{TlsConnector, TlsStream};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::backend::SyncSummary;
+use crate::backend::{sync_limit_for_role, SyncSummary};
 use crate::config::{AccountConfig, TlsMode};
 use crate::error::{CoreError, Result};
 use crate::mime::{parse_rfc822, sanitize_filename};
@@ -162,23 +162,39 @@ impl ImapBackend {
             folders.push(folder);
         }
 
-        // Sync primary folders first (Inbox, Sent, Drafts, Archive, Trash)
+        // Primary folders (Inbox, Sent, Drafts, Archive, Trash) every time; secondary ones
+        // (custom folders, spam) only when their STATUS changed since the last sync, so server
+        // rules that file mail into sub-folders are noticed without re-SELECTing dozens of
+        // folders on every IDLE wake-up.
         let mut total = SyncSummary::default();
         for folder in &folders {
-            let limit = match folder.role {
-                FolderRole::Inbox => max_per_folder.max(10),
-                FolderRole::Sent | FolderRole::Drafts => (max_per_folder / 2).clamp(10, 30),
-                FolderRole::Archive | FolderRole::Trash => 15,
-                FolderRole::Spam | FolderRole::Custom => 0,
-            };
-            if limit == 0 {
-                continue;
+            let limit = sync_limit_for_role(folder.role, max_per_folder);
+            let mut new_status_key = None;
+            if matches!(folder.role, FolderRole::Spam | FolderRole::Custom) {
+                match session.status(&folder.remote_name, "(MESSAGES UIDNEXT)") {
+                    Ok(mb) => {
+                        let key = format!("{}:{}", mb.exists, mb.uid_next.unwrap_or(0));
+                        if store.folder_status_key(&folder.id)?.as_deref() == Some(key.as_str()) {
+                            continue;
+                        }
+                        new_status_key = Some(key);
+                    }
+                    Err(err) => {
+                        debug!(folder = %folder.remote_name, error = %err, "IMAP STATUS failed");
+                    }
+                }
             }
             match self.sync_folder_with_session(&mut session, store, attachments_dir, folder, limit)
             {
                 Ok(s) => {
-                    total.fetched += s.fetched;
+                    // New mail in spam is not "new mail" for the notification.
+                    if folder.role != FolderRole::Spam {
+                        total.fetched += s.fetched;
+                    }
                     total.updated += s.updated;
+                    if let Some(key) = new_status_key {
+                        store.set_folder_status_key(&folder.id, &key)?;
+                    }
                 }
                 Err(err) => {
                     warn!(
@@ -311,8 +327,31 @@ impl ImapBackend {
             }
         }
 
-        // Fetch missing full bodies in small batches
-        for chunk in missing_uids.chunks(12) {
+        summary.fetched +=
+            self.fetch_and_store(session, store, attachments_dir, folder, &missing_uids)?;
+
+        debug!(
+            account = %self.cfg.id,
+            folder = %folder.remote_name,
+            fetched = summary.fetched,
+            updated = summary.updated,
+            "synced IMAP folder"
+        );
+        Ok(summary)
+    }
+
+    /// Downloads the full mails `uids` of the selected `folder` (BODY.PEEK, \\Seen untouched)
+    /// and stores them with their attachments. Returns how many were stored.
+    fn fetch_and_store(
+        &self,
+        session: &mut ImapSession,
+        store: &MailStore,
+        attachments_dir: &Path,
+        folder: &Folder,
+        uids: &[u32],
+    ) -> Result<usize> {
+        let mut fetched = 0usize;
+        for chunk in uids.chunks(12) {
             let uid_set = chunk
                 .iter()
                 .map(u32::to_string)
@@ -389,18 +428,108 @@ impl ImapBackend {
                 if let Some((mid, refs)) = thread_ids {
                     store.set_thread_headers(&msg.id, &mid, &refs)?;
                 }
-                summary.fetched += 1;
+                fetched += 1;
             }
         }
 
-        debug!(
-            account = %self.cfg.id,
-            folder = %folder.remote_name,
-            fetched = summary.fetched,
-            updated = summary.updated,
-            "synced IMAP folder"
-        );
-        Ok(summary)
+        Ok(fetched)
+    }
+
+    /// Loads up to `count` mails older than the oldest cached one of `folder`.
+    pub fn load_older(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        folder: &Folder,
+        count: usize,
+    ) -> Result<SyncSummary> {
+        let mut session = self.connect()?;
+        let res = (|| {
+            session.select(&folder.remote_name).map_err(|e| {
+                CoreError::Backend(format!("IMAP SELECT {}: {e}", folder.remote_name))
+            })?;
+            let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
+            let min_cached = existing.keys().filter_map(|u| u.parse::<u32>().ok()).min();
+            let query = match min_cached {
+                Some(1) => return Ok(SyncSummary::default()),
+                Some(min) => format!("UID 1:{} NOT DELETED", min - 1),
+                None => "NOT DELETED".to_string(),
+            };
+            let mut uids: Vec<u32> = session
+                .uid_search(&query)
+                .map_err(|e| CoreError::Backend(format!("IMAP UID SEARCH failed: {e}")))?
+                .into_iter()
+                .filter(|u| !existing.contains_key(&u.to_string()))
+                .collect();
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            uids.truncate(count);
+            let fetched =
+                self.fetch_and_store(&mut session, store, attachments_dir, folder, &uids)?;
+            Ok(SyncSummary {
+                fetched,
+                updated: 0,
+            })
+        })();
+        let _ = session.logout();
+        res
+    }
+
+    /// Searches `query` on the server (subject, sender, body) in every folder except trash and
+    /// spam and caches up to `per_folder` of the newest hits per folder, so the local full-text
+    /// search finds mails that were never synced.
+    pub fn search_server(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        query: &str,
+        per_folder: usize,
+    ) -> Result<SyncSummary> {
+        if query.trim().chars().count() < 2 {
+            return Ok(SyncSummary::default());
+        }
+        let needle = imap_quote(query.trim());
+        let folders: Vec<Folder> = store
+            .list_folders()?
+            .into_iter()
+            .filter(|f| f.account_id == self.cfg.id)
+            .filter(|f| !matches!(f.role, FolderRole::Trash | FolderRole::Spam))
+            .collect();
+        let mut session = self.connect()?;
+        let mut total = SyncSummary::default();
+        for folder in &folders {
+            let res = (|| -> Result<usize> {
+                session.examine(&folder.remote_name).map_err(|e| {
+                    CoreError::Backend(format!("IMAP EXAMINE {}: {e}", folder.remote_name))
+                })?;
+                let criteria = format!("OR OR SUBJECT {needle} FROM {needle} BODY {needle}");
+                // Servers that reject 8-bit search strings without CHARSET get a second try.
+                let hits = session
+                    .uid_search(format!("CHARSET UTF-8 {criteria}"))
+                    .or_else(|_| session.uid_search(&criteria))
+                    .map_err(|e| CoreError::Backend(format!("IMAP UID SEARCH failed: {e}")))?;
+                let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
+                let mut uids: Vec<u32> = hits
+                    .into_iter()
+                    .filter(|u| !existing.contains_key(&u.to_string()))
+                    .collect();
+                uids.sort_unstable_by(|a, b| b.cmp(a));
+                uids.truncate(per_folder);
+                if uids.is_empty() {
+                    return Ok(0);
+                }
+                // fetch_and_store needs a read-write SELECT only for flags; EXAMINE suffices
+                // because BODY.PEEK never sets \\Seen.
+                self.fetch_and_store(&mut session, store, attachments_dir, folder, &uids)
+            })();
+            match res {
+                Ok(n) => total.fetched += n,
+                Err(err) => {
+                    warn!(folder = %folder.remote_name, error = %err, "IMAP server search failed")
+                }
+            }
+        }
+        let _ = session.logout();
+        Ok(total)
     }
 
     pub fn set_read_remote(&self, folder_remote: &str, remote_uid: &str, read: bool) -> Result<()> {
@@ -791,6 +920,24 @@ impl ImapBackend {
     }
 }
 
+/// IMAP quoted string (RFC 3501): backslash and double quote escaped, line breaks dropped.
+fn imap_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn guess_mime_from_filename(name: &str) -> &'static str {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -1009,6 +1156,13 @@ mod tests {
             classify_imap_folder("CustomOutbox", &[NameAttribute::Custom("\\Sent".into())]),
             FolderRole::Sent
         );
+    }
+
+    #[test]
+    fn quotes_imap_search_strings() {
+        assert_eq!(imap_quote("Rechnung"), "\"Rechnung\"");
+        assert_eq!(imap_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(imap_quote("x\ny"), "\"x y\"");
     }
 
     #[test]

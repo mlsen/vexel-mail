@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::backend::SyncSummary;
+use crate::backend::{sync_limit_for_role, SyncSummary};
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
 use crate::graph_auth::{ensure_valid_access_token, https_agent};
@@ -22,6 +22,7 @@ use crate::secrets::CredentialStore;
 use crate::store::MailStore;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+const MESSAGE_SELECT: &str = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments";
 
 #[derive(Debug, Clone)]
 pub struct GraphProfile {
@@ -87,6 +88,8 @@ struct GraphMessage {
     flag: Option<GraphFlag>,
     #[serde(rename = "hasAttachments", default)]
     has_attachments: Option<bool>,
+    #[serde(rename = "parentFolderId", default)]
+    parent_folder_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,20 +255,17 @@ impl GraphBackend {
             folders.push(folder);
         }
 
+        // Every folder, custom ones and junk included: server rules file mail into them. After
+        // the first round each one costs a single cheap delta request.
         let mut total = SyncSummary::default();
         for folder in &folders {
-            let limit = match folder.role {
-                FolderRole::Inbox => max_per_folder.max(15),
-                FolderRole::Sent | FolderRole::Drafts => (max_per_folder / 2).clamp(10, 30),
-                FolderRole::Archive | FolderRole::Trash => 15,
-                FolderRole::Spam | FolderRole::Custom => 0,
-            };
-            if limit == 0 {
-                continue;
-            }
+            let limit = sync_limit_for_role(folder.role, max_per_folder.max(15));
             match self.sync_folder(store, attachments_dir, folder, limit) {
                 Ok(s) => {
-                    total.fetched += s.fetched;
+                    // New junk is not "new mail" for the notification.
+                    if folder.role != FolderRole::Spam {
+                        total.fetched += s.fetched;
+                    }
                     total.updated += s.updated;
                 }
                 Err(err) => {
@@ -363,19 +363,12 @@ impl GraphBackend {
         max_messages: usize,
     ) -> Result<SyncSummary> {
         let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
-        let select = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments";
+        let select = MESSAGE_SELECT;
 
         // Prime a `@odata.deltaLink` via `$deltatoken=latest` BEFORE the full fetch so mail
         // arriving while we download is replayed by the first delta round instead of being lost.
         // Future background ticks then fetch only new, modified or deleted messages.
-        let primed_delta = if matches!(
-            folder.role,
-            FolderRole::Inbox
-                | FolderRole::Sent
-                | FolderRole::Drafts
-                | FolderRole::Archive
-                | FolderRole::Trash
-        ) {
+        let primed_delta = {
             let delta_init = format!(
                 "{GRAPH_BASE}/me/mailFolders/{}/messages/delta?$deltatoken=latest&$select={}",
                 folder.remote_name, select
@@ -383,8 +376,6 @@ impl GraphBackend {
             graph_get_json::<MessagesListResponse>(&delta_init, &self.access_token)
                 .ok()
                 .and_then(|resp| resp.delta_link)
-        } else {
-            None
         };
 
         let url = format!(
@@ -429,6 +420,91 @@ impl GraphBackend {
             updated = summary.updated,
             "synced Graph folder"
         );
+        Ok(summary)
+    }
+
+    /// Loads up to `count` mails older than the oldest cached one of `folder`.
+    pub fn load_older(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        folder: &Folder,
+        count: usize,
+    ) -> Result<SyncSummary> {
+        let mut url = format!(
+            "{GRAPH_BASE}/me/mailFolders/{}/messages?$top={}&$orderby=receivedDateTime%20desc&$select={MESSAGE_SELECT}",
+            folder.remote_name,
+            count.clamp(1, 100)
+        );
+        if let Some(oldest) = store.oldest_received_in_folder(&folder.id)? {
+            url.push_str(&format!(
+                "&$filter=receivedDateTime%20lt%20{}",
+                oldest.format("%Y-%m-%dT%H:%M:%SZ")
+            ));
+        }
+        let page: MessagesListResponse = graph_get_json(&url, &self.access_token)?;
+        let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
+        let mut summary = SyncSummary::default();
+        for gm in page.value {
+            if existing.contains_key(&gm.id) {
+                continue;
+            }
+            self.store_graph_message(store, attachments_dir, folder, gm)?;
+            summary.fetched += 1;
+        }
+        Ok(summary)
+    }
+
+    /// Full-text search over the whole mailbox (`$search`); hits that are not cached yet are
+    /// stored in their folder, so the local search shows them.
+    pub fn search_server(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        query: &str,
+        top: usize,
+    ) -> Result<SyncSummary> {
+        let q = query.trim().replace('"', " ");
+        if q.chars().count() < 2 {
+            return Ok(SyncSummary::default());
+        }
+        let encoded: String = format!("\"{q}\"")
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        let url = format!(
+            "{GRAPH_BASE}/me/messages?$search={encoded}&$top={}&$select={MESSAGE_SELECT},parentFolderId",
+            top.clamp(1, 250)
+        );
+        let page: MessagesListResponse = graph_get_json(&url, &self.access_token)?;
+        let folders: Vec<Folder> = store
+            .list_folders()?
+            .into_iter()
+            .filter(|f| f.account_id == self.cfg.id)
+            .collect();
+        let mut summary = SyncSummary::default();
+        for gm in page.value {
+            let Some(folder) = gm
+                .parent_folder_id
+                .as_deref()
+                .and_then(|pid| folders.iter().find(|f| f.remote_name == pid))
+            else {
+                continue;
+            };
+            if store
+                .get_message(&graph_message_id(&self.cfg.id, &gm.id))?
+                .is_some()
+            {
+                continue;
+            }
+            self.store_graph_message(store, attachments_dir, folder, gm)?;
+            summary.fetched += 1;
+        }
         Ok(summary)
     }
 
