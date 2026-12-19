@@ -2652,10 +2652,16 @@ impl MailApp {
             sel.unread = unread;
         }
         if msg.folder_role == FolderRole::Inbox {
+            let per_account = self
+                .account_unread
+                .entry(msg.account_id.clone())
+                .or_insert(0);
             if unread {
                 self.counts.unread_inbox += 1;
+                *per_account += 1;
             } else {
                 self.counts.unread_inbox = self.counts.unread_inbox.saturating_sub(1);
+                *per_account = per_account.saturating_sub(1);
             }
         }
         if matches!(
