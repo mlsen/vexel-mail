@@ -1,1 +1,139 @@
+# Secondary views and dialogs: calendar, contacts, move-to-folder, new event/contact, folder
+# management, automatic replies, outbox.
 [mail.views]
+really = "Wirklich?"
+cancel = "Abbrechen"
+save = "Speichern"
+delete = "Löschen"
+
+# Calendar view: mini month, overview, agenda and event details.
+[mail.views.calendar]
+overview = "ÜBERSICHT"
+today = "Heute"
+upcoming = "Bevorstehend"
+next_7_days = "Nächste 7 Tage"
+empty = "Keine Termine im Zeitraum.\n\nKlicke oben auf „+ Termin“ oder verbinde Exchange 365 mit Scope Calendars.ReadWrite."
+agenda_title.one = "Agenda ({count} Termin)"
+agenda_title.other = "Agenda ({count} Termine)"
+location = "Ort: {location}"
+organizer = "Organisator: {name}"
+organizer_with_email = "Organisator: {name} <{email}>"
+accept = "✓ Zusagen"
+tentative = "? Vorbehalt"
+decline = "✕ Ablehnen"
+join = "Beitreten ↗"
+no_selection = "Kein Termin ausgewählt"
+
+# Reply status of an event, shown on the agenda cards.
+[mail.views.calendar.status]
+none = "Offen"
+accepted = "Zugesagt"
+tentative = "Vorbehalt"
+declined = "Abgelehnt"
+organizer = "Organisator"
+
+# Contacts view: filters, list and contact card.
+[mail.views.contacts]
+address_book = "ADRESSBUCH"
+filter_all = "Alle Kontakte"
+filter_server = "Server"
+filter_local = "Lokal gespeichert"
+filter_harvested = "Aus E-Mails erkannt"
+list_title = "Kontakte ({count})"
+source = "Quelle: {source}"
+write_email = "E-Mail schreiben"
+remove = "Entfernen"
+email = "E-Mail"
+phone = "Telefon"
+company = "Firma"
+job_title = "Position"
+notes = "Notizen"
+empty = "Keine Kontakte gefunden"
+
+# Short source badge of a contact.
+[mail.views.contacts.badge]
+graph = "M365"
+local = "Lokal"
+harvested = "Mail"
+carddav = "CardDAV"
+
+# Move-to-folder picker.
+[mail.views.move]
+title = "In Ordner verschieben"
+title_many.one = "{count} Nachricht verschieben"
+title_many.other = "{count} Nachrichten verschieben"
+
+# "New event" dialog.
+[mail.views.event]
+title = "Neuer Termin"
+calendar = "Kalender"
+local_calendar = "Lokaler Kalender"
+field_title = "Titel"
+title_placeholder = "z. B. Kunden-Sync"
+date = "Datum"
+date_placeholder = "JJJJ-MM-TT"
+time = "Uhrzeit"
+location = "Ort"
+location_placeholder = "Raum oder Online-Link"
+attendees = "Teilnehmer"
+attendees_placeholder = "optional: a@b.de, c@d.de"
+notes = "Notizen"
+notes_placeholder = "Agenda / Beschreibung..."
+
+# "New contact" dialog.
+[mail.views.contact_form]
+title = "Neuer Kontakt"
+name = "Name"
+name_placeholder = "Vor- und Nachname"
+email = "E-Mail"
+email_placeholder = "name@firma.de"
+phone = "Telefon"
+phone_placeholder = "+49 ..."
+company = "Firma"
+company_placeholder = "Unternehmen"
+job_title = "Position"
+job_title_placeholder = "Rolle / Abteilung"
+notes = "Notizen"
+notes_placeholder = "Optionale Notiz"
+
+# "Manage folders" dialog.
+[mail.views.folders]
+title = "Ordner verwalten"
+account = "Konto: {account}  ▸"
+empty = "Noch keine eigenen Ordner."
+rename = "Umbenennen"
+more = "… und {count} weitere"
+new_name_placeholder = "Neuer Name…"
+new_folder_placeholder = "Neuer Ordner…"
+create = "Anlegen"
+delete_note = "Löschen entfernt den Ordner samt Inhalt auch auf dem Server."
+
+# Automatic replies (Microsoft 365).
+[mail.views.auto_reply]
+title = "Abwesenheitsnotiz · {account}"
+loading = "Lade Einstellungen vom Server…"
+off = "Aus"
+on = "An"
+scheduled = "Zeitraum"
+from = "Von"
+until = "Bis"
+datetime_placeholder = "TT.MM.JJJJ HH:MM"
+internal = "Intern"
+internal_placeholder = "Antwort an Kollegen (\\n für Umbruch)"
+external = "Extern"
+external_placeholder = "Antwort an Externe (leer = wie intern)"
+audience_none = "Extern: niemand"
+audience_contacts = "Extern: nur Kontakte"
+audience_all = "Extern: alle Absender"
+
+# Outbox: mails waiting to be sent.
+[mail.views.outbox]
+title = "Postausgang ({count})"
+empty = "Der Postausgang ist leer."
+no_subject = "(Kein Betreff)"
+subject_to = "{subject}  ·  an {to}"
+attempts.one = "{count} Versuch · nächster um {time} · {error}"
+attempts.other = "{count} Versuche · nächster um {time} · {error}"
+edit = "Bearbeiten"
+send_now = "Jetzt senden"
+auto_send_note = "Wird automatisch gesendet, sobald die Verbindung wieder steht."

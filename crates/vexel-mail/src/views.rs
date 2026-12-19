@@ -1,4 +1,7 @@
 use chrono::{Datelike, Local, NaiveDate, Timelike};
+use vexel_mail_core::i18n::{
+    first_day_of_week, format_date, format_time, month_name, t, tf, tn, tnf, weekday_short,
+};
 use vexel_mail_core::{
     Account, AutoReplyStatus, CalendarEvent, Contact, ContactSource, EventResponseStatus,
     ExternalAudience, Folder, FolderRole, OutboxItem,
@@ -159,7 +162,8 @@ impl NewEventModalState {
         };
         self.account_id = account_id;
         self.title.clear();
-        self.date.set_text(day.format("%d.%m.%Y").to_string());
+        self.date
+            .set_text(format_date(day.year(), day.month(), day.day()));
         self.start_time.set_text(format!("{start_hour:02}:00"));
         self.end_time.set_text(format!("{:02}:00", start_hour + 1));
         self.location.clear();
@@ -298,20 +302,7 @@ pub fn render_calendar_view(
     let mut sy = body_y + 12.0 * s;
 
     // Month header with < > arrows
-    let month_name = match cal_month {
-        1 => "Januar",
-        2 => "Februar",
-        3 => "März",
-        4 => "April",
-        5 => "Mai",
-        6 => "Juni",
-        7 => "Juli",
-        8 => "August",
-        9 => "September",
-        10 => "Oktober",
-        11 => "November",
-        _ => "Dezember",
-    };
+    let month_title = format!("{} {cal_year}", month_name(cal_month.clamp(1, 12)));
     let prev_r = UiRect::new(pad, sy, 22.0 * s, 22.0 * s);
     let next_r = UiRect::new(left_w - pad - 22.0 * s, sy, 22.0 * s, 22.0 * s);
     draw_subtle_button(
@@ -344,7 +335,7 @@ pub fn render_calendar_view(
     );
     text.draw_text(
         canvas,
-        &format!("{month_name} {cal_year}"),
+        &month_title,
         (prev_r.x + prev_r.w + 4.0 * s) as i32,
         sy as i32,
         (next_r.x - prev_r.x - prev_r.w - 8.0 * s).max(40.0) as i32,
@@ -365,14 +356,12 @@ pub fn render_calendar_view(
     // Weekday headers
     let cell_w = ((left_w - pad * 2.0) / 7.0).floor();
     let cell_h = (24.0 * s).round();
-    for (idx, wd) in ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
-        .iter()
-        .enumerate()
-    {
+    let week_start = u32::from(first_day_of_week() % 7);
+    for idx in 0..7u32 {
         let cx = pad + (idx as f32) * cell_w;
         text.draw_text(
             canvas,
-            wd,
+            &weekday_short((week_start + idx) % 7),
             cx as i32,
             sy as i32,
             cell_w as i32,
@@ -392,7 +381,8 @@ pub fn render_calendar_view(
     // Month grid days
     let today = Local::now().date_naive();
     if let Some(first_day) = NaiveDate::from_ymd_opt(cal_year, cal_month, 1) {
-        let start_col = first_day.weekday().num_days_from_monday() as usize;
+        let start_col =
+            ((first_day.weekday().num_days_from_monday() + 7 - week_start) % 7) as usize;
         let days_in_month = days_in_month(cal_year, cal_month);
         for d in 1..=days_in_month {
             let slot = start_col + (d as usize - 1);
@@ -466,7 +456,7 @@ pub fn render_calendar_view(
     sy = draw_section_label(
         canvas,
         text,
-        "ÜBERSICHT",
+        &t("mail.views.calendar.overview"),
         pad,
         sy,
         left_w - pad * 2.0,
@@ -485,14 +475,18 @@ pub fn render_calendar_view(
         })
         .count();
     for (label, val, col) in [
-        ("Heute", today_count, pal.accent),
-        ("Bevorstehend", upcoming_count, pal.info),
-        ("Nächste 7 Tage", week_count, pal.text_sec),
+        (t("mail.views.calendar.today"), today_count, pal.accent),
+        (t("mail.views.calendar.upcoming"), upcoming_count, pal.info),
+        (
+            t("mail.views.calendar.next_7_days"),
+            week_count,
+            pal.text_sec,
+        ),
     ] {
         let r = UiRect::new(pad, sy, left_w - pad * 2.0, 24.0 * s);
         text.draw_text(
             canvas,
-            label,
+            &label,
             (r.x + 4.0 * s) as i32,
             r.y as i32,
             (r.w - 40.0 * s) as i32,
@@ -548,7 +542,7 @@ pub fn render_calendar_view(
     if events.is_empty() {
         text.draw_text_wrapped(
             canvas,
-            "Keine Termine im Zeitraum.\n\nKlicke oben auf „+ Termin“ oder verbinde Exchange 365 mit Scope Calendars.ReadWrite.",
+            &t("mail.views.calendar.empty"),
             (list_x + 18.0 * s) as i32,
             (list_viewport.y + 32.0 * s) as i32,
             (list_w - 36.0 * s) as i32,
@@ -661,7 +655,7 @@ pub fn render_calendar_view(
             );
             text.draw_text(
                 canvas,
-                ev.response_status.label_de(),
+                &response_label(ev.response_status),
                 (rect.x + rect.w - 82.0 * s) as i32,
                 (rect.y + 28.0 * s) as i32,
                 (72.0 * s) as i32,
@@ -723,7 +717,7 @@ pub fn render_calendar_view(
     );
     text.draw_text(
         canvas,
-        &format!("Agenda ({} Termine)", events.len()),
+        &tn("mail.views.calendar.agenda_title", events.len()),
         (list_x + 12.0 * s) as i32,
         body_y as i32,
         (list_w - 24.0 * s) as i32,
@@ -788,7 +782,10 @@ pub fn render_calendar_view(
         if !ev.location.is_empty() {
             text.draw_text_ellipsized(
                 canvas,
-                &format!("Ort: {}", ev.location),
+                &tf(
+                    "mail.views.calendar.location",
+                    &[("location", &ev.location)],
+                ),
                 (detail_x + dpad) as i32,
                 dy as i32,
                 (detail_w - dpad * 2.0) as i32,
@@ -804,11 +801,14 @@ pub fn render_calendar_view(
         }
         if !ev.organizer_name.is_empty() {
             let org = if ev.organizer_email.is_empty() {
-                format!("Organisator: {}", ev.organizer_name)
+                tf(
+                    "mail.views.calendar.organizer",
+                    &[("name", &ev.organizer_name)],
+                )
             } else {
-                format!(
-                    "Organisator: {} <{}>",
-                    ev.organizer_name, ev.organizer_email
+                tf(
+                    "mail.views.calendar.organizer_with_email",
+                    &[("name", &ev.organizer_name), ("email", &ev.organizer_email)],
                 )
             };
             text.draw_text_ellipsized(
@@ -832,9 +832,21 @@ pub fn render_calendar_view(
         let mut bx = detail_x + dpad;
         let bh = 26.0 * s;
         for (lbl, st, col) in [
-            ("✓ Zusagen", EventResponseStatus::Accepted, pal.ok),
-            ("? Vorbehalt", EventResponseStatus::Tentative, pal.warn),
-            ("✕ Ablehnen", EventResponseStatus::Declined, pal.err),
+            (
+                t("mail.views.calendar.accept"),
+                EventResponseStatus::Accepted,
+                pal.ok,
+            ),
+            (
+                t("mail.views.calendar.tentative"),
+                EventResponseStatus::Tentative,
+                pal.warn,
+            ),
+            (
+                t("mail.views.calendar.decline"),
+                EventResponseStatus::Declined,
+                pal.err,
+            ),
         ] {
             let bw = 88.0 * s;
             let r = UiRect::new(bx, dy, bw, bh);
@@ -843,7 +855,7 @@ pub fn render_calendar_view(
                 canvas,
                 text,
                 r,
-                lbl,
+                &lbl,
                 r.contains(mx, my) || active,
                 if active {
                     col.with_alpha(36)
@@ -874,7 +886,7 @@ pub fn render_calendar_view(
             canvas.fill_rounded_rect(jr.x, jr.y, jr.w, jr.h, 5.0 * s, pal.accent);
             text.draw_text(
                 canvas,
-                "Beitreten ↗",
+                &t("mail.views.calendar.join"),
                 jr.x as i32,
                 jr.y as i32,
                 jr.w as i32,
@@ -921,7 +933,7 @@ pub fn render_calendar_view(
     } else {
         text.draw_text(
             canvas,
-            "Kein Termin ausgewählt",
+            &t("mail.views.calendar.no_selection"),
             detail_x as i32,
             (body_y + body_h * 0.45) as i32,
             detail_w as i32,
@@ -973,7 +985,7 @@ pub fn render_contacts_view(
     sy = draw_section_label(
         canvas,
         text,
-        "ADRESSBUCH",
+        &t("mail.views.contacts.address_book"),
         pad,
         sy,
         sw,
@@ -996,10 +1008,26 @@ pub fn render_contacts_view(
         .count();
 
     for (lbl, flt, cnt) in [
-        ("Alle Kontakte", ContactFilter::All, all_contacts.len()),
-        ("Server", ContactFilter::Graph, c_graph),
-        ("Lokal gespeichert", ContactFilter::Local, c_local),
-        ("Aus E-Mails erkannt", ContactFilter::Harvested, c_harv),
+        (
+            t("mail.views.contacts.filter_all"),
+            ContactFilter::All,
+            all_contacts.len(),
+        ),
+        (
+            t("mail.views.contacts.filter_server"),
+            ContactFilter::Graph,
+            c_graph,
+        ),
+        (
+            t("mail.views.contacts.filter_local"),
+            ContactFilter::Local,
+            c_local,
+        ),
+        (
+            t("mail.views.contacts.filter_harvested"),
+            ContactFilter::Harvested,
+            c_harv,
+        ),
     ] {
         let rect = UiRect::new(pad, sy, sw, row_h);
         let active = filter == flt;
@@ -1010,7 +1038,7 @@ pub fn render_contacts_view(
         }
         text.draw_text_ellipsized(
             canvas,
-            lbl,
+            &lbl,
             (rect.x + 10.0 * s) as i32,
             rect.y as i32,
             (rect.w - 46.0 * s) as i32,
@@ -1166,7 +1194,7 @@ pub fn render_contacts_view(
         );
         text.draw_text(
             canvas,
-            ct.source.badge_label(),
+            &source_badge(ct.source),
             (rect.x + rect.w - 48.0 * s) as i32,
             (rect.y + 9.0 * s) as i32,
             (40.0 * s) as i32,
@@ -1206,7 +1234,10 @@ pub fn render_contacts_view(
     );
     text.draw_text(
         canvas,
-        &format!("Kontakte ({})", filtered.len()),
+        &tf(
+            "mail.views.contacts.list_title",
+            &[("count", &filtered.len().to_string())],
+        ),
         (list_x + 12.0 * s) as i32,
         body_y as i32,
         (list_w - 24.0 * s) as i32,
@@ -1265,7 +1296,10 @@ pub fn render_contacts_view(
             (false, false) => format!("{} · {}", ct.job_title, ct.company),
             (false, true) => ct.job_title.clone(),
             (true, false) => ct.company.clone(),
-            (true, true) => format!("Quelle: {}", ct.source.badge_label()),
+            (true, true) => tf(
+                "mail.views.contacts.source",
+                &[("source", &source_badge(ct.source))],
+            ),
         };
         text.draw_text_ellipsized(
             canvas,
@@ -1295,7 +1329,7 @@ pub fn render_contacts_view(
         );
         text.draw_text(
             canvas,
-            "E-Mail schreiben",
+            &t("mail.views.contacts.write_email"),
             write_r.x as i32,
             write_r.y as i32,
             write_r.w as i32,
@@ -1324,7 +1358,11 @@ pub fn render_contacts_view(
             canvas,
             text,
             del_r,
-            if armed { "Wirklich?" } else { "Entfernen" },
+            &if armed {
+                t("mail.views.really")
+            } else {
+                t("mail.views.contacts.remove")
+            },
             armed || del_r.contains(mx, my),
             pal.surface,
             pal.err.with_alpha(36),
@@ -1351,18 +1389,22 @@ pub fn render_contacts_view(
         dy += 14.0 * s;
 
         for (lbl, val, mono) in [
-            ("E-Mail", ct.email.as_str(), true),
-            ("Telefon", ct.phone.as_str(), true),
-            ("Firma", ct.company.as_str(), false),
-            ("Position", ct.job_title.as_str(), false),
-            ("Notizen", ct.notes.as_str(), false),
+            (t("mail.views.contacts.email"), ct.email.as_str(), true),
+            (t("mail.views.contacts.phone"), ct.phone.as_str(), true),
+            (t("mail.views.contacts.company"), ct.company.as_str(), false),
+            (
+                t("mail.views.contacts.job_title"),
+                ct.job_title.as_str(),
+                false,
+            ),
+            (t("mail.views.contacts.notes"), ct.notes.as_str(), false),
         ] {
             if val.is_empty() {
                 continue;
             }
             text.draw_text(
                 canvas,
-                lbl,
+                &lbl,
                 (detail_x + dpad) as i32,
                 dy as i32,
                 (90.0 * s) as i32,
@@ -1407,7 +1449,7 @@ pub fn render_contacts_view(
     } else {
         text.draw_text(
             canvas,
-            "Keine Kontakte gefunden",
+            &t("mail.views.contacts.empty"),
             detail_x as i32,
             (body_y + body_h * 0.45) as i32,
             detail_w as i32,
@@ -1477,8 +1519,8 @@ pub fn render_move_folder_modal(
         pal.surface,
     );
     let title = match modal.message_ids.len() {
-        0 | 1 => "In Ordner verschieben".to_string(),
-        n => format!("{n} Nachrichten verschieben"),
+        0 | 1 => t("mail.views.move.title"),
+        n => tn("mail.views.move.title_many", n),
     };
     text.draw_text(
         canvas,
@@ -1590,7 +1632,7 @@ pub fn render_new_event_modal(
     );
     text.draw_text(
         canvas,
-        "Neuer Termin",
+        &t("mail.views.event.title"),
         (mx0 + 14.0 * s) as i32,
         my0 as i32,
         (mw - 50.0 * s) as i32,
@@ -1632,10 +1674,10 @@ pub fn render_new_event_modal(
         .iter()
         .find(|a| a.id == modal.account_id)
         .map(|a| format!("{} ({})", a.email, a.protocol.badge_label()))
-        .unwrap_or_else(|| "Lokaler Kalender".into());
+        .unwrap_or_else(|| t("mail.views.event.local_calendar"));
     text.draw_text(
         canvas,
-        "Kalender",
+        &t("mail.views.event.calendar"),
         (mx0 + 14.0 * s) as i32,
         fy as i32,
         lbl_w as i32,
@@ -1669,11 +1711,11 @@ pub fn render_new_event_modal(
         canvas,
         text,
         pal,
-        "Titel",
+        &t("mail.views.event.field_title"),
         &mut modal.title,
         FocusTarget::EventTitle,
         focus,
-        "z. B. Kunden-Sync",
+        &t("mail.views.event.title_placeholder"),
         UiHit::EventFieldTitle,
         mx0 + 14.0 * s,
         lbl_w,
@@ -1688,11 +1730,11 @@ pub fn render_new_event_modal(
         canvas,
         text,
         pal,
-        "Datum",
+        &t("mail.views.event.date"),
         &mut modal.date,
         FocusTarget::EventDate,
         focus,
-        "JJJJ-MM-TT",
+        &t("mail.views.event.date_placeholder"),
         UiHit::EventFieldDate,
         mx0 + 14.0 * s,
         lbl_w,
@@ -1707,7 +1749,7 @@ pub fn render_new_event_modal(
     // Start & End time side-by-side
     text.draw_text(
         canvas,
-        "Uhrzeit",
+        &t("mail.views.event.time"),
         (mx0 + 14.0 * s) as i32,
         fy as i32,
         lbl_w as i32,
@@ -1771,11 +1813,11 @@ pub fn render_new_event_modal(
         canvas,
         text,
         pal,
-        "Ort",
+        &t("mail.views.event.location"),
         &mut modal.location,
         FocusTarget::EventLocation,
         focus,
-        "Raum oder Online-Link",
+        &t("mail.views.event.location_placeholder"),
         UiHit::EventFieldLocation,
         mx0 + 14.0 * s,
         lbl_w,
@@ -1790,11 +1832,11 @@ pub fn render_new_event_modal(
         canvas,
         text,
         pal,
-        "Teilnehmer",
+        &t("mail.views.event.attendees"),
         &mut modal.attendees,
         FocusTarget::EventAttendees,
         focus,
-        "optional: a@b.de, c@d.de",
+        &t("mail.views.event.attendees_placeholder"),
         UiHit::EventFieldAttendees,
         mx0 + 14.0 * s,
         lbl_w,
@@ -1809,11 +1851,11 @@ pub fn render_new_event_modal(
         canvas,
         text,
         pal,
-        "Notizen",
+        &t("mail.views.event.notes"),
         &mut modal.notes,
         FocusTarget::EventNotes,
         focus,
-        "Agenda / Beschreibung...",
+        &t("mail.views.event.notes_placeholder"),
         UiHit::EventFieldNotes,
         mx0 + 14.0 * s,
         lbl_w,
@@ -1862,7 +1904,7 @@ pub fn render_new_event_modal(
         canvas,
         text,
         cancel_r,
-        "Abbrechen",
+        &t("mail.views.cancel"),
         cancel_r.contains(mx, my),
         pal.bg,
         pal.hover,
@@ -1875,7 +1917,7 @@ pub fn render_new_event_modal(
     canvas.fill_rounded_rect(save_r.x, save_r.y, save_r.w, save_r.h, 5.0 * s, pal.accent);
     text.draw_text(
         canvas,
-        "Speichern",
+        &t("mail.views.save"),
         save_r.x as i32,
         save_r.y as i32,
         save_r.w as i32,
@@ -1930,7 +1972,7 @@ pub fn render_new_contact_modal(
     );
     text.draw_text(
         canvas,
-        "Neuer Kontakt",
+        &t("mail.views.contact_form.title"),
         (mx0 + 14.0 * s) as i32,
         my0 as i32,
         (mw - 50.0 * s) as i32,
@@ -2006,50 +2048,50 @@ pub fn render_new_contact_modal(
     };
 
     row_input(
-        "Name",
+        &t("mail.views.contact_form.name"),
         &mut modal.display_name,
         FocusTarget::ContactName,
-        "Vor- und Nachname",
+        &t("mail.views.contact_form.name_placeholder"),
         UiHit::ContactFieldName,
         &mut fy,
     );
     row_input(
-        "E-Mail",
+        &t("mail.views.contact_form.email"),
         &mut modal.email,
         FocusTarget::ContactEmail,
-        "name@firma.de",
+        &t("mail.views.contact_form.email_placeholder"),
         UiHit::ContactFieldEmail,
         &mut fy,
     );
     row_input(
-        "Telefon",
+        &t("mail.views.contact_form.phone"),
         &mut modal.phone,
         FocusTarget::ContactPhone,
-        "+49 ...",
+        &t("mail.views.contact_form.phone_placeholder"),
         UiHit::ContactFieldPhone,
         &mut fy,
     );
     row_input(
-        "Firma",
+        &t("mail.views.contact_form.company"),
         &mut modal.company,
         FocusTarget::ContactCompany,
-        "Unternehmen",
+        &t("mail.views.contact_form.company_placeholder"),
         UiHit::ContactFieldCompany,
         &mut fy,
     );
     row_input(
-        "Position",
+        &t("mail.views.contact_form.job_title"),
         &mut modal.job_title,
         FocusTarget::ContactJobTitle,
-        "Rolle / Abteilung",
+        &t("mail.views.contact_form.job_title_placeholder"),
         UiHit::ContactFieldJobTitle,
         &mut fy,
     );
     row_input(
-        "Notizen",
+        &t("mail.views.contact_form.notes"),
         &mut modal.notes,
         FocusTarget::ContactNotes,
-        "Optionale Notiz",
+        &t("mail.views.contact_form.notes_placeholder"),
         UiHit::ContactFieldNotes,
         &mut fy,
     );
@@ -2091,7 +2133,7 @@ pub fn render_new_contact_modal(
         canvas,
         text,
         cancel_r,
-        "Abbrechen",
+        &t("mail.views.cancel"),
         cancel_r.contains(mx, my),
         pal.bg,
         pal.hover,
@@ -2104,7 +2146,7 @@ pub fn render_new_contact_modal(
     canvas.fill_rounded_rect(save_r.x, save_r.y, save_r.w, save_r.h, 5.0 * s, pal.accent);
     text.draw_text(
         canvas,
-        "Speichern",
+        &t("mail.views.save"),
         save_r.x as i32,
         save_r.y as i32,
         save_r.w as i32,
@@ -2173,7 +2215,7 @@ pub fn render_folder_modal(
     );
     text.draw_text(
         canvas,
-        "Ordner verwalten",
+        &t("mail.views.folders.title"),
         (mx0 + 12.0 * s) as i32,
         my0 as i32,
         (mw - 48.0 * s) as i32,
@@ -2211,7 +2253,7 @@ pub fn render_folder_modal(
         canvas,
         text,
         acc_r,
-        &format!("Konto: {account_name}  ▸"),
+        &tf("mail.views.folders.account", &[("account", account_name)]),
         acc_r.contains(mx, my),
         pal.bg,
         pal.hover,
@@ -2227,7 +2269,7 @@ pub fn render_folder_modal(
     if own.is_empty() {
         text.draw_text(
             canvas,
-            "Noch keine eigenen Ordner.",
+            &t("mail.views.folders.empty"),
             (mx0 + 14.0 * s) as i32,
             y as i32,
             (mw - 28.0 * s) as i32,
@@ -2278,7 +2320,7 @@ pub fn render_folder_modal(
             canvas,
             text,
             ren_r,
-            "Umbenennen",
+            &t("mail.views.folders.rename"),
             ren_r.contains(mx, my),
             pal.surface,
             pal.hover,
@@ -2295,7 +2337,11 @@ pub fn render_folder_modal(
             canvas,
             text,
             del_r,
-            if armed { "Wirklich?" } else { "Löschen" },
+            &if armed {
+                t("mail.views.really")
+            } else {
+                t("mail.views.delete")
+            },
             del_r.contains(mx, my) || armed,
             pal.surface,
             pal.err.with_alpha(36),
@@ -2311,7 +2357,10 @@ pub fn render_folder_modal(
     if own.len() > shown {
         text.draw_text(
             canvas,
-            &format!("… und {} weitere", own.len() - shown),
+            &tf(
+                "mail.views.folders.more",
+                &[("count", &(own.len() - shown).to_string())],
+            ),
             (mx0 + 14.0 * s) as i32,
             y as i32,
             (mw - 28.0 * s) as i32,
@@ -2340,10 +2389,10 @@ pub fn render_folder_modal(
         fh,
         s,
         pal.theme,
-        if modal.renaming.is_some() {
-            "Neuer Name…"
+        &if modal.renaming.is_some() {
+            t("mail.views.folders.new_name_placeholder")
         } else {
-            "Neuer Ordner…"
+            t("mail.views.folders.new_folder_placeholder")
         },
         12.0 * s,
         None,
@@ -2353,10 +2402,10 @@ pub fn render_folder_modal(
     canvas.fill_rounded_rect(ok_r.x, ok_r.y, ok_r.w, ok_r.h, 5.0 * s, pal.accent);
     text.draw_text(
         canvas,
-        if modal.renaming.is_some() {
-            "Umbenennen"
+        &if modal.renaming.is_some() {
+            t("mail.views.folders.rename")
         } else {
-            "Anlegen"
+            t("mail.views.folders.create")
         },
         ok_r.x as i32,
         ok_r.y as i32,
@@ -2373,15 +2422,12 @@ pub fn render_folder_modal(
     );
     hits.push((ok_r, UiHit::FolderSubmit));
     let note = match &modal.error_msg {
-        Some(err) => (err.as_str(), pal.err),
-        None => (
-            "Löschen entfernt den Ordner samt Inhalt auch auf dem Server.",
-            pal.text_muted,
-        ),
+        Some(err) => (err.clone(), pal.err),
+        None => (t("mail.views.folders.delete_note"), pal.text_muted),
     };
     text.draw_text_ellipsized(
         canvas,
-        note.0,
+        &note.0,
         (mx0 + 14.0 * s) as i32,
         (fy + fh + 8.0 * s) as i32,
         (mw - 28.0 * s) as i32,
@@ -2440,7 +2486,7 @@ pub fn render_auto_reply_modal(
     );
     text.draw_text_ellipsized(
         canvas,
-        &format!("Abwesenheitsnotiz · {account_name}"),
+        &tf("mail.views.auto_reply.title", &[("account", account_name)]),
         (mx0 + 12.0 * s) as i32,
         my0 as i32,
         (mw - 48.0 * s) as i32,
@@ -2475,7 +2521,7 @@ pub fn render_auto_reply_modal(
     if modal.loading {
         text.draw_text(
             canvas,
-            "Lade Einstellungen vom Server…",
+            &t("mail.views.auto_reply.loading"),
             (mx0 + 14.0 * s) as i32,
             fy as i32,
             (mw - 28.0 * s) as i32,
@@ -2493,9 +2539,15 @@ pub fn render_auto_reply_modal(
     // Aus / An / Zeitraum
     let seg_w = 110.0 * s;
     for (i, (label, st)) in [
-        ("Aus", AutoReplyStatus::Disabled),
-        ("An", AutoReplyStatus::AlwaysEnabled),
-        ("Zeitraum", AutoReplyStatus::Scheduled),
+        (t("mail.views.auto_reply.off"), AutoReplyStatus::Disabled),
+        (
+            t("mail.views.auto_reply.on"),
+            AutoReplyStatus::AlwaysEnabled,
+        ),
+        (
+            t("mail.views.auto_reply.scheduled"),
+            AutoReplyStatus::Scheduled,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -2518,7 +2570,7 @@ pub fn render_auto_reply_modal(
         );
         text.draw_text(
             canvas,
-            label,
+            &label,
             r.x as i32,
             r.y as i32,
             r.w as i32,
@@ -2540,24 +2592,32 @@ pub fn render_auto_reply_modal(
     let lx = mx0 + 14.0 * s;
     let fx = lx + lbl_w;
     let fw = mw - 28.0 * s - lbl_w;
-    let rows: Vec<(&str, FocusTarget, &str)> = if scheduled {
+    let rows: Vec<(String, FocusTarget, String)> = if scheduled {
         vec![
-            ("Von", FocusTarget::AutoReplyStart, "TT.MM.JJJJ HH:MM"),
-            ("Bis", FocusTarget::AutoReplyEnd, "TT.MM.JJJJ HH:MM"),
+            (
+                t("mail.views.auto_reply.from"),
+                FocusTarget::AutoReplyStart,
+                t("mail.views.auto_reply.datetime_placeholder"),
+            ),
+            (
+                t("mail.views.auto_reply.until"),
+                FocusTarget::AutoReplyEnd,
+                t("mail.views.auto_reply.datetime_placeholder"),
+            ),
         ]
     } else {
         Vec::new()
     };
     for (label, ft, placeholder) in rows.into_iter().chain([
         (
-            "Intern",
+            t("mail.views.auto_reply.internal"),
             FocusTarget::AutoReplyInternal,
-            "Antwort an Kollegen (\\n für Umbruch)",
+            t("mail.views.auto_reply.internal_placeholder"),
         ),
         (
-            "Extern",
+            t("mail.views.auto_reply.external"),
             FocusTarget::AutoReplyExternal,
-            "Antwort an Externe (leer = wie intern)",
+            t("mail.views.auto_reply.external_placeholder"),
         ),
     ]) {
         let input = match ft {
@@ -2570,11 +2630,11 @@ pub fn render_auto_reply_modal(
             canvas,
             text,
             pal,
-            label,
+            &label,
             input,
             ft,
             focus,
-            placeholder,
+            &placeholder,
             UiHit::AutoReplyField(ft),
             lx,
             lbl_w,
@@ -2591,7 +2651,7 @@ pub fn render_auto_reply_modal(
         canvas,
         text,
         aud_r,
-        modal.audience.label(),
+        &audience_label(modal.audience),
         aud_r.contains(mx, my),
         pal.bg,
         pal.hover,
@@ -2613,7 +2673,7 @@ pub fn render_auto_reply_modal(
     canvas.fill_rounded_rect(save_r.x, save_r.y, save_r.w, save_r.h, 5.0 * s, pal.accent);
     text.draw_text(
         canvas,
-        "Speichern",
+        &t("mail.views.save"),
         save_r.x as i32,
         save_r.y as i32,
         save_r.w as i32,
@@ -2685,7 +2745,10 @@ pub fn render_outbox_modal(
     );
     text.draw_text(
         canvas,
-        &format!("Postausgang ({})", items.len()),
+        &tf(
+            "mail.views.outbox.title",
+            &[("count", &items.len().to_string())],
+        ),
         (mx0 + 12.0 * s) as i32,
         my0 as i32,
         (mw - 48.0 * s) as i32,
@@ -2720,7 +2783,7 @@ pub fn render_outbox_modal(
     if items.is_empty() {
         text.draw_text(
             canvas,
-            "Der Postausgang ist leer.",
+            &t("mail.views.outbox.empty"),
             (mx0 + 14.0 * s) as i32,
             y as i32,
             (mw - 28.0 * s) as i32,
@@ -2746,13 +2809,16 @@ pub fn render_outbox_modal(
         let edit_r = UiRect::new(del_r.x - btn_w - 6.0 * s, del_r.y, btn_w, del_r.h);
         let text_w = edit_r.x - r.x - 18.0 * s;
         let subject = if item.draft.subject.trim().is_empty() {
-            "(Kein Betreff)"
+            t("mail.views.outbox.no_subject")
         } else {
-            item.draft.subject.trim()
+            item.draft.subject.trim().to_string()
         };
         text.draw_text_ellipsized(
             canvas,
-            &format!("{subject}  ·  an {}", item.draft.to.join(", ")),
+            &tf(
+                "mail.views.outbox.subject_to",
+                &[("subject", &subject), ("to", &item.draft.to.join(", "))],
+            ),
             (r.x + 10.0 * s) as i32,
             (r.y + 4.0 * s) as i32,
             text_w as i32,
@@ -2765,12 +2831,13 @@ pub fn render_outbox_modal(
             },
         );
         let next = item.next_attempt_at.with_timezone(&Local);
-        let detail = format!(
-            "{} Versuch{} · nächster um {} · {}",
-            item.attempts,
-            if item.attempts == 1 { "" } else { "e" },
-            next.format("%H:%M"),
-            item.last_error
+        let detail = tnf(
+            "mail.views.outbox.attempts",
+            item.attempts as usize,
+            &[
+                ("time", &format_time(next.hour(), next.minute())),
+                ("error", &item.last_error),
+            ],
         );
         text.draw_text_ellipsized(
             canvas,
@@ -2790,7 +2857,7 @@ pub fn render_outbox_modal(
             canvas,
             text,
             edit_r,
-            "Bearbeiten",
+            &t("mail.views.outbox.edit"),
             edit_r.contains(mx, my),
             pal.surface,
             pal.hover,
@@ -2807,7 +2874,11 @@ pub fn render_outbox_modal(
             canvas,
             text,
             del_r,
-            if armed { "Wirklich?" } else { "Löschen" },
+            &if armed {
+                t("mail.views.really")
+            } else {
+                t("mail.views.delete")
+            },
             del_r.contains(mx, my) || armed,
             pal.surface,
             pal.err.with_alpha(36),
@@ -2832,7 +2903,7 @@ pub fn render_outbox_modal(
         canvas.fill_rounded_rect(send_r.x, send_r.y, send_r.w, send_r.h, 5.0 * s, pal.accent);
         text.draw_text(
             canvas,
-            "Jetzt senden",
+            &t("mail.views.outbox.send_now"),
             send_r.x as i32,
             send_r.y as i32,
             send_r.w as i32,
@@ -2850,7 +2921,7 @@ pub fn render_outbox_modal(
     }
     text.draw_text_ellipsized(
         canvas,
-        "Wird automatisch gesendet, sobald die Verbindung wieder steht.",
+        &t("mail.views.outbox.auto_send_note"),
         (mx0 + 14.0 * s) as i32,
         send_r.y as i32,
         (send_r.x - mx0 - 24.0 * s) as i32,
@@ -2916,6 +2987,36 @@ fn draw_modal_row_input(
     *fy += fh + 7.0 * s;
 }
 
+/// Reply status of an event as shown on its agenda card.
+fn response_label(st: EventResponseStatus) -> String {
+    match st {
+        EventResponseStatus::None => t("mail.views.calendar.status.none"),
+        EventResponseStatus::Accepted => t("mail.views.calendar.status.accepted"),
+        EventResponseStatus::Tentative => t("mail.views.calendar.status.tentative"),
+        EventResponseStatus::Declined => t("mail.views.calendar.status.declined"),
+        EventResponseStatus::Organizer => t("mail.views.calendar.status.organizer"),
+    }
+}
+
+/// Short badge naming where a contact comes from.
+fn source_badge(src: ContactSource) -> String {
+    match src {
+        ContactSource::Graph => t("mail.views.contacts.badge.graph"),
+        ContactSource::Local => t("mail.views.contacts.badge.local"),
+        ContactSource::Harvested => t("mail.views.contacts.badge.harvested"),
+        ContactSource::CardDav => t("mail.views.contacts.badge.carddav"),
+    }
+}
+
+/// Who outside the organisation gets the automatic reply.
+fn audience_label(audience: ExternalAudience) -> String {
+    match audience {
+        ExternalAudience::None => t("mail.views.auto_reply.audience_none"),
+        ExternalAudience::ContactsOnly => t("mail.views.auto_reply.audience_contacts"),
+        ExternalAudience::All => t("mail.views.auto_reply.audience_all"),
+    }
+}
+
 fn status_color(st: EventResponseStatus, pal: &ViewPalette<'_>) -> Color {
     match st {
         EventResponseStatus::Accepted => pal.ok,
@@ -2977,5 +3078,28 @@ mod tests {
         assert_eq!(agenda_offset_for_day(&events, d(2), 1.0), third);
         assert_eq!(agenda_offset_for_day(&events, d(3), 1.0), third);
         assert!(agenda_offset_for_day(&events, d(6), 1.0) > third);
+    }
+
+    #[test]
+    fn labels_stay_german() {
+        vexel_mail_core::i18n::set_locale("de");
+        assert_eq!(response_label(EventResponseStatus::None), "Offen");
+        assert_eq!(
+            response_label(EventResponseStatus::Organizer),
+            "Organisator"
+        );
+        assert_eq!(source_badge(ContactSource::Local), "Lokal");
+        assert_eq!(
+            audience_label(ExternalAudience::ContactsOnly),
+            "Extern: nur Kontakte"
+        );
+        assert_eq!(
+            tnf(
+                "mail.views.outbox.attempts",
+                2,
+                &[("time", "09:30"), ("error", "Timeout")]
+            ),
+            "2 Versuche · nächster um 09:30 · Timeout"
+        );
     }
 }

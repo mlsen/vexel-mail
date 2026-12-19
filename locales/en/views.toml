@@ -1,1 +1,139 @@
+# Secondary views and dialogs: calendar, contacts, move-to-folder, new event/contact, folder
+# management, automatic replies, outbox.
 [mail.views]
+really = "Sure?"
+cancel = "Cancel"
+save = "Save"
+delete = "Delete"
+
+# Calendar view: mini month, overview, agenda and event details.
+[mail.views.calendar]
+overview = "OVERVIEW"
+today = "Today"
+upcoming = "Upcoming"
+next_7_days = "Next 7 days"
+empty = "No events in this period.\n\nClick “+ Event” above or connect Exchange 365 with the Calendars.ReadWrite scope."
+agenda_title.one = "Agenda ({count} event)"
+agenda_title.other = "Agenda ({count} events)"
+location = "Location: {location}"
+organizer = "Organizer: {name}"
+organizer_with_email = "Organizer: {name} <{email}>"
+accept = "✓ Accept"
+tentative = "? Tentative"
+decline = "✕ Decline"
+join = "Join ↗"
+no_selection = "No event selected"
+
+# Reply status of an event, shown on the agenda cards.
+[mail.views.calendar.status]
+none = "Pending"
+accepted = "Accepted"
+tentative = "Tentative"
+declined = "Declined"
+organizer = "Organizer"
+
+# Contacts view: filters, list and contact card.
+[mail.views.contacts]
+address_book = "ADDRESS BOOK"
+filter_all = "All contacts"
+filter_server = "Server"
+filter_local = "Saved locally"
+filter_harvested = "Found in emails"
+list_title = "Contacts ({count})"
+source = "Source: {source}"
+write_email = "Write email"
+remove = "Remove"
+email = "Email"
+phone = "Phone"
+company = "Company"
+job_title = "Job title"
+notes = "Notes"
+empty = "No contacts found"
+
+# Short source badge of a contact.
+[mail.views.contacts.badge]
+graph = "M365"
+local = "Local"
+harvested = "Mail"
+carddav = "CardDAV"
+
+# Move-to-folder picker.
+[mail.views.move]
+title = "Move to folder"
+title_many.one = "Move {count} message"
+title_many.other = "Move {count} messages"
+
+# "New event" dialog.
+[mail.views.event]
+title = "New event"
+calendar = "Calendar"
+local_calendar = "Local calendar"
+field_title = "Title"
+title_placeholder = "e.g. Customer sync"
+date = "Date"
+date_placeholder = "YYYY-MM-DD"
+time = "Time"
+location = "Location"
+location_placeholder = "Room or online link"
+attendees = "Attendees"
+attendees_placeholder = "optional: a@b.com, c@d.com"
+notes = "Notes"
+notes_placeholder = "Agenda / description..."
+
+# "New contact" dialog.
+[mail.views.contact_form]
+title = "New contact"
+name = "Name"
+name_placeholder = "First and last name"
+email = "Email"
+email_placeholder = "name@company.com"
+phone = "Phone"
+phone_placeholder = "+1 ..."
+company = "Company"
+company_placeholder = "Company name"
+job_title = "Job title"
+job_title_placeholder = "Role / department"
+notes = "Notes"
+notes_placeholder = "Optional note"
+
+# "Manage folders" dialog.
+[mail.views.folders]
+title = "Manage folders"
+account = "Account: {account}  ▸"
+empty = "No folders of your own yet."
+rename = "Rename"
+more = "… and {count} more"
+new_name_placeholder = "New name…"
+new_folder_placeholder = "New folder…"
+create = "Create"
+delete_note = "Deleting also removes the folder and its contents on the server."
+
+# Automatic replies (Microsoft 365).
+[mail.views.auto_reply]
+title = "Automatic replies · {account}"
+loading = "Loading settings from the server…"
+off = "Off"
+on = "On"
+scheduled = "Scheduled"
+from = "From"
+until = "Until"
+datetime_placeholder = "YYYY-MM-DD HH:MM"
+internal = "Internal"
+internal_placeholder = "Reply to colleagues (\\n for a line break)"
+external = "External"
+external_placeholder = "Reply to external senders (empty = same as internal)"
+audience_none = "External: nobody"
+audience_contacts = "External: contacts only"
+audience_all = "External: all senders"
+
+# Outbox: mails waiting to be sent.
+[mail.views.outbox]
+title = "Outbox ({count})"
+empty = "The outbox is empty."
+no_subject = "(No subject)"
+subject_to = "{subject}  ·  to {to}"
+attempts.one = "{count} attempt · next at {time} · {error}"
+attempts.other = "{count} attempts · next at {time} · {error}"
+edit = "Edit"
+send_now = "Send now"
+auto_send_note = "Sent automatically as soon as the connection is back."
