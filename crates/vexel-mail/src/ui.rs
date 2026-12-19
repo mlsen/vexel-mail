@@ -4739,10 +4739,12 @@ impl MailRenderer {
                         Some(ProtocolKind::Exchange365) => 33.0,
                         _ => 0.0,
                     };
-                    (447.0 + extra) * s
-                        + (input.accounts.len().clamp(4, MAX_MANAGED_ACCOUNTS_SHOWN) - 4) as f32
-                            * 34.0
-                            * s
+                    // 447 fits four account rows; fewer accounts shrink the dialog.
+                    let rows = match input.accounts.len().min(MAX_MANAGED_ACCOUNTS_SHOWN) {
+                        0 => 4,
+                        n => n,
+                    };
+                    (447.0 + extra) * s + (rows as f32 - 4.0) * 34.0 * s
                 }
             };
             let mw = (510.0 * s).min(w - 32.0 * s);
