@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# A newer push to the same branch or PR replaces the running checks.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -12,9 +17,9 @@ env:
 jobs:
   rust:
     name: Format, Clippy & Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install system libraries
         run: |
@@ -32,11 +37,14 @@ jobs:
             fonts-jetbrains-mono \
             fonts-dejavu-core
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Same Rust as the flake's dev shell: with -D warnings, a floating "stable" fails the
+      # build whenever a new release adds lints. Bump together with flake.lock.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12
         with:
+          toolchain: 1.99.1
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -48,11 +56,13 @@ jobs:
         run: cargo test --workspace
 
   nix:
-    name: Nix Flake Checks
-    runs-on: ubuntu-latest
+    name: Nix package build
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-      - name: Run nix flake check
-        run: nix flake check --print-build-logs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+      # Format, clippy and tests already run in the job above; `nix flake check` would compile
+      # everything twice more (package + tests-and-clippy). Run it locally before releases.
+      - name: Build the package
+        run: nix build --print-build-logs .#default
