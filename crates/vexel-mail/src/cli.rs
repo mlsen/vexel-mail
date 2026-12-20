@@ -14,7 +14,7 @@ use vexel_mail_core::{
 #[derive(Debug, Parser)]
 #[command(
     name = "vexel-mail",
-    about = "VEXEL Mail — Lightweight Wayland Mail Client (IMAP, Exchange 365, On-Prem EWS)"
+    about = "VEXEL Mail — Lightweight Wayland Mail Client (IMAP, Microsoft 365)"
 )]
 pub(crate) struct Cli {
     /// Theme override when running standalone (frappe, macchiato, mocha, latte)
@@ -675,4 +675,31 @@ pub(crate) fn desktop_exec_quote(path: &str) -> String {
     out.push('"');
     // The string-level escape (`\\` → `\`) is applied before the quoting rules.
     out.replace('\\', "\\\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{desktop_entry, desktop_exec_quote, DESKTOP_ENTRY_EXEC, DESKTOP_ENTRY_TEMPLATE};
+
+    #[test]
+    fn desktop_entry_gets_the_exec_path() {
+        assert!(DESKTOP_ENTRY_TEMPLATE.contains(DESKTOP_ENTRY_EXEC));
+        let entry = desktop_entry("/opt/vm");
+        assert!(entry.contains("\nExec=/opt/vm %u\n"), "{entry}");
+        assert!(entry.contains("\nComment[de]="), "{entry}");
+    }
+
+    #[test]
+    fn desktop_exec_paths_are_quoted() {
+        assert_eq!(
+            desktop_exec_quote("/usr/bin/vexel-mail"),
+            "/usr/bin/vexel-mail"
+        );
+        assert_eq!(
+            desktop_exec_quote("/home/a b/vexel-mail"),
+            "\"/home/a b/vexel-mail\""
+        );
+        assert_eq!(desktop_exec_quote("/opt/100%/vm"), "/opt/100%%/vm");
+        assert_eq!(desktop_exec_quote("/x/$y"), "\"/x/\\\\$y\"");
+    }
 }

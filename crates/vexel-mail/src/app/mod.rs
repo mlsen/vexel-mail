@@ -1,5 +1,6 @@
 mod actions;
 mod input;
+pub(crate) mod run;
 mod threads;
 mod wayland;
 
@@ -101,183 +102,183 @@ pub(super) struct RepeatKey {
 }
 
 pub(crate) struct MailApp {
-    pub(crate) registry_state: RegistryState,
+    registry_state: RegistryState,
     #[allow(dead_code)]
-    pub(crate) compositor_state: CompositorState,
-    pub(crate) output_state: OutputState,
-    pub(crate) seat_state: SeatState,
-    pub(crate) shm: Shm,
+    compositor_state: CompositorState,
+    output_state: OutputState,
+    seat_state: SeatState,
+    shm: Shm,
     #[allow(dead_code)]
-    pub(crate) xdg_shell: XdgShell,
+    xdg_shell: XdgShell,
 
-    pub(crate) window: Window,
-    pub(crate) pool: SlotPool,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) scale: SurfaceScale,
-    pub(crate) configured: bool,
-    pub(crate) dirty: bool,
-    pub(crate) exit: bool,
-    pub(crate) frame_pending_since: Option<Instant>,
+    window: Window,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    scale: SurfaceScale,
+    configured: bool,
+    dirty: bool,
+    exit: bool,
+    frame_pending_since: Option<Instant>,
 
-    pub(crate) theme: Theme,
-    pub(crate) follow_wm_theme: bool,
-    pub(crate) appearance: AppearanceWatcher,
+    theme: Theme,
+    follow_wm_theme: bool,
+    appearance: AppearanceWatcher,
 
-    pub(crate) store: MailStore,
-    pub(crate) worker: SyncWorker,
-    pub(crate) waker: Option<Waker>,
-    pub(crate) syncing: bool,
+    store: MailStore,
+    worker: SyncWorker,
+    waker: Option<Waker>,
+    syncing: bool,
     /// "10:14" of the last finished sync, for the sync button.
-    pub(crate) last_sync: Option<String>,
+    last_sync: Option<String>,
 
-    pub(crate) accounts: Vec<Account>,
-    pub(crate) account_configs: Vec<AccountConfig>,
+    accounts: Vec<Account>,
+    account_configs: Vec<AccountConfig>,
     /// Account colours chosen in the settings (palette slot by account id).
-    pub(crate) account_colors: HashMap<String, usize>,
+    account_colors: HashMap<String, usize>,
     /// File picker for the HTML signature (Einstellungen › Konten), runs on its own thread.
-    pub(crate) sig_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
+    sig_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
     /// File picker for importing a `.vcf` vCard file in Contacts.
-    pub(crate) vcard_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
+    vcard_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
     /// "Konto hinzufügen": provider lookup of the address, runs on its own thread.
-    pub(crate) discover_rx: Option<std::sync::mpsc::Receiver<vexel_mail_core::discover::Discovery>>,
-    pub(crate) account_unread: HashMap<String, usize>,
-    pub(crate) folders: Vec<Folder>,
-    pub(crate) counts: MailboxCounts,
-    pub(crate) mode: AppMode,
-    pub(crate) selection: FolderSelection,
-    pub(crate) filter: ListFilter,
-    pub(crate) messages: Vec<(Message, usize)>,
+    discover_rx: Option<std::sync::mpsc::Receiver<vexel_mail_core::discover::Discovery>>,
+    account_unread: HashMap<String, usize>,
+    folders: Vec<Folder>,
+    counts: MailboxCounts,
+    mode: AppMode,
+    selection: FolderSelection,
+    filter: ListFilter,
+    messages: Vec<(Message, usize)>,
     /// Rows the mail list loads from the cache; "Ältere laden" raises it.
-    pub(crate) list_limit: usize,
+    list_limit: usize,
     /// Server folders where "Ältere Nachrichten laden" found nothing more (this session).
-    pub(crate) older_exhausted: HashSet<String>,
+    older_exhausted: HashSet<String>,
     /// Whether the list footer still offers "Ältere Nachrichten laden".
-    pub(crate) older_available: bool,
-    pub(crate) selected_id: Option<String>,
-    pub(crate) selected_message: Option<Message>,
+    older_available: bool,
+    selected_id: Option<String>,
+    selected_message: Option<Message>,
     /// List index of the selection when it was last seen in `messages`; used to pick the
     /// neighbour after the selected mail left the list (deleted, archived, filtered out).
-    pub(crate) selected_idx: usize,
+    selected_idx: usize,
     /// Mails picked with Ctrl/Shift-click, Shift+↑/↓ or Ctrl+A; actions apply to all of them.
-    pub(crate) multi_selected: HashSet<String>,
+    multi_selected: HashSet<String>,
     /// Range start (list index) of a Shift selection, and its moving end.
-    pub(crate) multi_anchor: Option<usize>,
-    pub(crate) multi_cursor: Option<usize>,
+    multi_anchor: Option<usize>,
+    multi_cursor: Option<usize>,
     /// Delete/archive/move that can still be undone: hidden from the list, not yet moved.
-    pub(crate) undo: Option<UndoBatch>,
+    undo: Option<UndoBatch>,
     /// Recently sent mail waiting briefly for Undo Send before handing to the worker.
-    pub(crate) pending_send: Option<PendingSend>,
-    pub(crate) undo_send_secs: u64,
-    pub(crate) group_threads: bool,
-    pub(crate) thread_counts: HashMap<String, usize>,
+    pending_send: Option<PendingSend>,
+    undo_send_secs: u64,
+    group_threads: bool,
+    thread_counts: HashMap<String, usize>,
     /// With grouped threads: for each list row, the mails of its conversation it hides.
-    pub(crate) thread_members: HashMap<String, Vec<String>>,
+    thread_members: HashMap<String, Vec<String>>,
     /// Drafts whose sending failed, waiting to be reopened in compose.
     /// Drafts to reopen in compose, with the send time of a scheduled one.
-    pub(crate) failed_drafts:
+    failed_drafts:
         std::collections::VecDeque<(Box<OutgoingDraft>, Option<chrono::DateTime<Utc>>)>,
     /// Last crash-protection snapshot of the open compose window (time, content hash).
-    pub(crate) compose_autosave: Option<(Instant, u64)>,
+    compose_autosave: Option<(Instant, u64)>,
     /// Horizontal caret position kept across consecutive Up/Down presses in the compose body.
-    pub(crate) compose_goal_x: Option<f32>,
+    compose_goal_x: Option<f32>,
     /// Destructive button waiting for its confirming second click.
-    pub(crate) armed_delete: Option<UiHit>,
+    armed_delete: Option<UiHit>,
     /// Result channel of a running native file picker.
-    pub(crate) attach_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
+    attach_picker: Option<std::sync::mpsc::Receiver<PickerResult>>,
     /// The open picker inserts images into the text instead of attaching files.
-    pub(crate) attach_picker_inline: bool,
+    attach_picker_inline: bool,
     /// Default reminder lead time in minutes (config `reminder_minutes`; negative = off).
-    pub(crate) reminder_default: i64,
-    pub(crate) next_reminder_check: Instant,
+    reminder_default: i64,
+    next_reminder_check: Instant,
     /// Status line of a running "Anhang speichern unter" job.
-    pub(crate) save_job: Option<std::sync::mpsc::Receiver<String>>,
+    save_job: Option<std::sync::mpsc::Receiver<String>>,
     /// Running "Drucken / PDF" conversion (status line when done).
-    pub(crate) print_job: Option<std::sync::mpsc::Receiver<String>>,
+    print_job: Option<std::sync::mpsc::Receiver<String>>,
     /// Spell checker for compose, started when compose first opens.
-    pub(crate) spell: Option<spell::SpellChecker>,
-    pub(crate) spell_enabled: bool,
-    pub(crate) spell_lang: String,
-    pub(crate) spell_error_shown: bool,
+    spell: Option<spell::SpellChecker>,
+    spell_enabled: bool,
+    spell_lang: String,
+    spell_error_shown: bool,
     /// Opened (decrypted) mails of this session, by id: only in memory, never stored.
-    pub(crate) decrypted: HashMap<String, Message>,
-    pub(crate) decrypt_job: Option<std::sync::mpsc::Receiver<std::result::Result<Message, String>>>,
-    pub(crate) events: Vec<CalendarEvent>,
-    pub(crate) selected_event_id: Option<String>,
-    pub(crate) cal_view_mode: CalendarViewMode,
-    pub(crate) hidden_calendar_accounts: HashSet<String>,
-    pub(crate) cal_year: i32,
-    pub(crate) cal_month: u32,
-    pub(crate) cal_scroll: f32,
+    decrypted: HashMap<String, Message>,
+    decrypt_job: Option<std::sync::mpsc::Receiver<std::result::Result<Message, String>>>,
+    events: Vec<CalendarEvent>,
+    selected_event_id: Option<String>,
+    cal_view_mode: CalendarViewMode,
+    hidden_calendar_accounts: HashSet<String>,
+    cal_year: i32,
+    cal_month: u32,
+    cal_scroll: f32,
     /// Day the agenda should scroll to on the next frame (view switch, month navigation, a
     /// click in the mini month). Kept until events are loaded so a first sync still lands there.
-    pub(crate) cal_scroll_target: Option<NaiveDate>,
+    cal_scroll_target: Option<NaiveDate>,
     /// Day last clicked in the mini month: "+ Termin" proposes it.
-    pub(crate) cal_picked_day: Option<NaiveDate>,
-    pub(crate) contacts: Vec<Contact>,
-    pub(crate) contact_filter: ContactFilter,
-    pub(crate) selected_contact_id: Option<String>,
-    pub(crate) contacts_scroll: f32,
-    pub(crate) compact: bool,
-    pub(crate) settings: SettingsState,
+    cal_picked_day: Option<NaiveDate>,
+    contacts: Vec<Contact>,
+    contact_filter: ContactFilter,
+    selected_contact_id: Option<String>,
+    contacts_scroll: f32,
+    compact: bool,
+    settings: SettingsState,
     /// Desktop notification for new mail (config `notify_new_mail`).
-    pub(crate) notify_new_mail: bool,
+    notify_new_mail: bool,
     /// Mails fetched per folder (config `sync_limit`).
-    pub(crate) sync_limit: usize,
+    sync_limit: usize,
 
-    pub(crate) search_input: TextInput,
+    search_input: TextInput,
     /// Each mode's search text while another mode is shown (Mail, Calendar, Contacts): the
     /// field is shared, the searches are not.
-    pub(crate) parked_searches: [String; 3],
-    pub(crate) quick_reply_input: TextInput,
-    pub(crate) compose: ComposeState,
-    pub(crate) account_modal: AccountModalState,
-    pub(crate) move_modal: MoveFolderModalState,
-    pub(crate) folder_modal: FolderModalState,
+    parked_searches: [String; 3],
+    quick_reply_input: TextInput,
+    compose: ComposeState,
+    account_modal: AccountModalState,
+    move_modal: MoveFolderModalState,
+    folder_modal: FolderModalState,
     /// Mails waiting in the outbox, and whether its dialog is open.
-    pub(crate) outbox: Vec<OutboxItem>,
-    pub(crate) outbox_open: bool,
-    pub(crate) next_outbox_flush: Instant,
+    outbox: Vec<OutboxItem>,
+    outbox_open: bool,
+    next_outbox_flush: Instant,
     /// Other mails of the open mail's thread, and the mail (and its cache revision) they
     /// were looked up for.
-    pub(crate) conversation: Vec<Message>,
-    pub(crate) conversation_for: Option<(String, u64)>,
-    pub(crate) store_revision: u64,
-    pub(crate) event_modal: NewEventModalState,
-    pub(crate) contact_modal: NewContactModalState,
-    pub(crate) source_modal: SourceModalState,
-    pub(crate) context_menu: ContextMenuState,
-    pub(crate) focus: FocusTarget,
+    conversation: Vec<Message>,
+    conversation_for: Option<(String, u64)>,
+    store_revision: u64,
+    event_modal: NewEventModalState,
+    contact_modal: NewContactModalState,
+    source_modal: SourceModalState,
+    context_menu: ContextMenuState,
+    focus: FocusTarget,
 
-    pub(crate) list_scroll: f32,
-    pub(crate) reader_scroll: f32,
-    pub(crate) reader_selection: Option<ReaderSelection>,
-    pub(crate) reader_dragging: bool,
-    pub(crate) reader_last_click: Option<(Instant, (f32, f32), u8)>,
-    pub(crate) reader_find: ReaderFindState,
-    pub(crate) remote_images: RemoteImageCache,
-    pub(crate) remote_images_rev: u64,
-    pub(crate) allowed_image_messages: HashSet<String>,
-    pub(crate) allowed_image_senders: Vec<String>,
-    pub(crate) sidebar_width: Option<f32>,
-    pub(crate) list_width: Option<f32>,
-    pub(crate) splitter_drag: Option<SplitterDrag>,
-    pub(crate) status_msg: String,
-    pub(crate) status_until: Option<Instant>,
-    pub(crate) last_title: String,
+    list_scroll: f32,
+    reader_scroll: f32,
+    reader_selection: Option<ReaderSelection>,
+    reader_dragging: bool,
+    reader_last_click: Option<(Instant, (f32, f32), u8)>,
+    reader_find: ReaderFindState,
+    remote_images: RemoteImageCache,
+    remote_images_rev: u64,
+    allowed_image_messages: HashSet<String>,
+    allowed_image_senders: Vec<String>,
+    sidebar_width: Option<f32>,
+    list_width: Option<f32>,
+    splitter_drag: Option<SplitterDrag>,
+    status_msg: String,
+    status_until: Option<Instant>,
+    last_title: String,
 
-    pub(crate) text_engine: TextEngine,
-    pub(crate) renderer: MailRenderer,
-    pub(crate) canvas: Option<Canvas>,
-    pub(crate) shm_argb: Vec<u8>,
+    text_engine: TextEngine,
+    renderer: MailRenderer,
+    canvas: Option<Canvas>,
+    shm_argb: Vec<u8>,
 
-    pub(crate) pointer: Option<wl_pointer::WlPointer>,
-    pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
-    pub(crate) modifiers: Modifiers,
-    pub(crate) key_repeater: KeyRepeater<RepeatKey>,
-    pub(crate) nav_repeater: KeyRepeater<Keysym>,
-    pub(crate) pointer_pos: (f32, f32),
-    pub(crate) hovered_hit: Option<UiHit>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    modifiers: Modifiers,
+    key_repeater: KeyRepeater<RepeatKey>,
+    nav_repeater: KeyRepeater<Keysym>,
+    pointer_pos: (f32, f32),
+    hovered_hit: Option<UiHit>,
 }
 
 impl MailApp {
@@ -1429,3 +1430,6 @@ fn remote_images_allowed(
         .any(|f| f.id == msg.folder_id && f.role == FolderRole::Spam);
     !in_spam && image_sender_listed(allowed_senders, &msg.sender_email)
 }
+
+#[cfg(test)]
+mod tests;
