@@ -1386,14 +1386,14 @@ impl MailApp {
             if utc_now < at || utc_now > ev.start_at + chrono::Duration::minutes(5) {
                 continue;
             }
-            if self
+            // Claimed before notifying: the daemon may be checking the same reminder.
+            if !self
                 .store
-                .reminder_fired(&ev.id, ev.start_at)
-                .unwrap_or(true)
+                .claim_reminder(&ev.id, ev.start_at)
+                .unwrap_or(false)
             {
                 continue;
             }
-            let _ = self.store.mark_reminder_fired(&ev.id, ev.start_at);
             let (summary, body) = reminder_text(&ev, utc_now);
             send_desktop_notification(&t("mail.common.app_name"), &summary, &body);
             self.set_status(format!("🔔 {summary}"));

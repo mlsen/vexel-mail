@@ -1825,8 +1825,10 @@ impl MailStore {
             .is_some())
     }
 
-    pub fn mark_reminder_fired(&self, event_id: &str, start_at: DateTime<Utc>) -> Result<()> {
-        self.conn.execute(
+    /// Records the reminder of this occurrence as shown and says whether this call did it:
+    /// whoever claims it shows it, so the window and the daemon never both notify.
+    pub fn claim_reminder(&self, event_id: &str, start_at: DateTime<Utc>) -> Result<bool> {
+        let inserted = self.conn.execute(
             "INSERT OR IGNORE INTO reminders_fired (event_id, start_at) VALUES (?1, ?2)",
             params![event_id, start_at.to_rfc3339()],
         )?;
@@ -1836,7 +1838,7 @@ impl MailStore {
             "DELETE FROM reminders_fired WHERE start_at < ?1",
             params![cutoff],
         )?;
-        Ok(())
+        Ok(inserted == 1)
     }
 
     pub fn list_events(&self, search: &str) -> Result<Vec<CalendarEvent>> {
