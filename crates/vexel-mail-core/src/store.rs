@@ -451,7 +451,6 @@ impl MailStore {
         Ok(out)
     }
 
-    /// `(Message-ID, References)` of a stored mail, if known.
     /// The conversation root (first `References` entry, else the own Message-ID) of each of
     /// `ids` that has thread headers.
     pub fn thread_roots(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
@@ -487,6 +486,7 @@ impl MailStore {
         Ok(out)
     }
 
+    /// `(Message-ID, References)` of a stored mail, if known.
     pub fn thread_headers(&self, message_id: &str) -> Result<Option<(String, String)>> {
         Ok(self
             .conn

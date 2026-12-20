@@ -174,7 +174,6 @@ pub(crate) struct MailApp {
     thread_counts: HashMap<String, usize>,
     /// With grouped threads: for each list row, the mails of its conversation it hides.
     thread_members: HashMap<String, Vec<String>>,
-    /// Drafts whose sending failed, waiting to be reopened in compose.
     /// Drafts to reopen in compose, with the send time of a scheduled one.
     failed_drafts: std::collections::VecDeque<(Box<OutgoingDraft>, Option<chrono::DateTime<Utc>>)>,
     /// Last crash-protection snapshot of the open compose window (time, content hash).

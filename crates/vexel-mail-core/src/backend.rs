@@ -24,8 +24,6 @@ pub fn sync_limit_for_role(role: FolderRole, max_per_folder: usize) -> usize {
     }
 }
 
-/// Seeds realistic multi-account demo data when the SQLite cache is empty so first-run UX
-/// and offline UI testing work out of the box.
 /// "Sa, 19.12. · 12:00 – 12:45" in local time, as an invite in a mail shows it.
 fn demo_when_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     const DAYS: [&str; 7] = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
@@ -39,6 +37,8 @@ fn demo_when_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     )
 }
 
+/// Seeds realistic multi-account demo data when the SQLite cache is empty so first-run UX
+/// and offline UI testing work out of the box.
 pub fn seed_demo_data_if_empty(store: &MailStore) -> Result<bool> {
     if !store.list_accounts()?.is_empty() {
         return Ok(false);
