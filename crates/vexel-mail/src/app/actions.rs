@@ -2468,9 +2468,8 @@ impl MailApp {
             }
             UiHit::ToggleThreads => {
                 self.group_threads = !self.group_threads;
-                let mut cfg = AppConfig::load_or_default();
-                cfg.group_threads = self.group_threads;
-                let _ = cfg.save_default();
+                let on = self.group_threads;
+                self.update_config(|cfg| cfg.group_threads = on);
                 self.list_scroll = 0.0;
                 self.clear_multi_selection();
                 self.reload_from_store();
@@ -3146,11 +3145,14 @@ impl MailApp {
             UiHit::TrustImageSender => {
                 if let Some(msg) = self.selected_message().cloned() {
                     self.allowed_image_messages.insert(msg.id.clone());
-                    let mut cfg = AppConfig::load_or_default();
-                    if cfg.allow_image_sender(&msg.sender_email) {
-                        let _ = cfg.save_default();
-                    }
-                    self.allowed_image_senders = cfg.allowed_image_senders;
+                    let sender = msg.sender_email.clone();
+                    self.update_config(|cfg| {
+                        cfg.allow_image_sender(&sender);
+                    });
+                    vexel_mail_core::config::add_image_sender(
+                        &mut self.allowed_image_senders,
+                        &sender,
+                    );
                     self.request_allowed_images();
                     self.set_status(tf(
                         "mail.app.status.images_trusted",

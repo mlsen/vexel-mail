@@ -80,6 +80,11 @@ fn main() {
     let mailto_intent = cli.mailto_uri.as_deref().and_then(parse_mailto_uri);
 
     let cfg = AppConfig::load_or_default();
+    // A broken config.toml runs on defaults; say so instead of looking like a fresh install.
+    let config_problem = AppConfig::load_for_update()
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
     let db_path = if cli.demo {
         std::env::temp_dir().join("vexel-mail-demo.db")
     } else {
@@ -273,7 +278,7 @@ fn main() {
         sidebar_width: cfg.sidebar_width,
         list_width: cfg.list_width,
         splitter_drag: None,
-        status_msg: String::new(),
+        status_msg: config_problem,
         status_until: None,
         last_title: "VEXEL Mail".into(),
         text_engine: TextEngine::new(),

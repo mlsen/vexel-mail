@@ -346,6 +346,8 @@ pub struct AppConfig {
 /// Local filter rule evaluated on newly synced inbox mail (configured in `config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailRule {
+    /// Label for logs; optional, so a rule written by hand without one still parses.
+    #[serde(default)]
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -416,22 +418,28 @@ impl AppConfig {
     }
 
     pub fn is_image_sender_allowed(&self, email: &str) -> bool {
-        let needle = email.trim().to_ascii_lowercase();
-        !needle.is_empty()
-            && self
-                .allowed_image_senders
-                .iter()
-                .any(|s| s.trim().eq_ignore_ascii_case(&needle))
+        image_sender_listed(&self.allowed_image_senders, email)
     }
 
     pub fn allow_image_sender(&mut self, email: &str) -> bool {
-        let clean = email.trim().to_ascii_lowercase();
-        if clean.is_empty() || self.is_image_sender_allowed(&clean) {
-            return false;
-        }
-        self.allowed_image_senders.push(clean);
-        true
+        add_image_sender(&mut self.allowed_image_senders, email)
     }
+}
+
+/// Whether `email` is in a list of senders whose remote images load automatically.
+pub fn image_sender_listed(list: &[String], email: &str) -> bool {
+    let needle = email.trim();
+    !needle.is_empty() && list.iter().any(|s| s.trim().eq_ignore_ascii_case(needle))
+}
+
+/// Adds `email` (normalised) to such a list; `false` if it was empty or already there.
+pub fn add_image_sender(list: &mut Vec<String>, email: &str) -> bool {
+    let clean = email.trim().to_ascii_lowercase();
+    if clean.is_empty() || image_sender_listed(list, &clean) {
+        return false;
+    }
+    list.push(clean);
+    true
 }
 
 fn default_true() -> bool {
@@ -635,5 +643,36 @@ mod atomic_write_tests {
         // No temp files left behind.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rule_and_sender_tests {
+    use super::*;
+
+    #[test]
+    fn a_hand_written_rule_without_name_still_parses() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+            [[rules]]
+            from_contains = "newsletter@"
+            mark_read = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.rules.len(), 1);
+        assert!(cfg.rules[0].enabled && cfg.rules[0].mark_read);
+        assert!(cfg.rules[0].name.is_empty());
+    }
+
+    #[test]
+    fn image_senders_are_matched_case_insensitively_and_not_duplicated() {
+        let mut list = Vec::new();
+        assert!(add_image_sender(&mut list, " News@Example.org "));
+        assert!(!add_image_sender(&mut list, "news@example.org"));
+        assert!(!add_image_sender(&mut list, "  "));
+        assert!(image_sender_listed(&list, "NEWS@example.ORG"));
+        assert!(!image_sender_listed(&list, "other@example.org"));
+        assert_eq!(list, vec!["news@example.org".to_string()]);
     }
 }
