@@ -4,7 +4,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use imap::extensions::idle::WaitOutcome;
 use imap::types::{Flag, NameAttribute};
@@ -34,7 +34,9 @@ const SESSION_POOL_TTL: Duration = Duration::from_secs(45);
 
 struct PooledSession {
     session: ImapSession,
-    returned_at: Instant,
+    /// Wall-clock time: `Instant` stands still during suspend, so after a resume a long dead
+    /// connection would look fresh.
+    returned_at: std::time::SystemTime,
 }
 
 fn session_pool() -> &'static Mutex<HashMap<String, PooledSession>> {
@@ -60,8 +62,16 @@ impl XOAuth2Auth {
 impl imap::Authenticator for XOAuth2Auth {
     type Response = String;
 
-    fn process(&self, _data: &[u8]) -> Self::Response {
-        self.response_string()
+    /// The first (empty) challenge gets the credentials. A non-empty one is the server's
+    /// error report (RFC 7628 §3.2.3), which must be answered with an empty response to get
+    /// the final NO, instead of sending the token again.
+    fn process(&self, data: &[u8]) -> Self::Response {
+        if data.is_empty() {
+            self.response_string()
+        } else {
+            debug!(error = %String::from_utf8_lossy(data), "XOAUTH2 rejected by the server");
+            String::new()
+        }
     }
 }
 
@@ -172,32 +182,47 @@ impl ImapBackend {
     where
         F: FnOnce(&mut ImapSession) -> Result<T>,
     {
+        // Keyed by everything the session depends on: after the account's server or login
+        // changed, the old session is not reused.
+        let key = format!(
+            "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{:?}\u{1}{:?}",
+            self.cfg.id,
+            self.imap_host()?,
+            self.cfg.effective_imap_port(),
+            self.cfg.effective_username(),
+            self.cfg.effective_imap_tls(),
+            self.cfg.effective_imap_auth(),
+        );
         let cached = session_pool()
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(&self.cfg.id));
+            .and_then(|mut map| map.remove(&key));
+        let fresh = |p: &PooledSession| {
+            p.returned_at
+                .elapsed()
+                .is_ok_and(|age| age <= SESSION_POOL_TTL)
+        };
         let mut session = match cached {
-            Some(mut p) if p.returned_at.elapsed() <= SESSION_POOL_TTL => {
+            Some(mut p) if fresh(&p) => {
                 if p.session.noop().is_ok() {
                     p.session
                 } else {
                     self.connect()?
                 }
             }
-            Some(mut p) => {
-                let _ = p.session.logout();
-                self.connect()?
-            }
+            // Expired: most likely dead (NAT timeout, suspend); a LOGOUT would only wait for
+            // the read timeout. Dropping it closes the socket.
+            Some(_) => self.connect()?,
             None => self.connect()?,
         };
         let res = op(&mut session);
         if res.is_ok() {
             if let Ok(mut map) = session_pool().lock() {
                 map.insert(
-                    self.cfg.id.clone(),
+                    key,
                     PooledSession {
                         session,
-                        returned_at: Instant::now(),
+                        returned_at: std::time::SystemTime::now(),
                     },
                 );
             }

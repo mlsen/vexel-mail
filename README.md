@@ -23,6 +23,16 @@ Strikt getrennt in zwei Crates, damit die UI-Schicht jederzeit austauschbar blei
   - **Hintergrund-Daemon (`vexel-mail daemon`):** kopfloser Sync-Dienst für IMAP IDLE, geplante Postausgänge, Kalender-Erinnerungen & klickbare Desktop-Benachrichtigungen
   - **Shortcuts:** `Alt+1/2/3` (Mail/Kalender/Kontakte), `j`/`k` (Navigation), `/` (Suche), `Strg+F` (In Mail suchen), `Strg+C` (Markierten Text kopieren), `c` (Verfassen), `r` (Antworten), `a` (Allen antworten), `f` (Weiterleiten), `m` (Ordner), `s` (Markieren), `u` (Ungelesen), `e` (Archiv), `d` (Löschen), `!` (Spam / Kein Spam), `Strg+P` (Drucken / PDF), `F5` (Sync), `Alt+t` (Theme)
 
+## IMAP mit XOAUTH2 (z. B. Gmail)
+
+Bei `imap_auth = "xoauth2"` ist das „Passwort“ ein OAuth2-**Access-Token**, und das läuft nach etwa einer Stunde ab. Ein einmal gespeichertes Token funktioniert also nur kurz: Für den Dauerbetrieb muss `password_cmd` bei jedem Aufruf ein frisches Token ausgeben (z. B. [`oama`](https://github.com/pdobsan/oama) oder `mutt_oauth2.py`). VEXEL Mail ruft den Befehl bei jeder Verbindung auf. Für IMAP und SMTP gilt dasselbe Token.
+
+```toml
+[[accounts]]
+imap_auth = "xoauth2"
+password_cmd = "oama access ich@gmail.com"
+```
+
 ## Exchange 365 / Microsoft 365 einrichten (Entra ID)
 
 Da `vexel-mail` keine fest einprogrammierten App-Secrets enthält, registrierst du in deinem Microsoft Entra ID (Azure AD) Tenant einmalig eine schlanke Public-Client-App:
