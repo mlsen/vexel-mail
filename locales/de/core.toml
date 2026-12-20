@@ -149,7 +149,6 @@ mailbox_settings_permission = "{err} – bitte das Konto neu anmelden, damit die
 
 # Microsoft sign-in (OAuth2), incl. the page the browser shows afterwards.
 [mail.core.auth]
-tls_init_failed = "TLS-Initialisierung fehlgeschlagen: {err}"
 loopback_bind_failed = "Loopback-Port konnte nicht gebunden werden: {err}"
 invalid_oauth_url = "Ungültige OAuth2-URL: {err}"
 login_cancelled = "OAuth2-Login abgebrochen."

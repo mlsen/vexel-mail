@@ -11,7 +11,8 @@ use tracing::{debug, info, warn};
 use crate::backend::{sync_limit_for_role, SyncSummary};
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
-use crate::graph_auth::{ensure_valid_access_token, https_agent};
+use crate::graph_auth::ensure_valid_access_token;
+use crate::http::{self, HttpError};
 use crate::i18n::{t, tf, tnf};
 use crate::mime::{html_to_reader_text, sanitize_filename};
 use crate::model::{
@@ -897,19 +898,21 @@ impl GraphBackend {
     fn send_mime(&self, draft: &OutgoingDraft) -> Result<()> {
         let email = crate::imap_backend::build_mime_message(&self.cfg, draft, None, false)?;
         let b64 = BASE64_STD.encode(email.formatted());
-        let resp = https_agent()?
-            .post(&format!("{GRAPH_BASE}/me/sendMail"))
-            .set("Authorization", &format!("Bearer {}", self.access_token))
-            .set("Content-Type", "text/plain")
-            .send_string(&b64);
+        let auth = format!("Bearer {}", self.access_token);
+        let resp = http::send(
+            "POST",
+            &format!("{GRAPH_BASE}/me/sendMail"),
+            &[("Authorization", &auth), ("Content-Type", "text/plain")],
+            Some(b64.as_bytes()),
+        );
         match resp {
             Ok(_) => {
                 info!(account = %self.cfg.id, to = ?draft.to, "Exchange 365 MIME mail sent (signed/encrypted)");
                 Ok(())
             }
-            Err(ureq::Error::Status(code, r)) => Err(CoreError::Backend(format!(
+            Err(HttpError::Status(code, r)) => Err(CoreError::Backend(format!(
                 "Microsoft Graph POST HTTP {code}: {}",
-                extract_graph_error(&r.into_string().unwrap_or_default())
+                extract_graph_error(&http::text(r).unwrap_or_default())
             ))),
             Err(err) => Err(CoreError::Backend(tf(
                 "mail.core.graph.network_error",
@@ -1808,8 +1811,6 @@ impl From<GraphError> for CoreError {
 const GRAPH_MAX_ATTEMPTS: u32 = 3;
 const GRAPH_MAX_RETRY_WAIT_SECS: u64 = 30;
 
-/// Sends one Graph request, retrying on throttling (429) and transient 503/504 responses with
-/// the server's `Retry-After` (bounded), as Microsoft asks clients to do.
 enum ReplyError {
     /// The reply draft could not be created (original deleted/moved): nothing was sent.
     NoDraft(CoreError),
@@ -1817,40 +1818,43 @@ enum ReplyError {
     Failed(CoreError),
 }
 
+/// Sends one Graph request, retrying on throttling (429) and transient 503/504 responses with
+/// the server's `Retry-After` (bounded), as Microsoft asks clients to do.
 fn graph_request(
     method: &str,
     url: &str,
     token: &str,
     body: Option<&serde_json::Value>,
     prefer_utc: bool,
-) -> std::result::Result<ureq::Response, GraphError> {
-    let agent = https_agent().map_err(|e| GraphError {
-        status: None,
-        message: e.to_string(),
-    })?;
+) -> std::result::Result<http::Response, GraphError> {
+    let auth = format!("Bearer {token}");
+    let mut headers = vec![
+        ("Authorization", auth.as_str()),
+        ("Accept", "application/json"),
+    ];
+    if prefer_utc {
+        headers.push(("Prefer", "outlook.timezone=\"UTC\""));
+    }
+    let body = match body {
+        // Actions without a body (`/send`) still need `Content-Length: 0` or Graph answers 411.
+        Some(serde_json::Value::Null) => Some(Vec::new()),
+        Some(b) => {
+            headers.push(("Content-Type", "application/json"));
+            Some(serde_json::to_vec(b).map_err(|e| GraphError {
+                status: None,
+                message: tf("mail.core.graph.json_error", &[("err", &e.to_string())]),
+            })?)
+        }
+        None => None,
+    };
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let mut req = agent
-            .request(method, url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Accept", "application/json");
-        if prefer_utc {
-            req = req.set("Prefer", "outlook.timezone=\"UTC\"");
-        }
-        let resp = match body {
-            // Actions without a body (`/send`) still need `Content-Length: 0` or Graph
-            // answers 411.
-            Some(serde_json::Value::Null) => req.send_string(""),
-            Some(b) => req.set("Content-Type", "application/json").send_json(b),
-            None => req.call(),
-        };
-        match resp {
+        match http::send(method, url, &headers, body.as_deref()) {
             Ok(ok) => return Ok(ok),
-            Err(ureq::Error::Status(code, r)) => {
+            Err(HttpError::Status(code, r)) => {
                 if matches!(code, 429 | 503 | 504) && attempt < GRAPH_MAX_ATTEMPTS {
-                    let wait = r
-                        .header("Retry-After")
+                    let wait = http::header(&r, "Retry-After")
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .unwrap_or(2u64.pow(attempt))
                         .min(GRAPH_MAX_RETRY_WAIT_SECS);
@@ -1858,7 +1862,7 @@ fn graph_request(
                     std::thread::sleep(std::time::Duration::from_secs(wait));
                     continue;
                 }
-                let txt = r.into_string().unwrap_or_default();
+                let txt = http::text(r).unwrap_or_default();
                 let verb = if method == "GET" {
                     String::new()
                 } else {
@@ -1885,8 +1889,8 @@ fn graph_request(
     }
 }
 
-fn parse_graph_json<T: for<'de> Deserialize<'de>>(resp: ureq::Response) -> Result<T> {
-    resp.into_json().map_err(|e| {
+fn parse_graph_json<T: for<'de> Deserialize<'de>>(resp: http::Response) -> Result<T> {
+    http::json(resp).map_err(|e| {
         CoreError::Backend(tf("mail.core.graph.json_error", &[("err", &e.to_string())]))
     })
 }
@@ -1909,7 +1913,7 @@ fn graph_get_json_status<T: for<'de> Deserialize<'de>>(
     token: &str,
 ) -> std::result::Result<T, GraphError> {
     let resp = graph_request("GET", url, token, None, false)?;
-    resp.into_json().map_err(|e| GraphError {
+    http::json(resp).map_err(|e| GraphError {
         status: None,
         message: tf("mail.core.graph.json_error", &[("err", &e.to_string())]),
     })

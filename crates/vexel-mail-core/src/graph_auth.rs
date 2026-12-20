@@ -1,7 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -14,28 +13,12 @@ use uuid::Uuid;
 
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
+use crate::http::{self, HttpError};
 use crate::i18n::{t, tf};
 use crate::secrets::{CredentialStore, SecretStorageKind};
 
 pub const GRAPH_SCOPES: &str =
     "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite MailboxSettings.ReadWrite";
-
-/// Shared HTTPS-capable `ureq::Agent` backed by `native-tls` (system CA store + connection pooling).
-pub(crate) fn https_agent() -> Result<&'static ureq::Agent> {
-    static AGENT: OnceLock<std::result::Result<ureq::Agent, String>> = OnceLock::new();
-    let res = AGENT.get_or_init(|| {
-        let connector = native_tls::TlsConnector::new()
-            .map_err(|e| tf("mail.core.auth.tls_init_failed", &[("err", &e.to_string())]))?;
-        Ok(ureq::AgentBuilder::new()
-            .tls_connector(Arc::new(connector))
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(45))
-            .timeout_write(Duration::from_secs(30))
-            .user_agent("vexel-mail/0.1")
-            .build())
-    });
-    res.as_ref().map_err(|e| CoreError::Backend(e.clone()))
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthTokenBundle {
@@ -275,14 +258,17 @@ fn exchange_auth_code(
     verifier: &str,
 ) -> Result<OAuthTokenBundle> {
     let url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
-    let resp = https_agent()?.post(&url).send_form(&[
-        ("client_id", client_id),
-        ("grant_type", "authorization_code"),
-        ("code", code),
-        ("redirect_uri", redirect_uri),
-        ("code_verifier", verifier),
-        ("scope", GRAPH_SCOPES),
-    ]);
+    let resp = http::post_form(
+        &url,
+        &[
+            ("client_id", client_id),
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", verifier),
+            ("scope", GRAPH_SCOPES),
+        ],
+    );
     parse_token_response(resp)
 }
 
@@ -290,12 +276,13 @@ fn exchange_auth_code(
 pub fn start_device_code(tenant_id: &str, client_id: &str) -> Result<DeviceCodePrompt> {
     let tenant = normalize_tenant(tenant_id);
     let url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/devicecode");
-    let resp = https_agent()?
-        .post(&url)
-        .send_form(&[("client_id", client_id.trim()), ("scope", GRAPH_SCOPES)]);
+    let resp = http::post_form(
+        &url,
+        &[("client_id", client_id.trim()), ("scope", GRAPH_SCOPES)],
+    );
     match resp {
         Ok(ok) => {
-            let parsed: DeviceCodeResponse = ok.into_json().map_err(|e| {
+            let parsed: DeviceCodeResponse = http::json(ok).map_err(|e| {
                 CoreError::Backend(tf(
                     "mail.core.auth.device_code_invalid_response",
                     &[("err", &e.to_string())],
@@ -310,8 +297,8 @@ pub fn start_device_code(tenant_id: &str, client_id: &str) -> Result<DeviceCodeP
                 expires_in_secs: parsed.expires_in.max(60),
             })
         }
-        Err(ureq::Error::Status(code, r)) => {
-            let body = r.into_string().unwrap_or_default();
+        Err(HttpError::Status(code, r)) => {
+            let body = http::text(r).unwrap_or_default();
             Err(CoreError::Backend(format_oauth_error(
                 &t("mail.core.auth.device_code_failed"),
                 code,
@@ -350,16 +337,19 @@ pub fn poll_device_code(
             )));
         }
 
-        let resp = https_agent()?.post(&url).send_form(&[
-            ("client_id", client_id.trim()),
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("device_code", prompt.device_code.as_str()),
-        ]);
+        let resp = http::post_form(
+            &url,
+            &[
+                ("client_id", client_id.trim()),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", prompt.device_code.as_str()),
+            ],
+        );
 
         match resp {
             Ok(ok) => return parse_token_response(Ok(ok)),
-            Err(ureq::Error::Status(code, r)) => {
-                let body = r.into_string().unwrap_or_default();
+            Err(HttpError::Status(code, r)) => {
+                let body = http::text(r).unwrap_or_default();
                 if let Ok(err_obj) = serde_json::from_str::<OAuthErrorBody>(&body) {
                     match err_obj.error.as_str() {
                         "authorization_pending" => continue,
@@ -422,11 +412,14 @@ pub fn ensure_valid_access_token(cfg: &AccountConfig, secrets: &CredentialStore)
     debug!(account = %cfg.id, "refreshing Microsoft Graph OAuth2 token");
     let url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
     // Omit `scope` on refresh so existing tokens granted before Calendar/Contacts scopes keep refreshing seamlessly.
-    let resp = https_agent()?.post(&url).send_form(&[
-        ("client_id", client_id),
-        ("grant_type", "refresh_token"),
-        ("refresh_token", refresh_tok),
-    ]);
+    let resp = http::post_form(
+        &url,
+        &[
+            ("client_id", client_id),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_tok),
+        ],
+    );
     let mut refreshed = parse_token_response(resp)?;
     if refreshed.refresh_token.is_none() {
         refreshed.refresh_token = Some(refresh_tok.to_string());
@@ -437,11 +430,11 @@ pub fn ensure_valid_access_token(cfg: &AccountConfig, secrets: &CredentialStore)
 }
 
 fn parse_token_response(
-    resp: std::result::Result<ureq::Response, ureq::Error>,
+    resp: std::result::Result<http::Response, HttpError>,
 ) -> Result<OAuthTokenBundle> {
     match resp {
         Ok(ok) => {
-            let tok: TokenEndpointResponse = ok.into_json().map_err(|e| {
+            let tok: TokenEndpointResponse = http::json(ok).map_err(|e| {
                 CoreError::Backend(tf(
                     "mail.core.auth.token_invalid_response",
                     &[("err", &e.to_string())],
@@ -453,8 +446,8 @@ fn parse_token_response(
                 expires_at_unix: now_unix() + tok.expires_in.max(60),
             })
         }
-        Err(ureq::Error::Status(code, r)) => {
-            let body = r.into_string().unwrap_or_default();
+        Err(HttpError::Status(code, r)) => {
+            let body = http::text(r).unwrap_or_default();
             Err(CoreError::Backend(format_oauth_error(
                 &t("mail.core.auth.token_error"),
                 code,
@@ -566,11 +559,6 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(pkce_s256_challenge(verifier), expected);
-    }
-
-    #[test]
-    fn https_agent_initializes_with_native_tls() {
-        assert!(https_agent().is_ok());
     }
 
     #[test]

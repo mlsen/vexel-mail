@@ -6,11 +6,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Read;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::IpAddr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use crate::waker::Waker;
 
@@ -303,21 +306,28 @@ impl RemoteImageCache {
 }
 
 /// Resolves only to public unicast addresses, for the host of every request and redirect.
+#[derive(Debug)]
 struct PublicOnly;
 
-impl ureq::Resolver for PublicOnly {
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
-        let addrs: Vec<SocketAddr> = netloc
-            .to_socket_addrs()?
-            .filter(|a| is_public_ip(a.ip()))
-            .collect();
-        if addrs.is_empty() {
-            return Err(std::io::Error::new(
+impl Resolver for PublicOnly {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let all = DefaultResolver::default().resolve(uri, config, timeout)?;
+        let mut public = self.empty();
+        for addr in all.iter().filter(|a| is_public_ip(a.ip())) {
+            public.push(*addr);
+        }
+        if public.is_empty() {
+            return Err(ureq::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "remote images are only loaded from public addresses",
-            ));
+            )));
         }
-        Ok(addrs)
+        Ok(public)
     }
 }
 
@@ -354,24 +364,31 @@ pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn fetch_and_decode(url: &str) -> Option<DecodedImage> {
-    let agent = ureq::AgentBuilder::new()
-        .resolver(PublicOnly)
-        .timeout(FETCH_TIMEOUT)
-        .timeout_connect(Duration::from_secs(5))
-        .redirects(3)
+/// An agent that only connects to public addresses. No proxy from the environment: the
+/// resolver would then check the proxy, not the image's host.
+fn image_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .tls_config(vexel_mail_core::http::tls_config())
+        .proxy(None)
+        .timeout_global(Some(FETCH_TIMEOUT))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .max_redirects(3)
+        .user_agent("VEXEL-Mail/0.1")
         .build();
-    let resp = agent
+    ureq::Agent::with_parts(config, DefaultConnector::new(), PublicOnly)
+}
+
+fn fetch_and_decode(url: &str) -> Option<DecodedImage> {
+    let bytes = image_agent()
         .get(url)
-        .set("User-Agent", "VEXEL-Mail/0.1")
         .call()
+        .ok()?
+        .into_body()
+        .into_with_config()
+        .limit(MAX_IMAGE_BYTES as u64)
+        .read_to_vec()
         .ok()?;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take((MAX_IMAGE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+    if bytes.is_empty() {
         return None;
     }
     decode_image_bytes(&bytes)
@@ -569,7 +586,14 @@ mod tests {
         for open in ["93.184.216.34", "2606:2800:220:1::1"] {
             assert!(is_public_ip(open.parse().unwrap()), "{open}");
         }
-        assert!(ureq::Resolver::resolve(&PublicOnly, "127.0.0.1:80").is_err());
+        let err = image_agent()
+            .get("http://127.0.0.1:9/a.png")
+            .call()
+            .unwrap_err();
+        assert!(
+            matches!(&err, ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "{err}"
+        );
     }
 
     #[test]

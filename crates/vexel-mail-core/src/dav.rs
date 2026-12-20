@@ -13,7 +13,7 @@ use tracing::{debug, info};
 
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
-use crate::graph_auth::https_agent;
+use crate::http::{self, HttpError};
 use crate::i18n::{t, tf};
 use crate::ical_edit;
 use crate::model::{CalendarEvent, Contact, ContactSource, EventResponseStatus, NewEventDraft};
@@ -53,24 +53,24 @@ impl DavClient {
                 &[("url", url)],
             )));
         }
-        let mut req = https_agent()?
-            .request(method, url)
-            .set("Authorization", &self.auth)
-            .set("Content-Type", "application/xml; charset=utf-8");
+        let mut headers = vec![
+            ("Authorization", self.auth.as_str()),
+            ("Content-Type", "application/xml; charset=utf-8"),
+        ];
         if let Some(d) = depth {
-            req = req.set("Depth", d);
+            headers.push(("Depth", d));
         }
-        match req.send_string(body) {
-            Ok(resp) => resp.into_string().map_err(|e| {
+        match http::send(method, url, &headers, Some(body.as_bytes())) {
+            Ok(resp) => http::text(resp).map_err(|e| {
                 CoreError::Backend(tf(
                     "mail.core.dav.unreadable_response",
                     &[("err", &e.to_string())],
                 ))
             }),
-            Err(ureq::Error::Status(401, _)) => {
+            Err(HttpError::Status(401, _)) => {
                 Err(CoreError::Backend(t("mail.core.dav.login_rejected")))
             }
-            Err(ureq::Error::Status(code, _)) => Err(CoreError::Backend(format!(
+            Err(HttpError::Status(code, _)) => Err(CoreError::Backend(format!(
                 "DAV {method} {url}: HTTP {code}"
             ))),
             Err(err) => Err(CoreError::Backend(tf(
@@ -294,14 +294,10 @@ impl DavClient {
 
     /// The resource at `url` and its ETag (`None` once it is gone).
     fn get_object(&self, url: &str) -> Result<Option<(String, Option<String>)>> {
-        let resp = https_agent()?
-            .get(url)
-            .set("Authorization", &self.auth)
-            .call();
-        match resp {
+        match http::send("GET", url, &[("Authorization", &self.auth)], None) {
             Ok(r) => {
-                let etag = r.header("ETag").map(str::to_string);
-                let body = r.into_string().map_err(|e| {
+                let etag = http::header(&r, "ETag").map(str::to_string);
+                let body = http::text(r).map_err(|e| {
                     CoreError::Backend(tf(
                         "mail.core.dav.unreadable_response",
                         &[("err", &e.to_string())],
@@ -309,7 +305,7 @@ impl DavClient {
                 })?;
                 Ok(Some((body, etag)))
             }
-            Err(ureq::Error::Status(404 | 410, _)) => Ok(None),
+            Err(HttpError::Status(404 | 410, _)) => Ok(None),
             Err(err) => Err(dav_error("GET", err)),
         }
     }
@@ -323,28 +319,27 @@ impl DavClient {
         body: &str,
         etag: Option<&str>,
     ) -> Result<()> {
-        let mut req = https_agent()?
-            .request("PUT", url)
-            .set("Authorization", &self.auth)
-            .set("Content-Type", content_type);
-        req = match etag {
-            Some(tag) => req.set("If-Match", tag),
-            None => req.set("If-None-Match", "*"),
+        let condition = match etag {
+            Some(tag) => ("If-Match", tag),
+            None => ("If-None-Match", "*"),
         };
-        req.send_string(body)
+        let headers = [
+            ("Authorization", self.auth.as_str()),
+            ("Content-Type", content_type),
+            condition,
+        ];
+        http::send("PUT", url, &headers, Some(body.as_bytes()))
             .map(|_| ())
             .map_err(|e| dav_error("PUT", e))
     }
 
     fn delete_object(&self, url: &str, etag: Option<&str>) -> Result<()> {
-        let mut req = https_agent()?
-            .request("DELETE", url)
-            .set("Authorization", &self.auth);
+        let mut headers = vec![("Authorization", self.auth.as_str())];
         if let Some(tag) = etag {
-            req = req.set("If-Match", tag);
+            headers.push(("If-Match", tag));
         }
-        match req.call() {
-            Ok(_) | Err(ureq::Error::Status(404 | 410, _)) => Ok(()),
+        match http::send("DELETE", url, &headers, None) {
+            Ok(_) | Err(HttpError::Status(404 | 410, _)) => Ok(()),
             Err(err) => Err(dav_error("DELETE", err)),
         }
     }
@@ -533,11 +528,11 @@ impl DavClient {
     }
 }
 
-fn dav_error(method: &str, err: ureq::Error) -> CoreError {
+fn dav_error(method: &str, err: HttpError) -> CoreError {
     match err {
-        ureq::Error::Status(401, _) => CoreError::Backend(t("mail.core.dav.login_rejected")),
-        ureq::Error::Status(412, _) => CoreError::Backend(t("mail.core.dav.changed_on_server")),
-        ureq::Error::Status(code, _) => CoreError::Backend(format!("DAV {method}: HTTP {code}")),
+        HttpError::Status(401, _) => CoreError::Backend(t("mail.core.dav.login_rejected")),
+        HttpError::Status(412, _) => CoreError::Backend(t("mail.core.dav.changed_on_server")),
+        HttpError::Status(code, _) => CoreError::Backend(format!("DAV {method}: HTTP {code}")),
         other => CoreError::Backend(tf(
             "mail.core.dav.network_error",
             &[("err", &other.to_string())],
