@@ -8,13 +8,14 @@ use std::collections::HashSet;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Utc};
 use tracing::{debug, info};
 
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
 use crate::graph_auth::https_agent;
 use crate::i18n::{t, tf};
+use crate::ical_edit;
 use crate::model::{CalendarEvent, Contact, ContactSource, EventResponseStatus, NewEventDraft};
 use crate::rich_html::parse_ics_events;
 use crate::secrets::CredentialStore;
@@ -291,6 +292,63 @@ impl DavClient {
         Ok(seen.len())
     }
 
+    /// The resource at `url` and its ETag (`None` once it is gone).
+    fn get_object(&self, url: &str) -> Result<Option<(String, Option<String>)>> {
+        let resp = https_agent()?
+            .get(url)
+            .set("Authorization", &self.auth)
+            .call();
+        match resp {
+            Ok(r) => {
+                let etag = r.header("ETag").map(str::to_string);
+                let body = r.into_string().map_err(|e| {
+                    CoreError::Backend(tf(
+                        "mail.core.dav.unreadable_response",
+                        &[("err", &e.to_string())],
+                    ))
+                })?;
+                Ok(Some((body, etag)))
+            }
+            Err(ureq::Error::Status(404 | 410, _)) => Ok(None),
+            Err(err) => Err(dav_error("GET", err)),
+        }
+    }
+
+    /// `PUT`s an object: `etag: None` only creates (never overwrites), `Some(tag)` only
+    /// replaces that version, so a change someone made meanwhile is not overwritten.
+    fn put_object(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &str,
+        etag: Option<&str>,
+    ) -> Result<()> {
+        let mut req = https_agent()?
+            .request("PUT", url)
+            .set("Authorization", &self.auth)
+            .set("Content-Type", content_type);
+        req = match etag {
+            Some(tag) => req.set("If-Match", tag),
+            None => req.set("If-None-Match", "*"),
+        };
+        req.send_string(body)
+            .map(|_| ())
+            .map_err(|e| dav_error("PUT", e))
+    }
+
+    fn delete_object(&self, url: &str, etag: Option<&str>) -> Result<()> {
+        let mut req = https_agent()?
+            .request("DELETE", url)
+            .set("Authorization", &self.auth);
+        if let Some(tag) = etag {
+            req = req.set("If-Match", tag);
+        }
+        match req.call() {
+            Ok(_) | Err(ureq::Error::Status(404 | 410, _)) => Ok(()),
+            Err(err) => Err(dav_error("DELETE", err)),
+        }
+    }
+
     /// Creates an event in the first calendar at `url`; returns it for the local cache.
     pub fn create_event(
         &self,
@@ -309,24 +367,7 @@ impl DavClient {
             &format!("{}/", calendar.trim_end_matches('/')),
             &format!("{uid}.ics"),
         )?;
-        let resp = https_agent()?
-            .request("PUT", &target)
-            .set("Authorization", &self.auth)
-            .set("Content-Type", "text/calendar; charset=utf-8")
-            .set("If-None-Match", "*")
-            .send_string(&ics);
-        match resp {
-            Ok(_) => {}
-            Err(ureq::Error::Status(code, _)) => {
-                return Err(CoreError::Backend(format!("CalDAV PUT: HTTP {code}")))
-            }
-            Err(err) => {
-                return Err(CoreError::Backend(tf(
-                    "mail.core.dav.network_error",
-                    &[("err", &err.to_string())],
-                )))
-            }
-        }
+        self.put_object(&target, "text/calendar; charset=utf-8", &ics, None)?;
         let href = url::Url::parse(&target)
             .map(|u| u.path().to_string())
             .unwrap_or(target);
@@ -341,7 +382,7 @@ impl DavClient {
             location: draft.location.trim().to_string(),
             organizer_name: organizer.0.to_string(),
             organizer_email: organizer.1.to_string(),
-            is_all_day: false,
+            is_all_day: draft.all_day,
             response_status: EventResponseStatus::Organizer,
             body_preview: draft.body.clone(),
             meeting_url: None,
@@ -349,140 +390,134 @@ impl DavClient {
         })
     }
 
-    /// Updates an existing CalDAV event at its resource href (the part of `remote_id` before `#`).
+    /// Writes an edit of `original` back: the stored object is fetched, only the changed
+    /// properties are replaced (alarms, attendees, categories … stay), and it is written with
+    /// `If-Match`. An occurrence of a series gets its own override instead of moving the series.
     pub fn update_event(
         &self,
         base_url: &str,
-        remote_id: &str,
+        original: &CalendarEvent,
         draft: &NewEventDraft,
         organizer: (&str, &str),
     ) -> Result<CalendarEvent> {
-        let href = remote_id.split('#').next().unwrap_or(remote_id);
+        let (href, key) = original
+            .remote_id
+            .split_once('#')
+            .unwrap_or((&original.remote_id, ""));
         let target = resolve(base_url, href)?;
-        let uid = href
-            .rsplit('/')
-            .next()
-            .and_then(|s| s.strip_suffix(".ics"))
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| format!("{}@vexel-mail", uuid::Uuid::new_v4()));
-        let ics = event_ics(&uid, draft, organizer);
-        let resp = https_agent()?
-            .request("PUT", &target)
-            .set("Authorization", &self.auth)
-            .set("Content-Type", "text/calendar; charset=utf-8")
-            .send_string(&ics);
-        match resp {
-            Ok(_) => {}
-            Err(ureq::Error::Status(code, _)) => {
-                return Err(CoreError::Backend(format!("CalDAV PUT: HTTP {code}")))
-            }
-            Err(err) => {
-                return Err(CoreError::Backend(tf(
-                    "mail.core.dav.network_error",
-                    &[("err", &err.to_string())],
-                )))
-            }
-        }
-        let key = format!("{href}#{}", draft.start_at.to_rfc3339());
+        let (ics, etag) = self
+            .get_object(&target)?
+            .ok_or_else(|| CoreError::Backend(t("mail.core.dav.gone_on_server")))?;
+        let patched = patch_event_ics(&ics, original, draft, organizer)?;
+        self.put_object(
+            &target,
+            "text/calendar; charset=utf-8",
+            &patched.ics,
+            Some(etag.as_deref().unwrap_or("*")),
+        )?;
+        // Same key as the next sync gives it: occurrences keep theirs, single events are keyed
+        // by their start.
+        let key = if patched.occurrence {
+            key.to_string()
+        } else {
+            draft.start_at.to_rfc3339()
+        };
+        let key = format!("{href}#{key}");
         Ok(CalendarEvent {
             id: format!("dav-{}-{:016x}", self.account_id, fnv(&key)),
-            account_id: self.account_id.clone(),
             remote_id: key,
             title: draft.title.trim().to_string(),
             start_at: draft.start_at,
             end_at: draft.end_at,
             location: draft.location.trim().to_string(),
-            organizer_name: organizer.0.to_string(),
-            organizer_email: organizer.1.to_string(),
-            is_all_day: false,
-            response_status: EventResponseStatus::Organizer,
+            is_all_day: draft.all_day,
             body_preview: draft.body.clone(),
-            meeting_url: None,
-            reminder_minutes: None,
+            ..original.clone()
         })
     }
 
-    /// Deletes a CalDAV event at its resource href (HTTP DELETE).
-    pub fn delete_event(&self, base_url: &str, remote_id: &str) -> Result<()> {
-        let href = remote_id.split('#').next().unwrap_or(remote_id);
+    /// Deletes an event: a single event's resource, or for an occurrence of a series just that
+    /// occurrence (`EXDATE`).
+    pub fn delete_event(&self, base_url: &str, original: &CalendarEvent) -> Result<()> {
+        let href = original
+            .remote_id
+            .split_once('#')
+            .map_or(original.remote_id.as_str(), |(h, _)| h);
         if href.is_empty() || !href.contains('/') {
             return Ok(());
         }
         let target = resolve(base_url, href)?;
-        let resp = https_agent()?
-            .request("DELETE", &target)
-            .set("Authorization", &self.auth)
-            .call();
-        match resp {
-            Ok(_) | Err(ureq::Error::Status(404 | 410, _)) => Ok(()),
-            Err(ureq::Error::Status(code, _)) => {
-                Err(CoreError::Backend(format!("CalDAV DELETE: HTTP {code}")))
-            }
-            Err(err) => Err(CoreError::Backend(tf(
-                "mail.core.dav.network_error",
-                &[("err", &err.to_string())],
-            ))),
+        let Some((ics, etag)) = self.get_object(&target)? else {
+            return Ok(());
+        };
+        match exclude_occurrence(&ics, original) {
+            Some(rest) => self.put_object(
+                &target,
+                "text/calendar; charset=utf-8",
+                &rest,
+                Some(etag.as_deref().unwrap_or("*")),
+            ),
+            None => self.delete_object(&target, etag.as_deref()),
         }
     }
 
-    /// Creates or updates a contact via CardDAV (`PUT <uid>.vcf`).
-    pub fn upsert_contact(&self, url: &str, ct: &Contact) -> Result<Contact> {
-        let (target, uid, href) = if !ct.remote_id.is_empty() && ct.remote_id.contains('/') {
-            let target = resolve(url, &ct.remote_id)?;
-            let uid = ct
-                .remote_id
-                .rsplit('/')
-                .next()
-                .and_then(|s| s.strip_suffix(".vcf"))
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| format!("{}@vexel-mail", uuid::Uuid::new_v4()));
-            (target, uid, ct.remote_id.clone())
-        } else {
-            let book = self
-                .find_collections(url, Collection::AddressBook)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    CoreError::Backend(tf("mail.core.dav.no_address_book", &[("url", url)]))
-                })?;
-            let uid = format!("{}@vexel-mail", uuid::Uuid::new_v4());
-            let target = resolve(
-                &format!("{}/", book.trim_end_matches('/')),
-                &format!("{uid}.vcf"),
-            )?;
-            let href = url::Url::parse(&target)
-                .map(|u| u.path().to_string())
-                .unwrap_or_else(|_| target.clone());
-            (target, uid, href)
+    /// Creates a contact (`PUT <uid>.vcf`), or writes an edit of `original` back: only the
+    /// changed properties of the stored vCard are replaced (other addresses, numbers, photo,
+    /// birthday … stay), with `If-Match`.
+    pub fn upsert_contact(
+        &self,
+        url: &str,
+        ct: &Contact,
+        original: Option<&Contact>,
+    ) -> Result<Contact> {
+        let existing = (ct.source == ContactSource::CardDav && ct.remote_id.contains('/'))
+            .then(|| ct.remote_id.split_once('#').unwrap_or((&ct.remote_id, "")));
+        let (href, uid) = match existing {
+            Some((href, uid)) => {
+                let target = resolve(url, href)?;
+                let (vcf, etag) = self
+                    .get_object(&target)?
+                    .ok_or_else(|| CoreError::Backend(t("mail.core.dav.gone_on_server")))?;
+                let patched = patch_vcard(&vcf, uid, original.unwrap_or(ct), ct);
+                self.put_object(
+                    &target,
+                    "text/vcard; charset=utf-8",
+                    &patched,
+                    Some(etag.as_deref().unwrap_or("*")),
+                )?;
+                (href.to_string(), uid.to_string())
+            }
+            None => {
+                let book = self
+                    .find_collections(url, Collection::AddressBook)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        CoreError::Backend(tf("mail.core.dav.no_address_book", &[("url", url)]))
+                    })?;
+                let uid = format!("{}@vexel-mail", uuid::Uuid::new_v4());
+                let target = resolve(
+                    &format!("{}/", book.trim_end_matches('/')),
+                    &format!("{uid}.vcf"),
+                )?;
+                self.put_object(
+                    &target,
+                    "text/vcard; charset=utf-8",
+                    &contact_to_vcard(ct, &uid),
+                    None,
+                )?;
+                let href = url::Url::parse(&target)
+                    .map(|u| u.path().to_string())
+                    .unwrap_or(target);
+                (href, uid)
+            }
         };
-        let vcard = contact_to_vcard(ct, &uid);
-        let resp = https_agent()?
-            .request("PUT", &target)
-            .set("Authorization", &self.auth)
-            .set("Content-Type", "text/vcard; charset=utf-8")
-            .send_string(&vcard);
-        match resp {
-            Ok(_) => {}
-            Err(ureq::Error::Status(code, _)) => {
-                return Err(CoreError::Backend(format!("CardDAV PUT: HTTP {code}")))
-            }
-            Err(err) => {
-                return Err(CoreError::Backend(tf(
-                    "mail.core.dav.network_error",
-                    &[("err", &err.to_string())],
-                )))
-            }
-        }
+        // Same key and id as the next sync gives it.
+        let key = format!("{href}#{uid}");
         Ok(Contact {
-            id: if ct.source == ContactSource::CardDav && !ct.id.is_empty() {
-                ct.id.clone()
-            } else {
-                format!("carddav-{}-{:016x}", self.account_id, fnv(&href))
-            },
+            id: format!("carddav-{}-{:016x}", self.account_id, fnv(&key)),
             account_id: self.account_id.clone(),
-            remote_id: href,
+            remote_id: key,
             source: ContactSource::CardDav,
             ..ct.clone()
         })
@@ -490,68 +525,404 @@ impl DavClient {
 
     /// Deletes a CardDAV contact resource (HTTP DELETE).
     pub fn delete_contact(&self, base_url: &str, remote_id: &str) -> Result<()> {
-        if remote_id.is_empty() || !remote_id.contains('/') {
+        let href = remote_id.split_once('#').map_or(remote_id, |(h, _)| h);
+        if href.is_empty() || !href.contains('/') {
             return Ok(());
         }
-        let target = resolve(base_url, remote_id)?;
-        let resp = https_agent()?
-            .request("DELETE", &target)
-            .set("Authorization", &self.auth)
-            .call();
-        match resp {
-            Ok(_) | Err(ureq::Error::Status(404 | 410, _)) => Ok(()),
-            Err(ureq::Error::Status(code, _)) => {
-                Err(CoreError::Backend(format!("CardDAV DELETE: HTTP {code}")))
+        self.delete_object(&resolve(base_url, href)?, None)
+    }
+}
+
+fn dav_error(method: &str, err: ureq::Error) -> CoreError {
+    match err {
+        ureq::Error::Status(401, _) => CoreError::Backend(t("mail.core.dav.login_rejected")),
+        ureq::Error::Status(412, _) => CoreError::Backend(t("mail.core.dav.changed_on_server")),
+        ureq::Error::Status(code, _) => CoreError::Backend(format!("DAV {method}: HTTP {code}")),
+        other => CoreError::Backend(tf(
+            "mail.core.dav.network_error",
+            &[("err", &other.to_string())],
+        )),
+    }
+}
+
+/// Where in a stored calendar object the edited event lives.
+struct Located {
+    /// The VEVENT without RECURRENCE-ID.
+    master: Option<ical_edit::Range>,
+    /// Instant of the edited occurrence when `original` is one occurrence of a series.
+    occurrence: Option<DateTime<Utc>>,
+    /// The override VEVENT of that occurrence, if there is one.
+    override_: Option<ical_edit::Range>,
+}
+
+fn locate_event(lines: &[String], original: &CalendarEvent) -> Located {
+    use ical_edit::{components, find_prop};
+    let text = lines.join("\r\n");
+    let key = original.remote_id.split_once('#').map_or("", |(_, k)| k);
+    let events = components(lines, "VEVENT");
+    let master = events
+        .iter()
+        .copied()
+        .find(|&r| find_prop(lines, r, "RECURRENCE-ID").is_none());
+    let is_series = master.is_some_and(|m| {
+        find_prop(lines, m, "RRULE").is_some() || find_prop(lines, m, "RDATE").is_some()
+    });
+    // Our sync keys occurrences by their RECURRENCE-ID, single events by their start; a server
+    // that expands without RECURRENCE-ID leaves the start as the occurrence's instant.
+    let occurrence = if DateTime::parse_from_rfc3339(key).is_ok() || key.is_empty() {
+        is_series.then_some(original.start_at)
+    } else {
+        let params = if key.len() == 8 { "VALUE=DATE" } else { "" };
+        crate::rich_html::ics_instant(&text, params, key)
+    };
+    let override_ = occurrence.and_then(|at| {
+        events.iter().copied().find(|&r| {
+            find_prop(lines, r, "RECURRENCE-ID")
+                .and_then(|p| crate::rich_html::ics_instant(&text, p.params, p.value))
+                == Some(at)
+        })
+    });
+    Located {
+        master,
+        occurrence,
+        override_,
+    }
+}
+
+fn is_date_value(params: &str) -> bool {
+    let p = params.to_ascii_uppercase();
+    p.contains("VALUE=DATE") && !p.contains("VALUE=DATE-TIME")
+}
+
+struct PatchedEvent {
+    ics: String,
+    /// The edit went into (or created) an occurrence override.
+    occurrence: bool,
+}
+
+/// Applies an edit of `original` to the stored iCalendar object `ics` (see
+/// [`DavClient::update_event`]).
+fn patch_event_ics(
+    ics: &str,
+    original: &CalendarEvent,
+    draft: &NewEventDraft,
+    organizer: (&str, &str),
+) -> Result<PatchedEvent> {
+    use ical_edit::{escape_text, find_prop, set_prop, utc_stamp};
+    let mut lines = ical_edit::unfold_lines(ics);
+    let loc = locate_event(&lines, original);
+    let mut new_override = false;
+    let mut range = match (loc.occurrence, loc.override_, loc.master) {
+        (_, Some(r), _) => r,
+        (None, None, Some(m)) => m,
+        (Some(at), None, Some(m)) => {
+            // Copy the master as this occurrence's override.
+            let mut copy = lines[m.0..=m.1].to_vec();
+            let mut r = (0, copy.len() - 1);
+            for name in ["RRULE", "RDATE", "EXDATE", "EXRULE"] {
+                r = set_prop(&mut copy, r, name, None);
             }
-            Err(err) => Err(CoreError::Backend(tf(
-                "mail.core.dav.network_error",
-                &[("err", &err.to_string())],
-            ))),
+            let all_day = find_prop(&copy, r, "DTSTART").is_some_and(|p| is_date_value(p.params));
+            let rid = if all_day {
+                format!("RECURRENCE-ID;VALUE=DATE:{}", at.format("%Y%m%d"))
+            } else {
+                format!("RECURRENCE-ID:{}", utc_stamp(at))
+            };
+            r = set_prop(&mut copy, r, "RECURRENCE-ID", Some(rid));
+            let at_idx = m.1 + 1;
+            let len = r.1 + 1;
+            lines.splice(at_idx..at_idx, copy);
+            new_override = true;
+            (at_idx, at_idx + len - 1)
+        }
+        _ => return Err(CoreError::Backend(t("mail.core.dav.event_not_found"))),
+    };
+
+    let mut changed = false;
+    let mut set = |lines: &mut Vec<String>, range: &mut ical_edit::Range, name: &str, line| {
+        *range = set_prop(lines, *range, name, line);
+        changed = true;
+    };
+    let title = draft.title.trim();
+    if title != original.title.trim() {
+        set(
+            &mut lines,
+            &mut range,
+            "SUMMARY",
+            Some(format!("SUMMARY:{}", escape_text(title))),
+        );
+    }
+    let location = draft.location.trim();
+    if location != original.location.trim() {
+        let line = (!location.is_empty()).then(|| format!("LOCATION:{}", escape_text(location)));
+        set(&mut lines, &mut range, "LOCATION", line);
+    }
+    let body = draft.body.trim();
+    if body != original.body_preview.trim() {
+        let line = (!body.is_empty()).then(|| format!("DESCRIPTION:{}", escape_text(body)));
+        set(&mut lines, &mut range, "DESCRIPTION", line);
+    }
+    let times_changed = draft.start_at != original.start_at
+        || draft.end_at != original.end_at
+        || draft.all_day != original.is_all_day;
+    if times_changed || new_override {
+        let (start, end) = if draft.all_day {
+            (
+                format!("DTSTART;VALUE=DATE:{}", draft.start_at.format("%Y%m%d")),
+                format!("DTEND;VALUE=DATE:{}", draft.end_at.format("%Y%m%d")),
+            )
+        } else {
+            (
+                format!("DTSTART:{}", utc_stamp(draft.start_at)),
+                format!("DTEND:{}", utc_stamp(draft.end_at)),
+            )
+        };
+        set(&mut lines, &mut range, "DTSTART", Some(start));
+        set(&mut lines, &mut range, "DTEND", Some(end));
+        set(&mut lines, &mut range, "DURATION", None);
+    }
+    // Attendees typed in while editing are added; the existing ones stay.
+    let present: Vec<String> = ical_edit::own_props(&lines, range)
+        .into_iter()
+        .filter_map(|i| ical_edit::split_prop(&lines[i]))
+        .filter(|p| p.name == "ATTENDEE")
+        .map(|p| mailto(p.value))
+        .collect();
+    let added: Vec<&String> = draft
+        .attendees
+        .iter()
+        .filter(|a| !present.contains(&a.trim().to_lowercase()))
+        .collect();
+    if !added.is_empty() && find_prop(&lines, range, "ORGANIZER").is_none() {
+        let line = format!(
+            "ORGANIZER;CN={}:mailto:{}",
+            param_value(organizer.0),
+            organizer.1
+        );
+        set(&mut lines, &mut range, "ORGANIZER", Some(line));
+    }
+    for a in added {
+        lines.insert(
+            range.1,
+            format!(
+                "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{}",
+                a.trim()
+            ),
+        );
+        range.1 += 1;
+        changed = true;
+    }
+    if changed {
+        let seq = find_prop(&lines, range, "SEQUENCE")
+            .and_then(|p| p.value.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let now = utc_stamp(Utc::now());
+        range = set_prop(
+            &mut lines,
+            range,
+            "SEQUENCE",
+            Some(format!("SEQUENCE:{}", seq + 1)),
+        );
+        range = set_prop(&mut lines, range, "DTSTAMP", Some(format!("DTSTAMP:{now}")));
+        set_prop(
+            &mut lines,
+            range,
+            "LAST-MODIFIED",
+            Some(format!("LAST-MODIFIED:{now}")),
+        );
+    }
+    Ok(PatchedEvent {
+        ics: ical_edit::join_lines(&lines),
+        occurrence: loc.occurrence.is_some(),
+    })
+}
+
+/// The object without the occurrence `original` (`EXDATE` on the master, its override
+/// removed), or `None` when `original` is the whole object and the resource should go.
+fn exclude_occurrence(ics: &str, original: &CalendarEvent) -> Option<String> {
+    use ical_edit::{find_prop, utc_stamp};
+    let mut lines = ical_edit::unfold_lines(ics);
+    let loc = locate_event(&lines, original);
+    let at = loc.occurrence?;
+    let master = loc.master?;
+    let all_day = find_prop(&lines, master, "DTSTART").is_some_and(|p| is_date_value(p.params));
+    let exdate = if all_day {
+        format!("EXDATE;VALUE=DATE:{}", at.format("%Y%m%d"))
+    } else {
+        format!("EXDATE:{}", utc_stamp(at))
+    };
+    // Remove the override first: it comes after the master, so the master's range holds.
+    if let Some(o) = loc.override_ {
+        lines.drain(o.0..=o.1);
+    }
+    lines.insert(master.1, exdate);
+    Some(ical_edit::join_lines(&lines))
+}
+
+fn mailto(v: &str) -> String {
+    let v = v.trim();
+    v.get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("mailto:"))
+        .map_or(v, |_| &v[7..])
+        .to_lowercase()
+}
+
+/// A parameter value, quoted when it has characters that need it.
+fn param_value(v: &str) -> String {
+    let v = v.replace('"', "'");
+    if v.contains([':', ';', ',']) {
+        format!("\"{v}\"")
+    } else {
+        v
+    }
+}
+
+/// `N` (family; given) from a display name: the last word is the family name.
+fn structured_name(full: &str) -> String {
+    use ical_edit::escape_text;
+    let words: Vec<&str> = full.split_whitespace().collect();
+    match words.split_last() {
+        Some((family, given)) if !given.is_empty() => {
+            format!(
+                "N:{};{};;;",
+                escape_text(family),
+                escape_text(&given.join(" "))
+            )
+        }
+        Some((only, _)) => format!("N:{};;;;", escape_text(only)),
+        None => "N:;;;;".to_string(),
+    }
+}
+
+/// Applies the fields the user changed (`edited` against `original`) to the stored vCard.
+fn patch_vcard(vcf: &str, uid: &str, original: &Contact, edited: &Contact) -> String {
+    use ical_edit::{components, escape_text, find_prop, replace_value, set_prop};
+    let mut lines = ical_edit::unfold_lines(vcf);
+    let cards = components(&lines, "VCARD");
+    let Some(mut r) = cards
+        .iter()
+        .copied()
+        .find(|&r| find_prop(&lines, r, "UID").is_some_and(|p| p.value.trim() == uid))
+        .or_else(|| cards.first().copied())
+    else {
+        return contact_to_vcard(edited, uid);
+    };
+    let changed = |a: &str, b: &str| a.trim() != b.trim();
+    let text_line = |name: &str, v: &str| {
+        (!v.trim().is_empty()).then(|| format!("{name}:{}", escape_text(v.trim())))
+    };
+    if changed(&original.display_name, &edited.display_name) {
+        let name = edited.display_name.trim();
+        r = set_prop(
+            &mut lines,
+            r,
+            "FN",
+            Some(format!("FN:{}", escape_text(name))),
+        );
+        r = set_prop(&mut lines, r, "N", Some(structured_name(name)));
+    }
+    if changed(&original.email, &edited.email) {
+        r = replace_value(
+            &mut lines,
+            r,
+            "EMAIL",
+            "EMAIL;TYPE=INTERNET",
+            &original.email,
+            &edited.email,
+        );
+    }
+    if changed(&original.phone, &edited.phone) {
+        r = replace_value(
+            &mut lines,
+            r,
+            "TEL",
+            "TEL;TYPE=CELL",
+            &original.phone,
+            &edited.phone,
+        );
+    }
+    if changed(&original.company, &edited.company) {
+        // Keep the department part: "ORG:Company;Unit".
+        let unit = find_prop(&lines, r, "ORG")
+            .and_then(|p| split_unescaped(p.value, ';').get(1..).map(|u| u.join(";")))
+            .filter(|u| !u.is_empty());
+        let line = text_line("ORG", &edited.company).map(|l| match unit {
+            Some(u) => format!("{l};{u}"),
+            None => l,
+        });
+        r = set_prop(&mut lines, r, "ORG", line);
+    }
+    if changed(&original.job_title, &edited.job_title) {
+        r = set_prop(
+            &mut lines,
+            r,
+            "TITLE",
+            text_line("TITLE", &edited.job_title),
+        );
+    }
+    if changed(&original.notes, &edited.notes) {
+        r = set_prop(&mut lines, r, "NOTE", text_line("NOTE", &edited.notes));
+    }
+    set_prop(
+        &mut lines,
+        r,
+        "REV",
+        Some(format!("REV:{}", ical_edit::utc_stamp(Utc::now()))),
+    );
+    ical_edit::join_lines(&lines)
+}
+
+/// Splits at `sep` where it is not escaped with a backslash (escapes kept).
+fn split_unescaped(v: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, c) in v.char_indices() {
+        match c {
+            '\\' if !escaped => escaped = true,
+            c if c == sep && !escaped => {
+                out.push(&v[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => escaped = false,
         }
     }
+    out.push(&v[start..]);
+    out
 }
 
 /// Serializes one `Contact` to vCard 3.0.
 pub fn contact_to_vcard(ct: &Contact, uid: &str) -> String {
-    let esc = |s: &str| {
-        s.replace('\\', "\\\\")
-            .replace(';', "\\;")
-            .replace(',', "\\,")
-            .replace('\n', "\\n")
-    };
-    let mut out = String::from("BEGIN:VCARD\r\nVERSION:3.0\r\n");
-    out.push_str(&format!("UID:{uid}\r\n"));
+    use ical_edit::escape_text as esc;
+    let mut lines = vec![
+        "BEGIN:VCARD".to_string(),
+        "VERSION:3.0".to_string(),
+        format!("UID:{uid}"),
+    ];
     let fn_val = if ct.display_name.trim().is_empty() {
         ct.email.trim()
     } else {
         ct.display_name.trim()
     };
-    out.push_str(&format!("FN:{}\r\n", esc(fn_val)));
-    let mut parts = fn_val.split_whitespace();
-    let first = parts.next().unwrap_or("");
-    let rest: Vec<&str> = parts.collect();
-    if rest.is_empty() {
-        out.push_str(&format!("N:{};;;;\r\n", esc(first)));
-    } else {
-        out.push_str(&format!("N:{};{};;;\r\n", esc(&rest.join(" ")), esc(first)));
-    }
+    lines.push(format!("FN:{}", esc(fn_val)));
+    lines.push(structured_name(fn_val));
     if !ct.email.trim().is_empty() {
-        out.push_str(&format!("EMAIL;TYPE=INTERNET:{}\r\n", ct.email.trim()));
+        lines.push(format!("EMAIL;TYPE=INTERNET:{}", ct.email.trim()));
     }
     if !ct.phone.trim().is_empty() {
-        out.push_str(&format!("TEL;TYPE=CELL:{}\r\n", ct.phone.trim()));
+        lines.push(format!("TEL;TYPE=CELL:{}", ct.phone.trim()));
     }
     if !ct.company.trim().is_empty() {
-        out.push_str(&format!("ORG:{}\r\n", esc(ct.company.trim())));
+        lines.push(format!("ORG:{}", esc(ct.company.trim())));
     }
     if !ct.job_title.trim().is_empty() {
-        out.push_str(&format!("TITLE:{}\r\n", esc(ct.job_title.trim())));
+        lines.push(format!("TITLE:{}", esc(ct.job_title.trim())));
     }
     if !ct.notes.trim().is_empty() {
-        out.push_str(&format!("NOTE:{}\r\n", esc(ct.notes.trim())));
+        lines.push(format!("NOTE:{}", esc(ct.notes.trim())));
     }
-    out.push_str("END:VCARD\r\n");
-    out
+    lines.push("END:VCARD".to_string());
+    ical_edit::join_lines(&lines)
 }
 
 /// Serializes a list of contacts into a multi-card `.vcf` string.
@@ -568,47 +939,68 @@ pub fn contacts_to_vcards(contacts: &[Contact]) -> String {
     out
 }
 
-/// iCalendar object for a new event (times in UTC, attendees invited by the server if it
-/// does scheduling).
+/// iCalendar object for a new event. Single events are written in UTC; a series is anchored
+/// in this machine's time zone (with its VTIMEZONE) so it keeps its wall-clock time across
+/// DST switches. All-day events use dates.
 fn event_ics(uid: &str, draft: &NewEventDraft, organizer: (&str, &str)) -> String {
-    let esc = |s: &str| {
-        s.replace('\\', "\\\\")
-            .replace(';', "\\;")
-            .replace(',', "\\,")
-            .replace('\n', "\\n")
-    };
-    let t = |d: DateTime<Utc>| d.format("%Y%m%dT%H%M%SZ").to_string();
-    let mut out = String::from(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//VEXEL//vexel-mail//DE\r\nBEGIN:VEVENT\r\n",
-    );
-    out.push_str(&format!("UID:{uid}\r\n"));
-    out.push_str(&format!("DTSTAMP:{}\r\n", t(Utc::now())));
-    out.push_str(&format!("DTSTART:{}\r\n", t(draft.start_at)));
-    out.push_str(&format!("DTEND:{}\r\n", t(draft.end_at)));
-    if let Some(rrule) = draft.recurrence.rrule_str() {
-        out.push_str(&format!("RRULE:{rrule}\r\n"));
+    use ical_edit::{escape_text as esc, utc_stamp};
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".to_string(),
+        "PRODID:-//VEXEL//vexel-mail//DE".to_string(),
+    ];
+    let rrule = draft.recurrence.rrule_str();
+    let zone = (rrule.is_some() && !draft.all_day)
+        .then(ical_edit::local_tz_name)
+        .flatten();
+    if let Some(tzid) = &zone {
+        lines.extend(ical_edit::local_vtimezone(tzid, draft.start_at.year()));
     }
-    out.push_str(&format!("SUMMARY:{}\r\n", esc(draft.title.trim())));
+    lines.push("BEGIN:VEVENT".to_string());
+    lines.push(format!("UID:{uid}"));
+    lines.push(format!("DTSTAMP:{}", utc_stamp(Utc::now())));
+    if draft.all_day {
+        lines.push(format!(
+            "DTSTART;VALUE=DATE:{}",
+            draft.start_at.format("%Y%m%d")
+        ));
+        lines.push(format!(
+            "DTEND;VALUE=DATE:{}",
+            draft.end_at.format("%Y%m%d")
+        ));
+    } else if let Some(tzid) = &zone {
+        let wall = |t: DateTime<Utc>| t.with_timezone(&chrono::Local).format("%Y%m%dT%H%M%S");
+        lines.push(format!("DTSTART;TZID={tzid}:{}", wall(draft.start_at)));
+        lines.push(format!("DTEND;TZID={tzid}:{}", wall(draft.end_at)));
+    } else {
+        lines.push(format!("DTSTART:{}", utc_stamp(draft.start_at)));
+        lines.push(format!("DTEND:{}", utc_stamp(draft.end_at)));
+    }
+    if let Some(rrule) = rrule {
+        lines.push(format!("RRULE:{rrule}"));
+    }
+    lines.push(format!("SUMMARY:{}", esc(draft.title.trim())));
     if !draft.location.trim().is_empty() {
-        out.push_str(&format!("LOCATION:{}\r\n", esc(draft.location.trim())));
+        lines.push(format!("LOCATION:{}", esc(draft.location.trim())));
     }
     if !draft.body.trim().is_empty() {
-        out.push_str(&format!("DESCRIPTION:{}\r\n", esc(draft.body.trim())));
+        lines.push(format!("DESCRIPTION:{}", esc(draft.body.trim())));
     }
     if !draft.attendees.is_empty() {
-        out.push_str(&format!(
-            "ORGANIZER;CN={}:mailto:{}\r\n",
-            esc(organizer.0),
+        lines.push(format!(
+            "ORGANIZER;CN={}:mailto:{}",
+            param_value(organizer.0),
             organizer.1
         ));
         for a in &draft.attendees {
-            out.push_str(&format!(
-                "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{a}\r\n"
+            lines.push(format!(
+                "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{a}"
             ));
         }
     }
-    out.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
-    out
+    lines.push("END:VEVENT".to_string());
+    lines.push("END:VCALENDAR".to_string());
+    ical_edit::join_lines(&lines)
 }
 
 fn fnv(s: &str) -> u64 {
@@ -750,25 +1142,40 @@ pub struct VCard {
     pub note: String,
 }
 
-/// Parses the vCards (3.0/4.0) of a text: name, mail addresses, phones, organisation.
+/// Parses the vCards (2.1/3.0/4.0) of a text: name, mail addresses, phones, organisation.
+/// vCard 2.1's quoted-printable values (with their soft line breaks) are decoded.
 pub fn parse_vcards(text: &str) -> Vec<VCard> {
-    let unfolded = text
-        .replace("\r\n ", "")
-        .replace("\r\n\t", "")
-        .replace("\n ", "")
-        .replace("\n\t", "");
-    let unescape = |v: &str| {
-        v.replace("\\n", "\n")
-            .replace("\\N", "\n")
-            .replace("\\,", ",")
-            .replace("\\;", ";")
-            .replace("\\\\", "\\")
-    };
+    use ical_edit::unescape_text;
+    // Unfold; a quoted-printable value ending in "=" continues on the next line.
+    let mut lines: Vec<String> = Vec::new();
+    let mut qp_continues = false;
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if qp_continues {
+            if let Some(last) = lines.last_mut() {
+                last.pop();
+                last.push_str(line.trim_start());
+                qp_continues = last.ends_with('=');
+                continue;
+            }
+        }
+        if let Some(cont) = line.strip_prefix([' ', '\t']) {
+            if let Some(last) = lines.last_mut() {
+                last.push_str(cont);
+                continue;
+            }
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        qp_continues = is_quoted_printable(line) && line.ends_with('=');
+        lines.push(line.to_string());
+    }
+
     let mut out = Vec::new();
     let mut cur: Option<(VCard, String)> = None;
-    for raw in unfolded.lines() {
-        let line = raw.trim_end_matches('\r');
-        let upper = line.to_ascii_uppercase();
+    for line in &lines {
+        let upper = line.trim().to_ascii_uppercase();
         if upper == "BEGIN:VCARD" {
             cur = Some((VCard::default(), String::new()));
             continue;
@@ -777,11 +1184,11 @@ pub fn parse_vcards(text: &str) -> Vec<VCard> {
             if let Some((mut card, n)) = cur.take() {
                 if card.full_name.trim().is_empty() {
                     // N:Family;Given;… → "Given Family"
-                    let parts: Vec<&str> = n.split(';').collect();
+                    let parts = split_unescaped(&n, ';');
                     card.full_name = [parts.get(1), parts.first()]
                         .into_iter()
                         .flatten()
-                        .map(|s| s.trim())
+                        .map(|s| unescape_text(s).trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                         .join(" ");
@@ -793,28 +1200,72 @@ pub fn parse_vcards(text: &str) -> Vec<VCard> {
         let Some((card, n)) = cur.as_mut() else {
             continue;
         };
-        let Some((head, value)) = line.split_once(':') else {
+        let Some(prop) = ical_edit::split_prop(line) else {
             continue;
         };
-        let name = head.split(';').next().unwrap_or(head);
-        // Apple groups: "item1.EMAIL"
-        let name = name.rsplit('.').next().unwrap_or(name).to_ascii_uppercase();
-        let value = unescape(value.trim());
-        match name.as_str() {
+        // Structured values are split before unescaping, so "ACME\; GmbH" stays one part.
+        let raw = if is_quoted_printable(line) {
+            decode_quoted_printable(prop.value.trim())
+        } else {
+            prop.value.trim().to_string()
+        };
+        let value = unescape_text(&raw);
+        match prop.name.as_str() {
             "UID" => card.uid = value,
             "FN" => card.full_name = value,
-            "N" => *n = value,
+            "N" => *n = raw,
             "EMAIL" if !value.is_empty() => card.emails.push(value),
             "TEL" if !value.is_empty() => card
                 .phones
                 .push(value.trim_start_matches("tel:").to_string()),
-            "ORG" => card.org = value.split(';').next().unwrap_or("").trim().to_string(),
+            "ORG" => {
+                card.org = split_unescaped(&raw, ';')
+                    .first()
+                    .map(|o| unescape_text(o).trim().to_string())
+                    .unwrap_or_default()
+            }
             "TITLE" => card.title = value,
             "NOTE" => card.note = value,
             _ => {}
         }
     }
     out
+}
+
+fn is_quoted_printable(line: &str) -> bool {
+    ical_edit::split_prop(line).is_some_and(|p| {
+        p.params
+            .to_ascii_uppercase()
+            .split(';')
+            .any(|x| x == "ENCODING=QUOTED-PRINTABLE" || x == "QUOTED-PRINTABLE")
+    })
+}
+
+/// Decodes quoted-printable as UTF-8 (lossy: vCard 2.1 exports are UTF-8 or Latin-1, and the
+/// latter's umlauts then show as replacement characters instead of breaking the import).
+fn decode_quoted_printable(v: &str) -> String {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(b) = hex {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -867,15 +1318,201 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
             attendees: vec!["b@x.de".into()],
             body: "Zeile\nZwei".into(),
             recurrence: crate::model::RecurrenceRule::Weekly,
+            all_day: false,
         };
         let ics = event_ics("u@x", &draft, ("Anna", "anna@x.de"));
         assert!(ics.contains("RRULE:FREQ=WEEKLY\r\n"));
         assert!(ics.contains("SUMMARY:Review\\; Q1\\, final\r\n"));
-        assert!(ics.contains("DTSTART:20261215T090000Z\r\n"));
+        // A series is anchored in the local zone (when it has a name) to survive DST.
+        assert!(ics.contains("DTSTART:20261215T090000Z\r\n") || ics.contains("DTSTART;TZID="));
+        assert_eq!(back_start(&ics), "2026-12-15T09:00:00+00:00");
         assert!(ics.contains("DESCRIPTION:Zeile\\nZwei\r\n"));
         assert!(ics.contains("ATTENDEE;"));
         let back = parse_ics_events(&ics);
         assert_eq!(back[0].summary, "Review; Q1, final");
+    }
+
+    fn back_start(ics: &str) -> String {
+        parse_ics_events(ics)[0].start.to_rfc3339()
+    }
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn cached(remote_id: &str, start: &str, end: &str) -> CalendarEvent {
+        CalendarEvent {
+            id: "dav-a-1".into(),
+            account_id: "a".into(),
+            remote_id: remote_id.into(),
+            title: "Jour fixe".into(),
+            start_at: utc(start),
+            end_at: utc(end),
+            location: "Raum 1".into(),
+            organizer_name: String::new(),
+            organizer_email: String::new(),
+            is_all_day: false,
+            response_status: EventResponseStatus::None,
+            body_preview: "Agenda".into(),
+            meeting_url: None,
+            reminder_minutes: None,
+        }
+    }
+
+    fn draft_from(ev: &CalendarEvent) -> NewEventDraft {
+        NewEventDraft {
+            account_id: ev.account_id.clone(),
+            title: ev.title.clone(),
+            start_at: ev.start_at,
+            end_at: ev.end_at,
+            location: ev.location.clone(),
+            attendees: Vec::new(),
+            body: ev.body_preview.clone(),
+            recurrence: crate::model::RecurrenceRule::None,
+            all_day: false,
+        }
+    }
+
+    const SERIES: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:s1\r\nDTSTART:20261214T090000Z\r\nDTEND:20261214T100000Z\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Jour fixe\r\nLOCATION:Raum 1\r\nDESCRIPTION:Agenda\r\nCATEGORIES:Team\r\nATTENDEE;CN=Bob:mailto:bob@x.de\r\nBEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nDESCRIPTION:Alarm\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn editing_a_single_event_keeps_what_the_dialog_does_not_show() {
+        let ics = SERIES.replace("RRULE:FREQ=WEEKLY\r\n", "");
+        let orig = cached(
+            "/cal/s1.ics#2026-12-14T09:00:00+00:00",
+            "2026-12-14T09:00:00Z",
+            "2026-12-14T10:00:00Z",
+        );
+        let mut draft = draft_from(&orig);
+        draft.title = "Jour fixe, neu".into();
+        draft.start_at = utc("2026-12-14T10:00:00Z");
+        draft.end_at = utc("2026-12-14T11:00:00Z");
+        draft.attendees = vec!["bob@x.de".into(), "eve@x.de".into()];
+        let out = patch_event_ics(&ics, &orig, &draft, ("Anna", "anna@x.de")).unwrap();
+        assert!(!out.occurrence);
+        assert!(
+            out.ics.split("\r\n").all(|l| l.len() <= 75),
+            "lines are folded"
+        );
+        let ics = ical_edit::unfold_lines(&out.ics).join("\r\n") + "\r\n";
+        assert!(ics.contains("SUMMARY:Jour fixe\\, neu\r\n"));
+        assert!(ics.contains("DTSTART:20261214T100000Z\r\n"));
+        assert!(ics.contains("CATEGORIES:Team\r\n"));
+        assert!(
+            ics.contains("DESCRIPTION:Agenda\r\n"),
+            "unchanged notes stay as they are"
+        );
+        assert!(ics.contains("TRIGGER:-PT15M\r\n"));
+        assert!(ics.contains("DESCRIPTION:Alarm\r\n"));
+        assert_eq!(ics.matches("mailto:bob@x.de").count(), 1);
+        assert!(ics.contains("mailto:eve@x.de"));
+        assert!(ics.contains("ORGANIZER;CN=Anna:mailto:anna@x.de"));
+        assert!(ics.contains("SEQUENCE:1\r\n"));
+    }
+
+    #[test]
+    fn editing_an_occurrence_adds_an_override_and_keeps_the_series() {
+        let orig = cached(
+            "/cal/s1.ics#20261221T090000Z",
+            "2026-12-21T09:00:00Z",
+            "2026-12-21T10:00:00Z",
+        );
+        let mut draft = draft_from(&orig);
+        draft.start_at = utc("2026-12-21T13:00:00Z");
+        draft.end_at = utc("2026-12-21T14:00:00Z");
+        let out = patch_event_ics(SERIES, &orig, &draft, ("Anna", "anna@x.de")).unwrap();
+        assert!(out.occurrence);
+        let ics = out.ics;
+        assert_eq!(ics.matches("BEGIN:VEVENT").count(), 2);
+        assert_eq!(
+            ics.matches("RRULE:FREQ=WEEKLY").count(),
+            1,
+            "the series stays"
+        );
+        assert!(
+            ics.contains("DTSTART:20261214T090000Z\r\n"),
+            "series start unchanged"
+        );
+        assert!(ics.contains("RECURRENCE-ID:20261221T090000Z\r\n"));
+        assert!(ics.contains("DTSTART:20261221T130000Z\r\n"));
+        // The override is found again on the next edit.
+        let orig2 = CalendarEvent {
+            start_at: draft.start_at,
+            end_at: draft.end_at,
+            ..orig.clone()
+        };
+        let mut draft2 = draft_from(&orig2);
+        draft2.title = "Verschoben".into();
+        let again = patch_event_ics(&ics, &orig2, &draft2, ("Anna", "anna@x.de")).unwrap();
+        assert_eq!(again.ics.matches("BEGIN:VEVENT").count(), 2);
+        assert!(again.ics.contains("SUMMARY:Verschoben"));
+        assert_eq!(again.ics.matches("SUMMARY:Jour fixe").count(), 1);
+    }
+
+    #[test]
+    fn deleting_an_occurrence_excludes_only_it() {
+        let orig = cached(
+            "/cal/s1.ics#20261221T090000Z",
+            "2026-12-21T09:00:00Z",
+            "2026-12-21T10:00:00Z",
+        );
+        let rest = exclude_occurrence(SERIES, &orig).unwrap();
+        assert!(rest.contains("EXDATE:20261221T090000Z\r\n"));
+        assert!(rest.contains("RRULE:FREQ=WEEKLY"));
+        let single = SERIES.replace("RRULE:FREQ=WEEKLY\r\n", "");
+        let one = cached(
+            "/cal/s1.ics#2026-12-14T09:00:00+00:00",
+            "2026-12-14T09:00:00Z",
+            "2026-12-14T10:00:00Z",
+        );
+        assert!(
+            exclude_occurrence(&single, &one).is_none(),
+            "a single event deletes the resource"
+        );
+    }
+
+    #[test]
+    fn contact_edits_patch_the_stored_vcard() {
+        let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u1\r\nFN:Anna Weber\r\nN:Weber;Anna;;;\r\nEMAIL;TYPE=WORK:anna@x.de\r\nEMAIL;TYPE=HOME:anna@home.de\r\nTEL;TYPE=WORK:+49 30 1\r\nORG:ACME GmbH;IT\r\nPHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\nBDAY:1980-01-02\r\nEND:VCARD\r\n";
+        let orig = Contact {
+            id: "c".into(),
+            account_id: "a".into(),
+            remote_id: "/book/u1.vcf#u1".into(),
+            display_name: "Anna Weber".into(),
+            email: "anna@x.de".into(),
+            phone: "+49 30 1".into(),
+            company: "ACME GmbH".into(),
+            job_title: String::new(),
+            notes: String::new(),
+            source: ContactSource::CardDav,
+        };
+        let edited = Contact {
+            display_name: "Anna Maria Weber".into(),
+            email: "anna@acme.de".into(),
+            company: "ACME; AG".into(),
+            notes: "Zeile 1\nZeile 2".into(),
+            ..orig.clone()
+        };
+        let out = patch_vcard(vcf, "u1", &orig, &edited);
+        assert!(out.contains("FN:Anna Maria Weber\r\n"));
+        assert!(out.contains("N:Weber;Anna Maria;;;\r\n"));
+        assert!(out.contains("EMAIL;TYPE=WORK:anna@acme.de\r\n"));
+        assert!(out.contains("EMAIL;TYPE=HOME:anna@home.de\r\n"));
+        assert!(out.contains("TEL;TYPE=WORK:+49 30 1\r\n"));
+        assert!(out.contains("ORG:ACME\\; AG;IT\r\n"));
+        assert!(out.contains("PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n"));
+        assert!(out.contains("BDAY:1980-01-02\r\n"));
+        let back = parse_vcards(&out);
+        assert_eq!(back[0].org, "ACME; AG");
+        assert_eq!(back[0].note, "Zeile 1\nZeile 2");
+    }
+
+    #[test]
+    fn vcard_21_quoted_printable_is_decoded() {
+        let vcf = "BEGIN:VCARD\r\nVERSION:2.1\r\nN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BCller;J=\r\n=C3=BCrgen;;;\r\nNOTE;ENCODING=QUOTED-PRINTABLE:a=3Db\r\nEND:VCARD\r\n";
+        let cards = parse_vcards(vcf);
+        assert_eq!(cards[0].full_name, "Jürgen Müller");
+        assert_eq!(cards[0].note, "a=b");
     }
 
     #[test]

@@ -73,6 +73,9 @@ title_many.other = "Move {count} messages"
 
 # "New event" dialog.
 [mail.views.event]
+end_date_placeholder = "until (optional)"
+all_day = "All day"
+recurrence_keep = "Unchanged (applies to this event only)"
 title = "New event"
 edit_title = "Edit event"
 recurrence = "Repeat"

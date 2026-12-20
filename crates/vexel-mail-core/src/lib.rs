@@ -7,6 +7,7 @@ pub mod error;
 pub mod graph_auth;
 pub mod graph_backend;
 pub mod i18n;
+pub(crate) mod ical_edit;
 pub mod imap_backend;
 pub mod mime;
 pub mod model;

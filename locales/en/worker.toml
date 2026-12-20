@@ -111,6 +111,10 @@ connected = "Exchange 365 connected ({email}) · Token in {storage}"
 
 # Calendar
 [mail.worker.calendar]
+saved_local_after_error = "Server calendar not reachable ({err}) – event '{title}' saved locally only"
+saved_local_single = "Event '{title}' saved locally (local calendars have no repeating events)"
+update_failed = "Event '{title}' not changed: {err}"
+delete_failed = "Event '{title}' not deleted: {err}"
 syncing = "Syncing calendar & contacts..."
 scope_hint = "Events: {events} · Contacts: {contacts} (Tip: for M365 calendar/contacts, grant the Entra scopes Calendars.ReadWrite & Contacts.Read and reconnect)"
 done = "Calendar & contacts up to date · {events}, {contacts}"
@@ -145,6 +149,8 @@ organizer = "Organizer"
 
 # Contacts
 [mail.worker.contact]
+server_failed = "Contact '{name}' not saved on the server: {err}"
+saved_local_after_error = "Contact '{name}' saved locally only – server error: {err}"
 error = "Contact error: {err}"
 saved = "Contact '{name}' saved"
 delete_failed = "Could not delete the contact: {err}"

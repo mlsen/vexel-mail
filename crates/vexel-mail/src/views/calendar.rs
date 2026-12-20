@@ -24,11 +24,14 @@ pub enum CalendarViewMode {
 pub struct NewEventModalState {
     pub open: bool,
     pub account_id: String,
-    /// When `Some`, saving updates this event instead of creating a new one.
-    pub editing_event_id: Option<String>,
-    pub editing_remote_id: Option<String>,
+    /// When `Some`, saving updates this event (as it was when the dialog opened) instead of
+    /// creating a new one.
+    pub editing: Option<CalendarEvent>,
     pub title: TextInput,
     pub date: TextInput,
+    /// Last day; empty means the start day.
+    pub end_date: TextInput,
+    pub all_day: bool,
     pub start_time: TextInput,
     pub end_time: TextInput,
     pub location: TextInput,
@@ -44,6 +47,8 @@ impl NewEventModalState {
         title.focused = false;
         let mut date = TextInput::new();
         date.focused = false;
+        let mut end_date = TextInput::new();
+        end_date.focused = false;
         let mut start_time = TextInput::new();
         start_time.focused = false;
         let mut end_time = TextInput::new();
@@ -57,10 +62,11 @@ impl NewEventModalState {
         Self {
             open: false,
             account_id: String::new(),
-            editing_event_id: None,
-            editing_remote_id: None,
+            editing: None,
             title,
             date,
+            end_date,
+            all_day: false,
             start_time,
             end_time,
             location,
@@ -80,11 +86,12 @@ impl NewEventModalState {
             10
         };
         self.account_id = account_id;
-        self.editing_event_id = None;
-        self.editing_remote_id = None;
+        self.editing = None;
         self.title.clear();
         self.date
             .set_text(format_date(day.year(), day.month(), day.day()));
+        self.end_date.clear();
+        self.all_day = false;
         self.start_time.set_text(format!("{start_hour:02}:00"));
         self.end_time.set_text(format!("{:02}:00", start_hour + 1));
         self.location.clear();
@@ -99,17 +106,31 @@ impl NewEventModalState {
     pub fn open_edit(&mut self, ev: &CalendarEvent) {
         let st = ev.start_at.with_timezone(&Local);
         let en = ev.end_at.with_timezone(&Local);
+        // All-day events carry UTC-labelled dates; the end is exclusive.
+        let (first, last) = ev.day_span();
         self.account_id = ev.account_id.clone();
-        self.editing_event_id = Some(ev.id.clone());
-        self.editing_remote_id = Some(ev.remote_id.clone());
+        self.editing = Some(ev.clone());
         self.title.set_text(&ev.title);
         self.date
-            .set_text(format_date(st.year(), st.month(), st.day()));
-        self.start_time
-            .set_text(format!("{:02}:{:02}", st.hour(), st.minute()));
-        self.end_time
-            .set_text(format!("{:02}:{:02}", en.hour(), en.minute()));
+            .set_text(format_date(first.year(), first.month(), first.day()));
+        if last == first {
+            self.end_date.clear();
+        } else {
+            self.end_date
+                .set_text(format_date(last.year(), last.month(), last.day()));
+        }
+        self.all_day = ev.is_all_day;
+        if ev.is_all_day {
+            self.start_time.set_text("09:00");
+            self.end_time.set_text("10:00");
+        } else {
+            self.start_time
+                .set_text(format!("{:02}:{:02}", st.hour(), st.minute()));
+            self.end_time
+                .set_text(format!("{:02}:{:02}", en.hour(), en.minute()));
+        }
         self.location.set_text(&ev.location);
+        // Typed-in attendees are added; the existing ones stay on the server.
         self.attendees.clear();
         self.notes.set_text(&ev.body_preview);
         self.recurrence = RecurrenceRule::None;
@@ -983,27 +1004,43 @@ pub fn render_calendar_view(
         }
         dy += bh + 10.0 * s;
 
-        // Edit & Delete Event buttons
-        let edit_r = UiRect::new(detail_x + dpad, dy, 92.0 * s, bh);
-        draw_subtle_button(
-            canvas,
-            text,
-            edit_r,
-            &t("mail.views.calendar.edit"),
-            edit_r.contains(mx, my),
-            pal.surface,
-            pal.hover,
-            pal.border_soft,
-            pal.text,
-            pal.ui_font,
-            11.2 * s,
-            s,
-        );
-        hits.push((edit_r, UiHit::EditEvent(ev.id.clone())));
+        // Edit & Delete Event buttons. An invitation from someone else is changed by its
+        // organizer; deleting it just removes it from this calendar.
+        let own_event = match ev.response_status {
+            EventResponseStatus::Organizer => true,
+            EventResponseStatus::None => {
+                ev.organizer_email.trim().is_empty()
+                    || accounts.iter().any(|a| {
+                        a.id == ev.account_id
+                            && a.email.eq_ignore_ascii_case(ev.organizer_email.trim())
+                    })
+            }
+            _ => false,
+        };
+        let mut del_x = detail_x + dpad;
+        if own_event {
+            let edit_r = UiRect::new(detail_x + dpad, dy, 92.0 * s, bh);
+            draw_subtle_button(
+                canvas,
+                text,
+                edit_r,
+                &t("mail.views.calendar.edit"),
+                edit_r.contains(mx, my),
+                pal.surface,
+                pal.hover,
+                pal.border_soft,
+                pal.text,
+                pal.ui_font,
+                11.2 * s,
+                s,
+            );
+            hits.push((edit_r, UiHit::EditEvent(ev.id.clone())));
+            del_x = edit_r.x + edit_r.w + 8.0 * s;
+        }
 
         let del_hit = UiHit::DeleteEvent(ev.id.clone());
         let del_armed = armed_delete == Some(&del_hit);
-        let del_r = UiRect::new(edit_r.x + edit_r.w + 8.0 * s, dy, 92.0 * s, bh);
+        let del_r = UiRect::new(del_x, dy, 92.0 * s, bh);
         draw_subtle_button(
             canvas,
             text,
@@ -1114,7 +1151,7 @@ pub fn render_new_event_modal(
     );
     text.draw_text(
         canvas,
-        &if modal.editing_event_id.is_some() {
+        &if modal.editing.is_some() {
             t("mail.views.event.edit_title")
         } else {
             t("mail.views.event.title")
@@ -1176,21 +1213,25 @@ pub fn render_new_event_modal(
         },
     );
     let acc_r = UiRect::new(fx, fy, fw, fh);
+    // An existing event stays in its calendar: moving it between accounts is not a save.
+    let editing = modal.editing.is_some();
     draw_subtle_button(
         canvas,
         text,
         acc_r,
         &acc_label,
-        acc_r.contains(mx, my),
+        !editing && acc_r.contains(mx, my),
         pal.bg,
         pal.hover,
         pal.border_soft,
-        pal.text,
+        if editing { pal.text_muted } else { pal.text },
         pal.mono_font,
         11.0 * s,
         s,
     );
-    hits.push((acc_r, UiHit::NewEventCycleAccount));
+    if !editing {
+        hits.push((acc_r, UiHit::NewEventCycleAccount));
+    }
     fy += fh + 8.0 * s;
 
     draw_modal_row_input(
@@ -1212,44 +1253,42 @@ pub fn render_new_event_modal(
         s,
         hits,
     );
-    draw_modal_row_input(
-        canvas,
-        text,
-        pal,
-        &t("mail.views.event.date"),
-        &mut modal.date,
-        FocusTarget::EventDate,
-        focus,
-        &t("mail.views.event.date_placeholder"),
-        UiHit::EventFieldDate,
-        mx0 + 14.0 * s,
-        lbl_w,
-        fx,
-        fw,
-        fh,
-        &mut fy,
-        s,
-        hits,
-    );
-
-    // Start & End time side-by-side
+    // First and last day side by side (the last one is optional).
+    let label_style = TextStyle {
+        font_family: pal.ui_font,
+        size: 11.4 * s,
+        color: pal.text_muted,
+        ..TextStyle::default()
+    };
     text.draw_text(
         canvas,
-        &t("mail.views.event.time"),
+        &t("mail.views.event.date"),
         (mx0 + 14.0 * s) as i32,
         fy as i32,
         lbl_w as i32,
         fh as i32,
-        TextStyle {
-            font_family: pal.ui_font,
-            size: 11.4 * s,
-            color: pal.text_muted,
-            ..TextStyle::default()
-        },
+        label_style,
     );
     let half_w = (fw - 18.0 * s) * 0.5;
-    modal.start_time.focused = focus == FocusTarget::EventStart;
-    let r1 = modal.start_time.render(
+    let dash = |canvas: &mut Canvas, text: &mut TextEngine, x: f32, y: f32| {
+        text.draw_text(
+            canvas,
+            "–",
+            x as i32,
+            y as i32,
+            (18.0 * s) as i32,
+            fh as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 12.0 * s,
+                color: pal.text_muted,
+                align: TextAlign::Center,
+                ..TextStyle::default()
+            },
+        );
+    };
+    modal.date.focused = focus == FocusTarget::EventDate;
+    let d1 = modal.date.render(
         canvas,
         text,
         fx,
@@ -1258,28 +1297,14 @@ pub fn render_new_event_modal(
         fh,
         s,
         pal.theme,
-        "10:00",
+        &t("mail.views.event.date_placeholder"),
         11.8 * s,
         None,
     );
-    hits.push((r1.box_rect, UiHit::EventFieldStart));
-    text.draw_text(
-        canvas,
-        "–",
-        (fx + half_w) as i32,
-        fy as i32,
-        (18.0 * s) as i32,
-        fh as i32,
-        TextStyle {
-            font_family: pal.ui_font,
-            size: 12.0 * s,
-            color: pal.text_muted,
-            align: TextAlign::Center,
-            ..TextStyle::default()
-        },
-    );
-    modal.end_time.focused = focus == FocusTarget::EventEnd;
-    let r2 = modal.end_time.render(
+    hits.push((d1.box_rect, UiHit::EventFieldDate));
+    dash(canvas, text, fx + half_w, fy);
+    modal.end_date.focused = focus == FocusTarget::EventEndDate;
+    let d2 = modal.end_date.render(
         canvas,
         text,
         fx + half_w + 18.0 * s,
@@ -1288,11 +1313,82 @@ pub fn render_new_event_modal(
         fh,
         s,
         pal.theme,
-        "11:00",
+        &t("mail.views.event.end_date_placeholder"),
         11.8 * s,
         None,
     );
-    hits.push((r2.box_rect, UiHit::EventFieldEnd));
+    hits.push((d2.box_rect, UiHit::EventFieldEndDate));
+    fy += fh + 7.0 * s;
+
+    // Start & end time side by side, with the all-day switch.
+    text.draw_text(
+        canvas,
+        &t("mail.views.event.time"),
+        (mx0 + 14.0 * s) as i32,
+        fy as i32,
+        lbl_w as i32,
+        fh as i32,
+        label_style,
+    );
+    let toggle_w = (112.0 * s).min(fw * 0.4);
+    let toggle_r = UiRect::new(fx + fw - toggle_w, fy, toggle_w, fh);
+    draw_subtle_button(
+        canvas,
+        text,
+        toggle_r,
+        &format!(
+            "{} {}",
+            if modal.all_day { "☑" } else { "☐" },
+            t("mail.views.event.all_day")
+        ),
+        toggle_r.contains(mx, my),
+        if modal.all_day {
+            pal.hover
+        } else {
+            pal.surface
+        },
+        pal.hover,
+        pal.border_soft,
+        pal.text,
+        pal.ui_font,
+        11.2 * s,
+        s,
+    );
+    hits.push((toggle_r, UiHit::EventToggleAllDay));
+    if !modal.all_day {
+        let time_w = (fw - toggle_w - 8.0 * s - 18.0 * s) * 0.5;
+        modal.start_time.focused = focus == FocusTarget::EventStart;
+        let r1 = modal.start_time.render(
+            canvas,
+            text,
+            fx,
+            fy,
+            time_w,
+            fh,
+            s,
+            pal.theme,
+            "10:00",
+            11.8 * s,
+            None,
+        );
+        hits.push((r1.box_rect, UiHit::EventFieldStart));
+        dash(canvas, text, fx + time_w, fy);
+        modal.end_time.focused = focus == FocusTarget::EventEnd;
+        let r2 = modal.end_time.render(
+            canvas,
+            text,
+            fx + time_w + 18.0 * s,
+            fy,
+            time_w,
+            fh,
+            s,
+            pal.theme,
+            "11:00",
+            11.8 * s,
+            None,
+        );
+        hits.push((r2.box_rect, UiHit::EventFieldEnd));
+    }
     fy += fh + 7.0 * s;
 
     draw_modal_row_input(
@@ -1376,21 +1472,39 @@ pub fn render_new_event_modal(
         },
     );
     let rec_r = UiRect::new(fx, fy, fw, fh);
-    draw_subtle_button(
-        canvas,
-        text,
-        rec_r,
-        &format!("{rec_lbl} ▾"),
-        rec_r.contains(mx, my),
-        pal.surface,
-        pal.hover,
-        pal.border_soft,
-        pal.text,
-        pal.ui_font,
-        11.4 * s,
-        s,
-    );
-    hits.push((rec_r, UiHit::EventCycleRecurrence));
+    if editing {
+        // A series is not reshaped from one of its events.
+        text.draw_text(
+            canvas,
+            &t("mail.views.event.recurrence_keep"),
+            (fx + 2.0 * s) as i32,
+            fy as i32,
+            fw as i32,
+            fh as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 11.2 * s,
+                color: pal.text_muted,
+                ..TextStyle::default()
+            },
+        );
+    } else {
+        draw_subtle_button(
+            canvas,
+            text,
+            rec_r,
+            &format!("{rec_lbl} ▾"),
+            rec_r.contains(mx, my),
+            pal.surface,
+            pal.hover,
+            pal.border_soft,
+            pal.text,
+            pal.ui_font,
+            11.4 * s,
+            s,
+        );
+        hits.push((rec_r, UiHit::EventCycleRecurrence));
+    }
     fy += fh + 7.0 * s;
 
     if let Some(ref err) = modal.error_msg {

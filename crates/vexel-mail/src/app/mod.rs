@@ -647,6 +647,11 @@ impl MailApp {
                     }
                     self.set_status(err);
                 }
+                WorkerEvent::EventIdChanged { old, new } => {
+                    if self.selected_event_id.as_deref() == Some(old.as_str()) {
+                        self.selected_event_id = Some(new);
+                    }
+                }
                 WorkerEvent::StoreChanged => {
                     self.reload_from_store();
                 }

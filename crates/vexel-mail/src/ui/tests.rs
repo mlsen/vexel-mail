@@ -1273,7 +1273,42 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
     // Calendar Week View + Edit/Delete Event + Recurrence selector
     input.mode = AppMode::Calendar;
     input.cal_view_mode = CalendarViewMode::Week;
-    input.selected_event_id = events.first().map(|e| e.id.as_str());
+    // Someone else's invitation can be deleted from the calendar but not edited.
+    let invite = events
+        .iter()
+        .find(|e| e.response_status == vexel_mail_core::EventResponseStatus::Accepted)
+        .unwrap();
+    input.selected_event_id = Some(invite.id.as_str());
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input,
+        &mut search,
+        &mut quick_reply,
+        &mut reader_find,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut source_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    assert!(!renderer
+        .hits
+        .iter()
+        .any(|(_, h)| matches!(h, UiHit::EditEvent(_))));
+    assert!(renderer
+        .hits
+        .iter()
+        .any(|(_, h)| matches!(h, UiHit::DeleteEvent(_))));
+    input.selected_event_id = events
+        .iter()
+        .find(|e| e.response_status == vexel_mail_core::EventResponseStatus::Organizer)
+        .map(|e| e.id.as_str());
     renderer.render(
         &mut canvas,
         &mut text,
@@ -1310,6 +1345,32 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
         .any(|(_, h)| matches!(h, UiHit::DeleteEvent(_))));
 
     event_modal.open_edit(&events[0]);
+    renderer.render(
+        &mut canvas,
+        &mut text,
+        &input,
+        &mut search,
+        &mut quick_reply,
+        &mut reader_find,
+        &mut compose,
+        &mut account_modal,
+        &move_modal,
+        &mut folder_modal,
+        &mut event_modal,
+        &mut contact_modal,
+        &mut source_modal,
+        &mut settings,
+        &settings_view,
+        1.0,
+    );
+    // Editing: the calendar and the series stay as they are; dates and all-day are editable.
+    for hit in [UiHit::EventCycleRecurrence, UiHit::NewEventCycleAccount] {
+        assert!(!renderer.hits.iter().any(|(_, h)| *h == hit));
+    }
+    for hit in [UiHit::EventFieldEndDate, UiHit::EventToggleAllDay] {
+        assert!(renderer.hits.iter().any(|(_, h)| *h == hit));
+    }
+    event_modal.open_fresh("acc".into(), chrono::Local::now().date_naive());
     renderer.render(
         &mut canvas,
         &mut text,

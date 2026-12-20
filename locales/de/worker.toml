@@ -111,6 +111,10 @@ connected = "Exchange 365 verbunden ({email}) · Token in {storage}"
 
 # Calendar
 [mail.worker.calendar]
+saved_local_after_error = "Server-Kalender nicht erreichbar ({err}) – Termin '{title}' nur lokal gespeichert"
+saved_local_single = "Termin '{title}' lokal gespeichert (lokale Kalender kennen keine Wiederholungen)"
+update_failed = "Termin '{title}' nicht geändert: {err}"
+delete_failed = "Termin '{title}' nicht gelöscht: {err}"
 syncing = "Synchronisiere Kalender & Kontakte..."
 scope_hint = "Termine: {events} · Kontakte: {contacts} (Tipp: Für M365 Kalender/Kontakte Entra-Scopes Calendars.ReadWrite & Contacts.Read vergeben + neu verbinden)"
 done = "Kalender & Kontakte aktuell · {events}, {contacts}"
@@ -145,6 +149,8 @@ organizer = "Organisator"
 
 # Contacts
 [mail.worker.contact]
+server_failed = "Kontakt '{name}' nicht auf dem Server gespeichert: {err}"
+saved_local_after_error = "Kontakt '{name}' nur lokal gespeichert – Server-Fehler: {err}"
 error = "Kontaktfehler: {err}"
 saved = "Kontakt '{name}' gespeichert"
 delete_failed = "Kontakt löschen fehlgeschlagen: {err}"

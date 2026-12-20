@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
@@ -1644,28 +1644,60 @@ impl MailApp {
             self.dirty = true;
             return;
         };
-        let Ok(st) = NaiveTime::parse_from_str(self.event_modal.start_time.text().trim(), "%H:%M")
-        else {
-            self.event_modal.error_msg = Some(t("mail.app.event.start_format"));
-            self.focus = FocusTarget::EventStart;
-            self.dirty = true;
-            return;
+        let end_date = if self.event_modal.end_date.text().trim().is_empty() {
+            date
+        } else {
+            match parse_local_date(self.event_modal.end_date.text()) {
+                Some(d) if d >= date => d,
+                Some(_) => {
+                    self.event_modal.error_msg = Some(t("mail.app.event.end_before_start"));
+                    self.focus = FocusTarget::EventEndDate;
+                    self.dirty = true;
+                    return;
+                }
+                None => {
+                    self.event_modal.error_msg = Some(t("mail.app.event.date_format"));
+                    self.focus = FocusTarget::EventEndDate;
+                    self.dirty = true;
+                    return;
+                }
+            }
         };
-        let Ok(et) = NaiveTime::parse_from_str(self.event_modal.end_time.text().trim(), "%H:%M")
-        else {
-            self.event_modal.error_msg = Some(t("mail.app.event.end_format"));
-            self.focus = FocusTarget::EventEnd;
-            self.dirty = true;
-            return;
+        let all_day = self.event_modal.all_day;
+        let (start_at, end_at) = if all_day {
+            // Like synced all-day events: UTC-labelled midnights, the end exclusive.
+            let midnight = |d: NaiveDate| d.and_time(NaiveTime::MIN).and_utc();
+            (
+                midnight(date),
+                midnight(end_date + chrono::Duration::days(1)),
+            )
+        } else {
+            let Ok(st) =
+                NaiveTime::parse_from_str(self.event_modal.start_time.text().trim(), "%H:%M")
+            else {
+                self.event_modal.error_msg = Some(t("mail.app.event.start_format"));
+                self.focus = FocusTarget::EventStart;
+                self.dirty = true;
+                return;
+            };
+            let Ok(et) =
+                NaiveTime::parse_from_str(self.event_modal.end_time.text().trim(), "%H:%M")
+            else {
+                self.event_modal.error_msg = Some(t("mail.app.event.end_format"));
+                self.focus = FocusTarget::EventEnd;
+                self.dirty = true;
+                return;
+            };
+            let start_at = local_to_utc(NaiveDateTime::new(date, st));
+            let end_at = local_to_utc(NaiveDateTime::new(end_date, et));
+            if end_at <= start_at {
+                self.event_modal.error_msg = Some(t("mail.app.event.end_before_start"));
+                self.focus = FocusTarget::EventEnd;
+                self.dirty = true;
+                return;
+            }
+            (start_at, end_at)
         };
-        if et <= st {
-            self.event_modal.error_msg = Some(t("mail.app.event.end_before_start"));
-            self.focus = FocusTarget::EventEnd;
-            self.dirty = true;
-            return;
-        }
-        let start_at = local_to_utc(NaiveDateTime::new(date, st));
-        let end_at = local_to_utc(NaiveDateTime::new(date, et));
 
         let attendees: Vec<String> = self
             .event_modal
@@ -1686,25 +1718,19 @@ impl MailApp {
             attendees,
             body: self.event_modal.notes.text().trim().to_string(),
             recurrence: self.event_modal.recurrence,
+            all_day,
         };
-        let editing_id = self.event_modal.editing_event_id.take();
-        let editing_remote = self
-            .event_modal
-            .editing_remote_id
-            .take()
-            .unwrap_or_default();
+        let editing = self.event_modal.editing.take();
         self.event_modal.open = false;
         self.focus = FocusTarget::None;
         self.syncing = true;
         self.set_status(t("mail.app.event.saving"));
-        if let Some(event_id) = editing_id {
-            self.worker.send(WorkerCmd::UpdateEvent {
-                event_id,
-                remote_id: editing_remote,
+        match editing {
+            Some(original) => self.worker.send(WorkerCmd::UpdateEvent {
+                original: Box::new(original),
                 draft,
-            });
-        } else {
-            self.worker.send(WorkerCmd::CreateEvent(draft));
+            }),
+            None => self.worker.send(WorkerCmd::CreateEvent(draft)),
         }
     }
 
@@ -1787,10 +1813,33 @@ impl MailApp {
         let Some(path) = paths.into_iter().next() else {
             return;
         };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return;
+        let raw = match std::fs::read(&path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                self.set_status(tf(
+                    "mail.app.status.vcard_read_failed",
+                    &[("path", &path), ("err", &err.to_string())],
+                ));
+                return;
+            }
         };
+        // Older exports are often Latin-1.
+        let raw = String::from_utf8(raw)
+            .unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
         let parsed = vexel_mail_core::parse_vcards(&raw);
+        // Importing the same file twice must not double the address book.
+        let mut known: HashSet<String> = self
+            .contacts
+            .iter()
+            .map(|c| {
+                if c.email.trim().is_empty() {
+                    c.display_name.trim().to_lowercase()
+                } else {
+                    c.email.trim().to_lowercase()
+                }
+            })
+            .collect();
+        let mut skipped = 0usize;
         let account_id = self
             .accounts
             .first()
@@ -1800,6 +1849,15 @@ impl MailApp {
         for vc in parsed {
             let email = vc.emails.into_iter().next().unwrap_or_default();
             if vc.full_name.trim().is_empty() && email.trim().is_empty() {
+                continue;
+            }
+            let key = if email.trim().is_empty() {
+                vc.full_name.trim().to_lowercase()
+            } else {
+                email.trim().to_lowercase()
+            };
+            if !known.insert(key) {
+                skipped += 1;
                 continue;
             }
             let ct = Contact {
@@ -1824,9 +1882,14 @@ impl MailApp {
         }
         if imported > 0 {
             self.reload_from_store();
+        }
+        if imported > 0 || skipped > 0 {
             self.set_status(tf(
                 "mail.app.status.vcard_imported",
-                &[("count", &imported.to_string())],
+                &[
+                    ("count", &imported.to_string()),
+                    ("skipped", &skipped.to_string()),
+                ],
             ));
         } else {
             self.set_status(t("mail.app.status.vcard_empty"));
@@ -1839,23 +1902,46 @@ impl MailApp {
             return;
         }
         let content = vexel_mail_core::contacts_to_vcards(&self.contacts);
-        let dir = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Downloads"))
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let dir = home
+            .as_ref()
+            .map(|h| h.join("Downloads"))
             .filter(|p| p.is_dir())
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        let mut target = dir.join("vexel-contacts.vcf");
-        if target.exists() {
-            let stamp = Local::now().format("%Y%m%d-%H%M%S");
-            target = dir.join(format!("vexel-contacts-{stamp}.vcf"));
-        }
-        if std::fs::write(&target, content).is_ok() {
-            self.set_status(tf(
+            .or(home)
+            .unwrap_or_else(std::env::temp_dir);
+        // Never overwrite an earlier export.
+        let stamp = Local::now().format("%Y%m%d-%H%M%S");
+        let written = [
+            "vexel-contacts.vcf".to_string(),
+            format!("vexel-contacts-{stamp}.vcf"),
+        ]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find_map(|target| {
+            use std::io::Write;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target);
+            match file {
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(err) => Some(Err(err)),
+                Ok(mut f) => Some(f.write_all(content.as_bytes()).map(|()| target)),
+            }
+        })
+        .unwrap_or_else(|| Err(std::io::ErrorKind::AlreadyExists.into()));
+        match written {
+            Ok(target) => self.set_status(tf(
                 "mail.app.status.vcard_exported",
                 &[
                     ("count", &self.contacts.len().to_string()),
                     ("path", &target.display().to_string()),
                 ],
-            ));
+            )),
+            Err(err) => self.set_status(tf(
+                "mail.app.status.vcard_export_failed",
+                &[("err", &err.to_string())],
+            )),
         }
     }
 
@@ -3063,13 +3149,20 @@ impl MailApp {
             UiHit::DeleteEvent(id) => {
                 if self.confirm_destructive(UiHit::DeleteEvent(id.clone())) {
                     if let Some(ev) = self.events.iter().find(|e| e.id == id).cloned() {
-                        self.worker.send(WorkerCmd::DeleteEvent {
-                            account_id: ev.account_id,
-                            event_id: ev.id,
-                            remote_id: ev.remote_id,
-                        });
+                        self.worker.send(WorkerCmd::DeleteEvent(Box::new(ev)));
                     }
                 }
+            }
+            UiHit::EventToggleAllDay => {
+                self.event_modal.all_day = !self.event_modal.all_day;
+                if matches!(self.focus, FocusTarget::EventStart | FocusTarget::EventEnd) {
+                    self.focus = FocusTarget::EventDate;
+                }
+                self.dirty = true;
+            }
+            UiHit::EventFieldEndDate => {
+                self.focus = FocusTarget::EventEndDate;
+                self.dirty = true;
             }
             UiHit::EventCycleRecurrence => {
                 self.event_modal.recurrence = self.event_modal.recurrence.next();

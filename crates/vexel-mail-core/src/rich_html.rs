@@ -2636,7 +2636,7 @@ pub struct IcsEvent {
 /// Parses every VEVENT of an iCalendar text (CalDAV objects, .ics files). Times with a TZID
 /// use the object's VTIMEZONE, `…Z` is UTC, floating times are taken as local time.
 pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
-    use chrono::{Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+    use chrono::Duration;
 
     let unfolded = ics
         .replace("\r\n ", "")
@@ -2651,31 +2651,8 @@ pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
             .replace("\\;", ";")
             .replace("\\\\", "\\")
     };
-    // (value, TZID, VALUE=DATE) → (utc, all_day)
     let to_utc =
-        |raw: &str, tzid: Option<&str>, is_date: bool| -> Option<(chrono::DateTime<Utc>, bool)> {
-            let raw = raw.trim();
-            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-            let num = |a: usize, b: usize| digits.get(a..b)?.parse::<u32>().ok();
-            let date = NaiveDate::from_ymd_opt(num(0, 4)? as i32, num(4, 6)?, num(6, 8)?)?;
-            if is_date || digits.len() < 12 {
-                return Some((date.and_hms_opt(0, 0, 0)?.and_utc(), true));
-            }
-            let time =
-                NaiveTime::from_hms_opt(num(8, 10)?, num(10, 12)?, num(12, 14).unwrap_or(0))?;
-            let wall = date.and_time(time);
-            if raw.ends_with('Z') || raw.ends_with('z') {
-                return Some((wall.and_utc(), false));
-            }
-            let zone = tzid.and_then(|id| zones.iter().find(|z| z.tzid == id));
-            if let Some(off) = zone.and_then(|z| z.offset_at(wall)) {
-                return Some(((wall - Duration::seconds(i64::from(off))).and_utc(), false));
-            }
-            Local
-                .from_local_datetime(&wall)
-                .earliest()
-                .map(|d| (d.with_timezone(&Utc), false))
-        };
+        |raw: &str, tzid: Option<&str>, is_date: bool| ics_to_utc(&zones, raw, tzid, is_date);
     // "PT1H30M", "P1D", "P1W"
     let parse_duration = |v: &str| -> Option<Duration> {
         let v = v.trim().trim_start_matches(['+', 'P']);
@@ -2816,6 +2793,54 @@ pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
         ));
     }
     out
+}
+
+/// `(value, TZID, VALUE=DATE)` → `(utc, all_day)`. Times with a TZID use `zones`, `…Z` is
+/// UTC, floating times (and unknown TZIDs) are taken as local time.
+fn ics_to_utc(
+    zones: &[IcsTimezone],
+    raw: &str,
+    tzid: Option<&str>,
+    is_date: bool,
+) -> Option<(chrono::DateTime<chrono::Utc>, bool)> {
+    use chrono::{Duration, Local, NaiveDate, NaiveTime, TimeZone};
+    let raw = raw.trim();
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    let num = |a: usize, b: usize| digits.get(a..b)?.parse::<u32>().ok();
+    let date = NaiveDate::from_ymd_opt(num(0, 4)? as i32, num(4, 6)?, num(6, 8)?)?;
+    if is_date || digits.len() < 12 {
+        return Some((date.and_hms_opt(0, 0, 0)?.and_utc(), true));
+    }
+    let time = NaiveTime::from_hms_opt(num(8, 10)?, num(10, 12)?, num(12, 14).unwrap_or(0))?;
+    let wall = date.and_time(time);
+    if raw.ends_with('Z') || raw.ends_with('z') {
+        return Some((wall.and_utc(), false));
+    }
+    let zone = tzid.and_then(|id| zones.iter().find(|z| z.tzid == id));
+    if let Some(off) = zone.and_then(|z| z.offset_at(wall)) {
+        return Some(((wall - Duration::seconds(i64::from(off))).and_utc(), false));
+    }
+    Local
+        .from_local_datetime(&wall)
+        .earliest()
+        .map(|d| (d.with_timezone(&chrono::Utc), false))
+}
+
+/// UTC instant of a DATE / DATE-TIME property value of the (unfolded) calendar `ics`, e.g. a
+/// RECURRENCE-ID: `params` as written (`TZID=…`, `VALUE=DATE`), TZIDs resolved with the
+/// calendar's VTIMEZONEs. Dates give their UTC midnight.
+pub(crate) fn ics_instant(
+    ics: &str,
+    params: &str,
+    value: &str,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let zones = parse_vtimezones(ics);
+    let tzid = params.split(';').find_map(|p| {
+        p.strip_prefix("TZID=")
+            .map(|v| v.trim_matches('"').to_string())
+    });
+    let is_date = params.to_ascii_uppercase().contains("VALUE=DATE") && !is_date_time(params);
+    ics_to_utc(&zones, value, tzid.as_deref(), is_date).map(|(t, _)| t)
 }
 
 fn is_date_time(params: &str) -> bool {

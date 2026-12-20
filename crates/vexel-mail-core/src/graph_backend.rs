@@ -17,7 +17,7 @@ use crate::mime::{html_to_reader_text, sanitize_filename};
 use crate::model::{
     Attachment, AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, ContactSource,
     EventResponseStatus, ExternalAudience, Folder, FolderRole, MeetingInvite, Message,
-    NewEventDraft, OutgoingDraft, ProtocolKind,
+    NewEventDraft, OutgoingDraft, ProtocolKind, RecurrenceRule,
 };
 use crate::outgoing_html::build_outgoing_body;
 use crate::rich_html::parse_ics_invite;
@@ -1074,20 +1074,48 @@ impl GraphBackend {
                 })
             })
             .collect();
-        let mut payload = json!({
-            "subject": draft.title.trim(),
-            "body": { "contentType": "Text", "content": draft.body },
-            "start": { "dateTime": draft.start_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" },
-            "end": { "dateTime": draft.end_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" },
-            "location": { "displayName": draft.location.trim() },
-            "attendees": attendees
-        });
-        if let Some(rec) = graph_recurrence_json(draft) {
-            payload["recurrence"] = rec;
-        }
         let url = format!("{GRAPH_BASE}/me/events");
-        let created: GraphEventItem =
-            graph_post_json_returning(&url, &self.access_token, &payload)?;
+        // A series is anchored in this machine's time zone so it keeps its wall-clock time
+        // across DST switches; should Graph not know the zone's name, it goes in UTC.
+        let zone = (draft.recurrence != RecurrenceRule::None && !draft.all_day)
+            .then(crate::ical_edit::local_tz_name)
+            .flatten();
+        let payload = |zone: Option<&str>| {
+            let (start, end) = graph_event_times(draft, zone);
+            let mut p = json!({
+                "subject": draft.title.trim(),
+                "body": { "contentType": "Text", "content": draft.body },
+                "start": start,
+                "end": end,
+                "isAllDay": draft.all_day,
+                "location": { "displayName": draft.location.trim() },
+                "attendees": attendees
+            });
+            if let Some(rec) = graph_recurrence_json(draft, zone) {
+                p["recurrence"] = rec;
+            }
+            p
+        };
+        let resp = match graph_request(
+            "POST",
+            &url,
+            &self.access_token,
+            Some(&payload(zone.as_deref())),
+            false,
+        ) {
+            Err(e) if e.status == Some(400) && zone.is_some() => {
+                warn!(error = %e.message, "Graph rejected the local time zone, creating the series in UTC");
+                graph_request(
+                    "POST",
+                    &url,
+                    &self.access_token,
+                    Some(&payload(None)),
+                    false,
+                )
+            }
+            other => other,
+        }?;
+        let created: GraphEventItem = parse_graph_json(resp)?;
         let ev = CalendarEvent {
             id: graph_event_id(&self.cfg.id, &created.id),
             account_id: self.cfg.id.clone(),
@@ -1098,7 +1126,7 @@ impl GraphBackend {
             location: draft.location.trim().to_string(),
             organizer_name: self.cfg.sender_display_name().to_string(),
             organizer_email: self.cfg.email.clone(),
-            is_all_day: false,
+            is_all_day: draft.all_day,
             response_status: EventResponseStatus::Organizer,
             body_preview: draft.body.clone(),
             meeting_url: created.online_meeting.and_then(|m| m.join_url),
@@ -1108,40 +1136,85 @@ impl GraphBackend {
         Ok(ev)
     }
 
+    /// Writes an edit of `original` back, sending only what changed: the body only when the
+    /// notes were edited (the cache holds Outlook's short plain-text preview, which must not
+    /// replace the real body), attendees typed in are added to the existing ones.
     pub fn update_event(
         &self,
         store: &MailStore,
-        event_id: &str,
-        remote_id: &str,
+        original: &CalendarEvent,
         draft: &NewEventDraft,
     ) -> Result<CalendarEvent> {
-        let mut payload = json!({
-            "subject": draft.title.trim(),
-            "body": { "contentType": "Text", "content": draft.body },
-            "start": { "dateTime": draft.start_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" },
-            "end": { "dateTime": draft.end_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" },
-            "location": { "displayName": draft.location.trim() }
-        });
-        if let Some(rec) = graph_recurrence_json(draft) {
-            payload["recurrence"] = rec;
+        let url = format!("{GRAPH_BASE}/me/events/{}", original.remote_id);
+        let mut payload = serde_json::Map::new();
+        if draft.title.trim() != original.title.trim() {
+            payload.insert("subject".into(), json!(draft.title.trim()));
         }
-        let url = format!("{GRAPH_BASE}/me/events/{remote_id}");
-        graph_patch_json(&url, &self.access_token, &payload)?;
+        if draft.location.trim() != original.location.trim() {
+            payload.insert(
+                "location".into(),
+                json!({ "displayName": draft.location.trim() }),
+            );
+        }
+        let body_changed = draft.body.trim() != original.body_preview.trim();
+        if body_changed {
+            payload.insert(
+                "body".into(),
+                json!({ "contentType": "Text", "content": draft.body }),
+            );
+        }
+        if draft.start_at != original.start_at
+            || draft.end_at != original.end_at
+            || draft.all_day != original.is_all_day
+        {
+            let (start, end) = graph_event_times(draft, None);
+            payload.insert("start".into(), start);
+            payload.insert("end".into(), end);
+            payload.insert("isAllDay".into(), json!(draft.all_day));
+        }
+        if !draft.attendees.is_empty() {
+            #[derive(Deserialize)]
+            struct Attendees {
+                #[serde(default)]
+                attendees: Vec<serde_json::Value>,
+            }
+            let current: Attendees =
+                graph_get_json(&format!("{url}?$select=attendees"), &self.access_token)?;
+            let mut all = current.attendees;
+            for addr in &draft.attendees {
+                let known = all.iter().any(|a| {
+                    a["emailAddress"]["address"]
+                        .as_str()
+                        .is_some_and(|x| x.eq_ignore_ascii_case(addr.trim()))
+                });
+                if !known {
+                    all.push(json!({
+                        "emailAddress": { "address": addr.trim() },
+                        "type": "required"
+                    }));
+                }
+            }
+            payload.insert("attendees".into(), serde_json::Value::Array(all));
+        }
+        if !payload.is_empty() {
+            graph_patch_json(
+                &url,
+                &self.access_token,
+                &serde_json::Value::Object(payload),
+            )?;
+        }
         let ev = CalendarEvent {
-            id: event_id.to_string(),
-            account_id: self.cfg.id.clone(),
-            remote_id: remote_id.to_string(),
             title: draft.title.trim().to_string(),
             start_at: draft.start_at,
             end_at: draft.end_at,
             location: draft.location.trim().to_string(),
-            organizer_name: self.cfg.sender_display_name().to_string(),
-            organizer_email: self.cfg.email.clone(),
-            is_all_day: false,
-            response_status: EventResponseStatus::Organizer,
-            body_preview: draft.body.clone(),
-            meeting_url: None,
-            reminder_minutes: None,
+            is_all_day: draft.all_day,
+            body_preview: if body_changed {
+                draft.body.clone()
+            } else {
+                original.body_preview.clone()
+            },
+            ..original.clone()
         };
         store.upsert_event(&ev)?;
         Ok(ev)
@@ -1224,30 +1297,119 @@ impl GraphBackend {
         Ok(count)
     }
 
-    /// Creates or updates a contact in Microsoft 365 (`/me/contacts`).
-    pub fn upsert_contact(&self, store: &MailStore, ct: &Contact) -> Result<Contact> {
-        let emails = if ct.email.trim().is_empty() {
-            Vec::new()
-        } else {
-            vec![json!({
-                "address": ct.email.trim(),
-                "name": ct.display_name.trim(),
-            })]
-        };
-        let payload = json!({
-            "displayName": ct.display_name.trim(),
-            "givenName": ct.display_name.trim(),
-            "emailAddresses": emails,
-            "mobilePhone": ct.phone.trim(),
-            "companyName": ct.company.trim(),
-            "jobTitle": ct.job_title.trim(),
-            "personalNotes": ct.notes.trim(),
-        });
+    /// Creates a contact in Microsoft 365, or writes an edit of `original` back with only the
+    /// changed fields: the edited address replaces just that entry of `emailAddresses`, the
+    /// edited number just the field (mobile or business) it came from.
+    pub fn upsert_contact(
+        &self,
+        store: &MailStore,
+        ct: &Contact,
+        original: Option<&Contact>,
+    ) -> Result<Contact> {
+        let (given, surname) = split_person_name(ct.display_name.trim());
         let saved = if ct.source == ContactSource::Graph && !ct.remote_id.is_empty() {
+            let original = original.unwrap_or(ct);
             let url = format!("{GRAPH_BASE}/me/contacts/{}", ct.remote_id);
-            graph_patch_json(&url, &self.access_token, &payload)?;
+            let changed = |a: &str, b: &str| a.trim() != b.trim();
+            let mut payload = serde_json::Map::new();
+            if changed(&original.display_name, &ct.display_name) {
+                payload.insert("displayName".into(), json!(ct.display_name.trim()));
+                payload.insert("givenName".into(), json!(given));
+                payload.insert("surname".into(), json!(surname));
+            }
+            for (old, new, key) in [
+                (&original.company, &ct.company, "companyName"),
+                (&original.job_title, &ct.job_title, "jobTitle"),
+                (&original.notes, &ct.notes, "personalNotes"),
+            ] {
+                if changed(old, new) {
+                    payload.insert(key.into(), json!(new.trim()));
+                }
+            }
+            let email_changed = changed(&original.email, &ct.email);
+            let phone_changed = changed(&original.phone, &ct.phone);
+            if email_changed || phone_changed {
+                let current: GraphContactItem = graph_get_json(
+                    &format!("{url}?$select=id,emailAddresses,mobilePhone,businessPhones"),
+                    &self.access_token,
+                )?;
+                if email_changed {
+                    let mut emails: Vec<serde_json::Value> = current
+                        .email_addresses
+                        .into_iter()
+                        .map(|e| json!({ "address": e.address, "name": e.name }))
+                        .collect();
+                    let old = original.email.trim();
+                    let pos = emails.iter().position(|e| {
+                        !old.is_empty()
+                            && e["address"]
+                                .as_str()
+                                .is_some_and(|a| a.trim().eq_ignore_ascii_case(old))
+                    });
+                    let entry =
+                        json!({ "address": ct.email.trim(), "name": ct.display_name.trim() });
+                    match (pos, ct.email.trim().is_empty()) {
+                        (Some(i), true) => {
+                            emails.remove(i);
+                        }
+                        (Some(i), false) => emails[i] = entry,
+                        (None, false) => emails.insert(0, entry),
+                        (None, true) => {}
+                    }
+                    payload.insert("emailAddresses".into(), serde_json::Value::Array(emails));
+                }
+                if phone_changed {
+                    let old = original.phone.trim();
+                    let mut business = current.business_phones;
+                    let in_mobile = current
+                        .mobile_phone
+                        .as_deref()
+                        .is_some_and(|m| !old.is_empty() && m.trim() == old);
+                    match business
+                        .iter()
+                        .position(|b| !old.is_empty() && b.trim() == old)
+                    {
+                        Some(i) if !in_mobile => {
+                            if ct.phone.trim().is_empty() {
+                                business.remove(i);
+                            } else {
+                                business[i] = ct.phone.trim().to_string();
+                            }
+                            payload.insert("businessPhones".into(), json!(business));
+                        }
+                        _ => {
+                            payload.insert("mobilePhone".into(), json!(ct.phone.trim()));
+                        }
+                    }
+                }
+            }
+            if !payload.is_empty() {
+                graph_patch_json(
+                    &url,
+                    &self.access_token,
+                    &serde_json::Value::Object(payload),
+                )?;
+            }
             ct.clone()
         } else {
+            let emails = if ct.email.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({
+                    "address": ct.email.trim(),
+                    "name": ct.display_name.trim(),
+                })]
+            };
+            let payload = json!({
+                "displayName": ct.display_name.trim(),
+                "givenName": given,
+                "surname": surname,
+                "emailAddresses": emails,
+                "mobilePhone": ct.phone.trim(),
+                "companyName": ct.company.trim(),
+                "jobTitle": ct.job_title.trim(),
+                "personalNotes": ct.notes.trim(),
+            });
             let url = format!("{GRAPH_BASE}/me/contacts");
             let created: GraphContactItem =
                 graph_post_json_returning(&url, &self.access_token, &payload)?;
@@ -1457,10 +1619,8 @@ struct GraphZonedTime {
     time_zone: String,
 }
 
-/// Graph answers in the mailbox's time zone (often "W. Europe Standard Time"): UTC as is,
-/// anything else is taken as this machine's local time.
-fn graph_recurrence_json(draft: &NewEventDraft) -> Option<serde_json::Value> {
-    use crate::model::RecurrenceRule;
+/// Graph `recurrence` of a new series (no end), anchored in `zone` when given.
+fn graph_recurrence_json(draft: &NewEventDraft, zone: Option<&str>) -> Option<serde_json::Value> {
     use chrono::Datelike;
     let start = draft.start_at.date_naive();
     let day_name = match start.weekday() {
@@ -1492,15 +1652,49 @@ fn graph_recurrence_json(draft: &NewEventDraft) -> Option<serde_json::Value> {
             "month": start.month(),
         }),
     };
-    Some(json!({
-        "pattern": pattern,
-        "range": {
-            "type": "noEnd",
-            "startDate": start.format("%Y-%m-%d").to_string(),
-        }
-    }))
+    let mut range = json!({
+        "type": "noEnd",
+        "startDate": start.format("%Y-%m-%d").to_string(),
+    });
+    if let Some(zone) = zone {
+        range["recurrenceTimeZone"] = json!(zone);
+    }
+    Some(json!({ "pattern": pattern, "range": range }))
 }
 
+/// Graph `start`/`end` of a new or edited event: all-day events as midnights of their dates,
+/// timed ones in UTC, or as wall-clock time in `zone` (an IANA name) when given.
+fn graph_event_times(
+    draft: &NewEventDraft,
+    zone: Option<&str>,
+) -> (serde_json::Value, serde_json::Value) {
+    let at = |t: DateTime<Utc>| match (draft.all_day, zone) {
+        (true, _) => {
+            json!({ "dateTime": t.format("%Y-%m-%dT00:00:00").to_string(), "timeZone": "UTC" })
+        }
+        (false, Some(z)) => json!({
+            "dateTime": t.with_timezone(&chrono::Local).format("%Y-%m-%dT%H:%M:%S").to_string(),
+            "timeZone": z,
+        }),
+        (false, None) => {
+            json!({ "dateTime": t.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" })
+        }
+    };
+    (at(draft.start_at), at(draft.end_at))
+}
+
+/// Given name and surname for Outlook from a display name: the last word is the surname.
+fn split_person_name(full: &str) -> (String, String) {
+    let words: Vec<&str> = full.split_whitespace().collect();
+    match words.split_last() {
+        Some((last, rest)) if !rest.is_empty() => (rest.join(" "), last.to_string()),
+        Some((only, _)) => (only.to_string(), String::new()),
+        None => (String::new(), String::new()),
+    }
+}
+
+/// Graph answers in the mailbox's time zone (often "W. Europe Standard Time"): UTC as is,
+/// anything else is taken as this machine's local time.
 fn graph_zoned_time(t: &GraphZonedTime) -> Option<DateTime<Utc>> {
     if t.time_zone.is_empty() || t.time_zone.eq_ignore_ascii_case("UTC") {
         return parse_graph_datetime(&t.date_time);

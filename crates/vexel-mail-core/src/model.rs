@@ -1062,6 +1062,10 @@ pub struct NewEventDraft {
     pub body: String,
     #[serde(default)]
     pub recurrence: RecurrenceRule,
+    /// All-day: `start_at`/`end_at` are UTC midnights of the first day and of the day after
+    /// the last one (like synced all-day events).
+    #[serde(default)]
+    pub all_day: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

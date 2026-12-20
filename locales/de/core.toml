@@ -177,6 +177,9 @@ no_auth_code = "Kein Authorization Code im Callback erhalten."
 
 # CalDAV / CardDAV.
 [mail.core.dav]
+gone_on_server = "Der Eintrag existiert auf dem Server nicht mehr – bitte neu synchronisieren"
+changed_on_server = "Der Eintrag wurde inzwischen auf dem Server geändert – bitte neu synchronisieren und erneut bearbeiten"
+event_not_found = "Der Termin wurde im Kalenderobjekt auf dem Server nicht gefunden"
 needs_https = "DAV-Adresse muss mit https:// beginnen: {url}"
 unreadable_response = "DAV-Antwort unlesbar: {err}"
 login_rejected = "DAV-Anmeldung abgelehnt (Benutzername/Passwort bzw. App-Passwort prüfen)"

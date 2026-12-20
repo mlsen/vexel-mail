@@ -13,9 +13,10 @@ use vexel_mail_core::i18n::{t, tf, tn, tnf};
 use vexel_mail_core::{
     delete_token_bundle, fetch_profile, is_transient_send_error, login_pkce_loopback,
     poll_device_code, save_token_bundle, start_device_code, AccountConfig, AppConfig,
-    AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, CredentialStore, DavClient,
-    EventResponseStatus, Folder, FolderRole, GraphBackend, ImapBackend, MailStore, NewEventDraft,
-    OAuthTokenBundle, OutboxItem, OutboxKind, OutgoingDraft, ProtocolKind, SecretStorageKind,
+    AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, ContactSource, CredentialStore,
+    DavClient, EventResponseStatus, Folder, FolderRole, GraphBackend, ImapBackend, MailStore,
+    NewEventDraft, OAuthTokenBundle, OutboxItem, OutboxKind, OutgoingDraft, ProtocolKind,
+    RecurrenceRule, SecretStorageKind,
 };
 
 use crate::waker::Waker;
@@ -107,16 +108,12 @@ pub enum WorkerCmd {
     },
     SyncCalendarAndContacts,
     CreateEvent(NewEventDraft),
+    /// An edit of `original` (as cached) to write back.
     UpdateEvent {
-        event_id: String,
-        remote_id: String,
+        original: Box<CalendarEvent>,
         draft: NewEventDraft,
     },
-    DeleteEvent {
-        account_id: String,
-        event_id: String,
-        remote_id: String,
-    },
+    DeleteEvent(Box<CalendarEvent>),
     RespondEvent {
         account_id: String,
         event_id: String,
@@ -184,6 +181,11 @@ pub enum WorkerEvent {
     AccountRemoved(String),
     Error(String),
     StoreChanged,
+    /// A saved event got a new cache id (its server key changed with the edit).
+    EventIdChanged {
+        old: String,
+        new: String,
+    },
     /// "Ältere Nachrichten laden" found nothing more in these folders on the server.
     OlderExhausted(Vec<String>),
 }
@@ -1418,12 +1420,15 @@ fn run_worker_loop(
             }
 
             WorkerCmd::CreateEvent(draft) => {
-                if let Some(acc) = accounts.iter().find(|a| a.id == draft.account_id).cloned() {
+                let acc = accounts.iter().find(|a| a.id == draft.account_id).cloned();
+                let caldav = acc.as_ref().and_then(caldav_url_of);
+                let mut remote_err: Option<String> = None;
+                if let Some(acc) = acc.as_ref() {
                     if acc.protocol == ProtocolKind::Exchange365 {
                         emit(WorkerEvent::SyncStarted(t(
                             "mail.worker.calendar.creating_m365",
                         )));
-                        match GraphBackend::from_config(&acc, &secrets)
+                        match GraphBackend::from_config(acc, &secrets)
                             .and_then(|gb| gb.create_event(&store, &draft))
                         {
                             Ok(ev) => {
@@ -1436,22 +1441,19 @@ fn run_worker_loop(
                             }
                             Err(err) => {
                                 warn!(account = %acc.id, error = %err, "Graph create_event failed, falling back to local");
-                                emit(WorkerEvent::Error(tf(
-                                    "mail.worker.calendar.m365_failed",
-                                    &[("err", &err.to_string())],
-                                )));
+                                remote_err = Some(err.to_string());
                             }
                         }
-                    }
-                    if let Some(url) = acc.caldav_url.as_deref().filter(|u| !u.trim().is_empty()) {
+                    } else if let Some(url) = caldav.as_deref() {
                         emit(WorkerEvent::SyncStarted(t(
                             "mail.worker.calendar.creating_caldav",
                         )));
-                        match DavClient::from_config(&acc, &secrets).and_then(|dav| {
-                            dav.create_event(url.trim(), &draft, (&acc.name, &acc.email))
+                        match DavClient::from_config(acc, &secrets).and_then(|dav| {
+                            let ev = dav.create_event(url, &draft, (&acc.name, &acc.email))?;
+                            store.upsert_event(&ev)?;
+                            Ok(ev)
                         }) {
                             Ok(ev) => {
-                                let _ = store.upsert_event(&ev);
                                 emit(WorkerEvent::StoreChanged);
                                 emit(WorkerEvent::Info(tf(
                                     "mail.worker.calendar.created_caldav",
@@ -1460,17 +1462,15 @@ fn run_worker_loop(
                                 continue;
                             }
                             Err(err) => {
-                                emit(WorkerEvent::Error(tf(
-                                    "mail.worker.calendar.caldav_failed",
-                                    &[("err", &err.to_string())],
-                                )));
+                                warn!(account = %acc.id, error = %err, "CalDAV create_event failed, falling back to local");
+                                remote_err = Some(err.to_string());
                             }
                         }
                     }
                 }
                 let local_ev = CalendarEvent {
                     id: format!("local-evt-{}", uuid::Uuid::new_v4()),
-                    account_id: draft.account_id,
+                    account_id: draft.account_id.clone(),
                     remote_id: String::new(),
                     title: draft.title.trim().to_string(),
                     start_at: draft.start_at,
@@ -1478,9 +1478,9 @@ fn run_worker_loop(
                     location: draft.location.trim().to_string(),
                     organizer_name: t("mail.worker.calendar.organizer_me"),
                     organizer_email: String::new(),
-                    is_all_day: false,
+                    is_all_day: draft.all_day,
                     response_status: EventResponseStatus::Organizer,
-                    body_preview: draft.body,
+                    body_preview: draft.body.clone(),
                     meeting_url: None,
                     reminder_minutes: None,
                 };
@@ -1489,124 +1489,124 @@ fn run_worker_loop(
                         "mail.worker.calendar.event_error",
                         &[("err", &err.to_string())],
                     )));
-                } else {
-                    emit(WorkerEvent::StoreChanged);
-                    emit(WorkerEvent::Info(tf(
+                    continue;
+                }
+                emit(WorkerEvent::StoreChanged);
+                let title = local_ev.title.as_str();
+                // The local calendar keeps single events only: say so instead of silently
+                // dropping the repetition or the server error.
+                let msg = match (remote_err, draft.recurrence != RecurrenceRule::None) {
+                    (Some(err), _) => WorkerEvent::Error(tf(
+                        "mail.worker.calendar.saved_local_after_error",
+                        &[("title", title), ("err", &err)],
+                    )),
+                    (None, true) => WorkerEvent::Info(tf(
+                        "mail.worker.calendar.saved_local_single",
+                        &[("title", title)],
+                    )),
+                    (None, false) => WorkerEvent::Info(tf(
                         "mail.worker.calendar.saved_local",
-                        &[("title", &local_ev.title)],
-                    )));
+                        &[("title", title)],
+                    )),
+                };
+                emit(msg);
+            }
+
+            WorkerCmd::UpdateEvent { original, draft } => {
+                let original = *original;
+                let acc = accounts
+                    .iter()
+                    .find(|a| a.id == original.account_id)
+                    .cloned();
+                let caldav = acc.as_ref().and_then(caldav_url_of);
+                let local = || CalendarEvent {
+                    title: draft.title.trim().to_string(),
+                    start_at: draft.start_at,
+                    end_at: draft.end_at,
+                    location: draft.location.trim().to_string(),
+                    is_all_day: draft.all_day,
+                    body_preview: draft.body.clone(),
+                    ..original.clone()
+                };
+                let result = match acc.as_ref() {
+                    _ if original.remote_id.is_empty() => Ok(local()),
+                    Some(acc) if acc.protocol == ProtocolKind::Exchange365 => {
+                        GraphBackend::from_config(acc, &secrets)
+                            .and_then(|gb| gb.update_event(&store, &original, &draft))
+                    }
+                    Some(acc) if caldav.is_some() => DavClient::from_config(acc, &secrets)
+                        .and_then(|dav| {
+                            dav.update_event(
+                                caldav.as_deref().unwrap_or_default(),
+                                &original,
+                                &draft,
+                                (&acc.name, &acc.email),
+                            )
+                        }),
+                    // Its server calendar is no longer configured: nothing syncs it anymore.
+                    _ => Ok(local()),
+                };
+                let saved = result.and_then(|ev| {
+                    if ev.id != original.id {
+                        store.delete_event(&original.id)?;
+                    }
+                    store.upsert_event(&ev)?;
+                    Ok(ev)
+                });
+                match saved {
+                    Ok(ev) => {
+                        if ev.id != original.id {
+                            emit(WorkerEvent::EventIdChanged {
+                                old: original.id.clone(),
+                                new: ev.id.clone(),
+                            });
+                        }
+                        emit(WorkerEvent::StoreChanged);
+                        emit(WorkerEvent::Info(tf(
+                            "mail.worker.calendar.updated",
+                            &[("title", &ev.title)],
+                        )));
+                    }
+                    Err(err) => {
+                        warn!(event = %original.id, error = %err, "event update failed");
+                        emit(WorkerEvent::Error(tf(
+                            "mail.worker.calendar.update_failed",
+                            &[("title", &original.title), ("err", &err.to_string())],
+                        )));
+                    }
                 }
             }
 
-            WorkerCmd::UpdateEvent {
-                event_id,
-                remote_id,
-                draft,
-            } => {
-                let mut synced = false;
-                if let Some(acc) = accounts.iter().find(|a| a.id == draft.account_id).cloned() {
-                    if acc.protocol == ProtocolKind::Exchange365 && !remote_id.is_empty() {
-                        match GraphBackend::from_config(&acc, &secrets)
-                            .and_then(|gb| gb.update_event(&store, &event_id, &remote_id, &draft))
-                        {
-                            Ok(_) => synced = true,
-                            Err(err) => {
-                                emit(WorkerEvent::Error(tf(
-                                    "mail.worker.calendar.m365_failed",
-                                    &[("err", &err.to_string())],
-                                )));
-                            }
-                        }
-                    } else if let Some(url) =
-                        acc.caldav_url.as_deref().filter(|u| !u.trim().is_empty())
-                    {
-                        if !remote_id.is_empty() {
-                            match DavClient::from_config(&acc, &secrets).and_then(|dav| {
-                                dav.update_event(
-                                    url.trim(),
-                                    &remote_id,
-                                    &draft,
-                                    (&acc.name, &acc.email),
-                                )
-                            }) {
-                                Ok(ev) => {
-                                    let _ = store.delete_event(&event_id);
-                                    let _ = store.upsert_event(&ev);
-                                    synced = true;
-                                }
-                                Err(err) => {
-                                    emit(WorkerEvent::Error(tf(
-                                        "mail.worker.calendar.caldav_failed",
-                                        &[("err", &err.to_string())],
-                                    )));
-                                }
-                            }
-                        }
+            WorkerCmd::DeleteEvent(event) => {
+                let acc = accounts.iter().find(|a| a.id == event.account_id).cloned();
+                let caldav = acc.as_ref().and_then(caldav_url_of);
+                let remote = match acc.as_ref() {
+                    _ if event.remote_id.is_empty() => Ok(()),
+                    Some(acc) if acc.protocol == ProtocolKind::Exchange365 => {
+                        GraphBackend::from_config(acc, &secrets)
+                            .and_then(|gb| gb.delete_event(&store, &event.id, &event.remote_id))
+                    }
+                    Some(acc) if caldav.is_some() => DavClient::from_config(acc, &secrets)
+                        .and_then(|dav| {
+                            dav.delete_event(caldav.as_deref().unwrap_or_default(), &event)
+                        }),
+                    _ => Ok(()),
+                };
+                // Deleted locally only once the server agreed; otherwise it would come back
+                // with the next sync anyway.
+                match remote.and_then(|()| store.delete_event(&event.id)) {
+                    Ok(()) => {
+                        emit(WorkerEvent::StoreChanged);
+                        emit(WorkerEvent::Info(t("mail.worker.calendar.deleted")));
+                    }
+                    Err(err) => {
+                        warn!(event = %event.id, error = %err, "event delete failed");
+                        emit(WorkerEvent::Error(tf(
+                            "mail.worker.calendar.delete_failed",
+                            &[("title", &event.title), ("err", &err.to_string())],
+                        )));
                     }
                 }
-                if !synced {
-                    let existing = store
-                        .list_events("")
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|e| e.id == event_id);
-                    let updated = CalendarEvent {
-                        id: event_id,
-                        account_id: draft.account_id,
-                        remote_id,
-                        title: draft.title.trim().to_string(),
-                        start_at: draft.start_at,
-                        end_at: draft.end_at,
-                        location: draft.location.trim().to_string(),
-                        organizer_name: existing
-                            .as_ref()
-                            .map(|e| e.organizer_name.clone())
-                            .unwrap_or_else(|| t("mail.worker.calendar.organizer_me")),
-                        organizer_email: existing
-                            .as_ref()
-                            .map(|e| e.organizer_email.clone())
-                            .unwrap_or_default(),
-                        is_all_day: false,
-                        response_status: existing
-                            .as_ref()
-                            .map(|e| e.response_status)
-                            .unwrap_or(EventResponseStatus::Organizer),
-                        body_preview: draft.body,
-                        meeting_url: existing.and_then(|e| e.meeting_url),
-                        reminder_minutes: None,
-                    };
-                    let _ = store.upsert_event(&updated);
-                }
-                emit(WorkerEvent::StoreChanged);
-                emit(WorkerEvent::Info(tf(
-                    "mail.worker.calendar.updated",
-                    &[("title", draft.title.trim())],
-                )));
-            }
-
-            WorkerCmd::DeleteEvent {
-                account_id,
-                event_id,
-                remote_id,
-            } => {
-                if let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() {
-                    if acc.protocol == ProtocolKind::Exchange365 && !remote_id.is_empty() {
-                        if let Ok(gb) = GraphBackend::from_config(&acc, &secrets) {
-                            let _ = gb.delete_event(&store, &event_id, &remote_id);
-                        }
-                    } else if let Some(url) =
-                        acc.caldav_url.as_deref().filter(|u| !u.trim().is_empty())
-                    {
-                        if !remote_id.is_empty() {
-                            if let Ok(dav) = DavClient::from_config(&acc, &secrets) {
-                                let _ = dav.delete_event(url.trim(), &remote_id);
-                            }
-                        }
-                    }
-                }
-                let _ = store.delete_event(&event_id);
-                emit(WorkerEvent::StoreChanged);
-                emit(WorkerEvent::Info(t("mail.worker.calendar.deleted")));
             }
 
             WorkerCmd::RespondEvent {
@@ -1643,50 +1643,81 @@ fn run_worker_loop(
             }
 
             WorkerCmd::SaveContact(ct) => {
-                let mut saved_remote = false;
-                if let Some(acc) = accounts.iter().find(|a| a.id == ct.account_id).cloned() {
-                    if acc.protocol == ProtocolKind::Exchange365 {
-                        match GraphBackend::from_config(&acc, &secrets)
-                            .and_then(|gb| gb.upsert_contact(&store, &ct))
-                        {
-                            Ok(_) => saved_remote = true,
-                            Err(err) => {
-                                warn!(account = %acc.id, error = %err, "Graph upsert_contact failed, saving locally")
-                            }
-                        }
-                    } else if let Some(url) =
-                        acc.carddav_url.as_deref().filter(|u| !u.trim().is_empty())
-                    {
-                        match DavClient::from_config(&acc, &secrets)
-                            .and_then(|dav| dav.upsert_contact(url.trim(), &ct))
-                        {
-                            Ok(remote_ct) => {
-                                if remote_ct.id != ct.id {
-                                    let _ = store.delete_contact(&ct.id);
-                                }
-                                let _ = store.upsert_contact(&remote_ct);
-                                saved_remote = true;
-                            }
-                            Err(err) => {
-                                warn!(account = %acc.id, error = %err, "CardDAV upsert_contact failed, saving locally")
-                            }
-                        }
+                let original = store
+                    .list_contacts("")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|c| c.id == ct.id);
+                let on_server = matches!(ct.source, ContactSource::Graph | ContactSource::CardDav)
+                    && !ct.remote_id.is_empty();
+                let acc = accounts.iter().find(|a| a.id == ct.account_id).cloned();
+                let carddav = acc.as_ref().and_then(|a| {
+                    a.carddav_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .map(String::from)
+                });
+                let remote = match acc.as_ref() {
+                    Some(acc) if acc.protocol == ProtocolKind::Exchange365 => Some(
+                        GraphBackend::from_config(acc, &secrets)
+                            .and_then(|gb| gb.upsert_contact(&store, &ct, original.as_ref())),
+                    ),
+                    Some(acc) if carddav.is_some() => {
+                        Some(DavClient::from_config(acc, &secrets).and_then(|dav| {
+                            dav.upsert_contact(
+                                carddav.as_deref().unwrap_or_default(),
+                                &ct,
+                                original.as_ref(),
+                            )
+                        }))
                     }
-                }
-                if !saved_remote {
-                    if let Err(err) = store.upsert_contact(&ct) {
+                    _ => None,
+                };
+                let name = ct.display_name.clone();
+                let outcome = match remote {
+                    Some(Ok(saved)) => {
+                        // A local or harvested contact now lives on the server: one entry.
+                        let res = if saved.id != ct.id {
+                            store.delete_contact(&ct.id)
+                        } else {
+                            Ok(())
+                        };
+                        res.and_then(|()| store.upsert_contact(&saved))
+                            .map(|()| tf("mail.worker.contact.saved", &[("name", &name)]))
+                    }
+                    // A server contact is left as the server has it.
+                    Some(Err(err)) if on_server => {
+                        warn!(contact = %ct.id, error = %err, "contact update failed");
                         emit(WorkerEvent::Error(tf(
-                            "mail.worker.contact.error",
-                            &[("err", &err.to_string())],
+                            "mail.worker.contact.server_failed",
+                            &[("name", &name), ("err", &err.to_string())],
                         )));
                         continue;
                     }
+                    Some(Err(err)) => {
+                        warn!(contact = %ct.id, error = %err, "contact upload failed, kept locally");
+                        store.upsert_contact(&ct).map(|()| {
+                            tf(
+                                "mail.worker.contact.saved_local_after_error",
+                                &[("name", &name), ("err", &err.to_string())],
+                            )
+                        })
+                    }
+                    None => store
+                        .upsert_contact(&ct)
+                        .map(|()| tf("mail.worker.contact.saved", &[("name", &name)])),
+                };
+                match outcome {
+                    Ok(msg) => {
+                        emit(WorkerEvent::StoreChanged);
+                        emit(WorkerEvent::Info(msg));
+                    }
+                    Err(err) => emit(WorkerEvent::Error(tf(
+                        "mail.worker.contact.error",
+                        &[("err", &err.to_string())],
+                    ))),
                 }
-                emit(WorkerEvent::StoreChanged);
-                emit(WorkerEvent::Info(tf(
-                    "mail.worker.contact.saved",
-                    &[("name", &ct.display_name)],
-                )));
             }
 
             WorkerCmd::DeleteContact(id) => {
@@ -1695,31 +1726,35 @@ fn run_worker_loop(
                     .unwrap_or_default()
                     .into_iter()
                     .find(|c| c.id == id);
-                if let Some(ct) = existing {
-                    if let Some(acc) = accounts.iter().find(|a| a.id == ct.account_id).cloned() {
-                        if acc.protocol == ProtocolKind::Exchange365 && !ct.remote_id.is_empty() {
-                            if let Ok(gb) = GraphBackend::from_config(&acc, &secrets) {
-                                let _ = gb.delete_contact(&store, &ct.id, &ct.remote_id);
-                            }
-                        } else if let Some(url) =
-                            acc.carddav_url.as_deref().filter(|u| !u.trim().is_empty())
+                let mut remote: vexel_mail_core::Result<()> = Ok(());
+                if let Some(ct) = existing.as_ref().filter(|c| !c.remote_id.is_empty()) {
+                    if let Some(acc) = accounts.iter().find(|a| a.id == ct.account_id) {
+                        if acc.protocol == ProtocolKind::Exchange365
+                            && ct.source == ContactSource::Graph
                         {
-                            if !ct.remote_id.is_empty() {
-                                if let Ok(dav) = DavClient::from_config(&acc, &secrets) {
-                                    let _ = dav.delete_contact(url.trim(), &ct.remote_id);
-                                }
-                            }
+                            remote = GraphBackend::from_config(acc, &secrets)
+                                .and_then(|gb| gb.delete_contact(&store, &ct.id, &ct.remote_id));
+                        } else if let Some(url) = acc
+                            .carddav_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                            .filter(|_| ct.source == ContactSource::CardDav)
+                        {
+                            remote = DavClient::from_config(acc, &secrets)
+                                .and_then(|dav| dav.delete_contact(url, &ct.remote_id));
                         }
                     }
                 }
-                if let Err(err) = store.delete_contact(&id) {
-                    emit(WorkerEvent::Error(tf(
+                match remote.and_then(|()| store.delete_contact(&id)) {
+                    Ok(()) => {
+                        emit(WorkerEvent::StoreChanged);
+                        emit(WorkerEvent::Info(t("mail.worker.contact.removed")));
+                    }
+                    Err(err) => emit(WorkerEvent::Error(tf(
                         "mail.worker.contact.delete_failed",
                         &[("err", &err.to_string())],
-                    )));
-                } else {
-                    emit(WorkerEvent::StoreChanged);
-                    emit(WorkerEvent::Info(t("mail.worker.contact.removed")));
+                    ))),
                 }
             }
 
@@ -2341,4 +2376,13 @@ pub fn spawn_detached(cmd: &mut Command) {
                 let _ = child.wait();
             });
     }
+}
+
+/// The account's CalDAV URL, if one is configured.
+fn caldav_url_of(acc: &AccountConfig) -> Option<String> {
+    acc.caldav_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(String::from)
 }

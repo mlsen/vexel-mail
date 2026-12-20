@@ -73,6 +73,9 @@ title_many.other = "{count} Nachrichten verschieben"
 
 # "New event" dialog.
 [mail.views.event]
+end_date_placeholder = "bis (optional)"
+all_day = "Ganztägig"
+recurrence_keep = "Wie bisher (gilt nur für diesen Termin)"
 title = "Neuer Termin"
 edit_title = "Termin bearbeiten"
 recurrence = "Wiederholung"

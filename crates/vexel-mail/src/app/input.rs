@@ -326,15 +326,22 @@ impl MailApp {
             }
             if keysym == Keysym::Tab || keysym == Keysym::ISO_Left_Tab {
                 let backwards = shift || keysym == Keysym::ISO_Left_Tab;
-                let order = [
+                let all_day = self.event_modal.all_day;
+                let order: Vec<FocusTarget> = [
                     FocusTarget::EventTitle,
                     FocusTarget::EventDate,
+                    FocusTarget::EventEndDate,
                     FocusTarget::EventStart,
                     FocusTarget::EventEnd,
                     FocusTarget::EventLocation,
                     FocusTarget::EventAttendees,
                     FocusTarget::EventNotes,
-                ];
+                ]
+                .into_iter()
+                .filter(|f| {
+                    !(all_day && matches!(f, FocusTarget::EventStart | FocusTarget::EventEnd))
+                })
+                .collect();
                 let idx = order.iter().position(|&f| f == self.focus).unwrap_or(0);
                 let next = if backwards {
                     (idx + order.len() - 1) % order.len()
@@ -348,6 +355,7 @@ impl MailApp {
             let key = keysym_to_input_key(keysym, utf8);
             let target = match self.focus {
                 FocusTarget::EventDate => &mut self.event_modal.date,
+                FocusTarget::EventEndDate => &mut self.event_modal.end_date,
                 FocusTarget::EventStart => &mut self.event_modal.start_time,
                 FocusTarget::EventEnd => &mut self.event_modal.end_time,
                 FocusTarget::EventLocation => &mut self.event_modal.location,
@@ -362,7 +370,11 @@ impl MailApp {
                     } else {
                         self.focus = match self.focus {
                             FocusTarget::EventTitle => FocusTarget::EventDate,
-                            FocusTarget::EventDate => FocusTarget::EventStart,
+                            FocusTarget::EventDate => FocusTarget::EventEndDate,
+                            FocusTarget::EventEndDate if self.event_modal.all_day => {
+                                FocusTarget::EventLocation
+                            }
+                            FocusTarget::EventEndDate => FocusTarget::EventStart,
                             FocusTarget::EventStart => FocusTarget::EventEnd,
                             FocusTarget::EventEnd => FocusTarget::EventLocation,
                             FocusTarget::EventLocation => FocusTarget::EventAttendees,
