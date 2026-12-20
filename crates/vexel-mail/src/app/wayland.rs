@@ -15,14 +15,13 @@ use smithay_client_toolkit::{
     shell::xdg::window::{Window, WindowConfigure, WindowHandler},
     shm::{Shm, ShmHandler},
 };
-use vexel_mail_core::AppConfig;
 use vexel_ui::{ui_layout_scale, FractionalScaleHandler};
 use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
     Connection, QueueHandle,
 };
 
-use crate::ui::{FocusTarget, ReaderSelection, UiHit};
+use crate::ui::{pane_widths, FocusTarget, ReaderSelection, UiHit};
 use crate::views::AppMode;
 
 use super::input::is_repeatable_keysym;
@@ -280,17 +279,20 @@ impl PointerHandler for MailApp {
                     if let Some(which) = self.splitter_drag {
                         let s = ui_layout_scale(bs);
                         let phys_w = self.width as f32 * bs;
-                        match which {
+                        // Store what the layout will actually draw, so the saved widths
+                        // never lie outside what the window allows.
+                        let (sb_w, list_w) = match which {
                             SplitterDrag::Sidebar => {
-                                let clamped = px.clamp(150.0 * s, phys_w * 0.34);
-                                self.sidebar_width = Some((clamped / s).round());
+                                pane_widths(phys_w, s, Some(px / s), self.list_width)
                             }
                             SplitterDrag::List => {
-                                let sb_w = self.sidebar_width.unwrap_or(212.0) * s;
-                                let clamped = (px - sb_w).clamp(220.0 * s, (phys_w - sb_w) * 0.52);
-                                self.list_width = Some((clamped / s).round());
+                                let (sb_w, _) =
+                                    pane_widths(phys_w, s, self.sidebar_width, self.list_width);
+                                pane_widths(phys_w, s, self.sidebar_width, Some((px - sb_w) / s))
                             }
-                        }
+                        };
+                        self.sidebar_width = Some((sb_w / s).round());
+                        self.list_width = Some((list_w / s).round());
                         self.dirty = true;
                         continue;
                     }
@@ -319,7 +321,9 @@ impl PointerHandler for MailApp {
                 PointerEventKind::Leave { .. } => {
                     self.pointer_pos = (-1.0, -1.0);
                     self.reader_dragging = false;
-                    self.splitter_drag = None;
+                    if self.splitter_drag.take().is_some() {
+                        self.save_pane_widths();
+                    }
                     if self.hovered_hit.take().is_some() {
                         self.dirty = true;
                     }
@@ -419,10 +423,7 @@ impl PointerHandler for MailApp {
                     button: BTN_LEFT, ..
                 } => {
                     if self.splitter_drag.take().is_some() {
-                        let mut cfg = AppConfig::load_or_default();
-                        cfg.sidebar_width = self.sidebar_width;
-                        cfg.list_width = self.list_width;
-                        let _ = cfg.save_default();
+                        self.save_pane_widths();
                         self.dirty = true;
                     }
                     if self.reader_dragging {

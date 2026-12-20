@@ -2,13 +2,16 @@ use std::collections::HashSet;
 
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use vexel_mail_core::i18n::{first_day_of_week, format_date, month_name, t, tf, tn, weekday_short};
-use vexel_mail_core::{Account, CalendarEvent, EventResponseStatus, RecurrenceRule};
+use vexel_mail_core::{
+    format_display_date, Account, CalendarEvent, EventResponseStatus, RecurrenceRule,
+};
 use vexel_ui::{
     Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle, UiRect,
 };
 
 use crate::ui::{draw_section_label, draw_subtle_button, FocusTarget, UiHit};
 
+use super::week::{self, render_week_grid, WeekGrid};
 use super::{days_in_month, draw_modal_row_input, response_label, status_color, ViewPalette};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -122,7 +125,7 @@ pub(super) fn agenda_metrics(s: f32) -> (f32, f32) {
 
 /// Scroll offset in the calendar agenda that brings the first event still running on or after
 /// `day` to the top (its day header included). Past the last event this is the end of the list.
-pub fn agenda_offset_for_day(events: &[CalendarEvent], day: NaiveDate, s: f32) -> f32 {
+pub fn agenda_offset_for_day(events: &[&CalendarEvent], day: NaiveDate, s: f32) -> f32 {
     let (card_h, day_hdr_h) = agenda_metrics(s);
     let mut y = 8.0 * s;
     let mut prev_day: Option<NaiveDate> = None;
@@ -506,8 +509,7 @@ pub fn render_calendar_view(
 
     if view_mode == CalendarViewMode::Week {
         // Week header (Mon..Sun of the week containing `anchor_day`)
-        let monday =
-            anchor_day - chrono::Duration::days(anchor_day.weekday().num_days_from_monday() as i64);
+        let monday = week::week_start(anchor_day);
         let sunday = monday + chrono::Duration::days(6);
         canvas.fill_rect(list_x, body_y, list_w - 1.0, head_h, pal.surface);
         canvas.fill_rect(
@@ -519,8 +521,8 @@ pub fn render_calendar_view(
         );
         let title = format!(
             "{} – {}",
-            format_date(monday.year(), monday.month(), monday.day()),
-            format_date(sunday.year(), sunday.month(), sunday.day()),
+            format_display_date(monday),
+            format_display_date(sunday)
         );
         let nav_w = 24.0 * s;
         let prev_w = UiRect::new(list_x + 8.0 * s, body_y + 5.0 * s, nav_w, 22.0 * s);
@@ -582,140 +584,22 @@ pub fn render_calendar_view(
             },
         );
 
-        let time_gutter = (42.0 * s).round();
-        let day_hdr_h = (26.0 * s).round();
-        let grid_y0 = list_viewport.y + day_hdr_h;
-        let grid_h = (list_viewport.h - day_hdr_h).max(60.0);
-        let col_w = ((list_w - time_gutter - 6.0 * s) / 7.0).max(32.0);
-        let start_hour = 7u32;
-        let end_hour = 21u32;
-        let hours = (end_hour - start_hour) as f32;
-        let hour_h = (grid_h / hours).max(26.0 * s);
-        let total_grid_h = hours * hour_h;
-        max_scroll = (total_grid_h - grid_h).max(0.0);
-        let eff_scroll = scroll.clamp(0.0, max_scroll);
-
-        // Day column headers
-        canvas.fill_rect(list_x, list_viewport.y, list_w - 1.0, day_hdr_h, pal.bg);
-        canvas.fill_rect(list_x, grid_y0 - 1.0, list_w - 1.0, 1.0, pal.border_soft);
-        for d_off in 0..7i64 {
-            let day = monday + chrono::Duration::days(d_off);
-            let cx = list_x + time_gutter + d_off as f32 * col_w;
-            let is_today = day == today;
-            let hdr_r = UiRect::new(cx, list_viewport.y, col_w, day_hdr_h);
-            if is_today {
-                canvas.fill_rect(cx, list_viewport.y, col_w, day_hdr_h, pal.accent_soft);
-            }
-            let lbl = format!("{} {}", weekday_short(d_off as u32), day.day());
-            text.draw_text(
-                canvas,
-                &lbl,
-                cx as i32,
-                list_viewport.y as i32,
-                col_w as i32,
-                day_hdr_h as i32,
-                TextStyle {
-                    font_family: pal.ui_font,
-                    size: 10.5 * s,
-                    bold: is_today,
-                    color: if is_today { pal.accent } else { pal.text_sec },
-                    align: TextAlign::Center,
-                    ..TextStyle::default()
-                },
-            );
-            hits.push((hdr_r, UiHit::CalendarDay(day)));
-        }
-
-        // Hour rows + column dividers
-        for h_idx in 0..=(end_hour - start_hour) {
-            let y = grid_y0 + h_idx as f32 * hour_h - eff_scroll;
-            if y >= grid_y0 && y <= body_y + body_h {
-                canvas.fill_rect(
-                    list_x + time_gutter,
-                    y,
-                    list_w - time_gutter - 4.0 * s,
-                    1.0,
-                    pal.border_soft.with_alpha(70),
-                );
-                if h_idx < (end_hour - start_hour) {
-                    text.draw_text(
-                        canvas,
-                        &format!("{:02}:00", start_hour + h_idx),
-                        (list_x + 2.0 * s) as i32,
-                        (y - 6.0 * s) as i32,
-                        (time_gutter - 6.0 * s) as i32,
-                        (14.0 * s) as i32,
-                        TextStyle {
-                            font_family: pal.mono_font,
-                            monospace: true,
-                            size: 9.2 * s,
-                            color: pal.text_muted,
-                            align: TextAlign::Right,
-                            ..TextStyle::default()
-                        },
-                    );
-                }
-            }
-        }
-        for d_off in 0..7i64 {
-            let cx = list_x + time_gutter + d_off as f32 * col_w;
-            canvas.fill_rect(cx, grid_y0, 1.0, grid_h, pal.border_soft.with_alpha(60));
-        }
-
-        // Render week events inside the 7 columns
-        for ev in &visible_events {
-            let st = ev.start_at.with_timezone(&Local);
-            let en = ev.end_at.with_timezone(&Local);
-            let day = st.date_naive();
-            if day < monday || day > sunday {
-                continue;
-            }
-            let d_off = (day - monday).num_days();
-            let cx = list_x + time_gutter + d_off as f32 * col_w + 2.0 * s;
-            let start_f = (st.hour() as f32 + st.minute() as f32 / 60.0)
-                .clamp(start_hour as f32, end_hour as f32);
-            let end_f = (en.hour() as f32 + en.minute() as f32 / 60.0)
-                .clamp(start_f + 0.4, end_hour as f32);
-            let ey = grid_y0 + (start_f - start_hour as f32) * hour_h - eff_scroll;
-            let eh = ((end_f - start_f) * hour_h).max(18.0 * s);
-            if ey + eh <= grid_y0 || ey >= body_y + body_h {
-                continue;
-            }
-            let vis_y = ey.max(grid_y0);
-            let vis_h = ((ey + eh).min(body_y + body_h) - vis_y).max(12.0 * s);
-            let r = UiRect::new(cx, vis_y, (col_w - 4.0 * s).max(16.0), vis_h);
-            let is_sel = selected_event_id == Some(ev.id.as_str());
-            let col = status_color(ev.response_status, pal);
-            canvas.fill_rounded_rect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                4.0 * s,
-                if is_sel {
-                    col.with_alpha(85)
-                } else {
-                    col.with_alpha(45)
-                },
-            );
-            canvas.fill_rounded_rect(r.x, r.y, 2.5 * s, r.h, 1.5 * s, col);
-            text.draw_text_ellipsized(
-                canvas,
-                &ev.title,
-                (r.x + 5.0 * s) as i32,
-                (r.y + 2.0 * s) as i32,
-                (r.w - 8.0 * s) as i32,
-                (14.0 * s) as i32,
-                TextStyle {
-                    font_family: pal.ui_font,
-                    size: 9.8 * s,
-                    bold: is_sel,
-                    color: pal.text,
-                    ..TextStyle::default()
-                },
-            );
-            hits.push((r, UiHit::SelectEvent(ev.id.clone())));
-        }
+        max_scroll = render_week_grid(
+            canvas,
+            text,
+            pal,
+            &WeekGrid {
+                events: &visible_events,
+                anchor_day,
+                today,
+                selected_event_id,
+                viewport: list_viewport,
+                scroll,
+                pointer: (mx, my),
+                s,
+            },
+            hits,
+        );
     } else {
         let (card_h, day_hdr_h) = agenda_metrics(s);
         let mut total_h = 8.0 * s;

@@ -20,7 +20,7 @@ use crate::save;
 use crate::settings::{account_color_slot, CryptoChoice, SettingsPage, ACCOUNT_COLOR_KEYS};
 use crate::spell;
 use crate::ui::{AccountModalTab, FocusTarget, UiHit};
-use crate::views::AppMode;
+use crate::views::{AppMode, CalendarViewMode};
 use crate::wizard::{default_label, finished_config, host_port, WizardStep};
 use crate::worker::{spawn_detached, PendingMove, WorkerCmd};
 
@@ -196,6 +196,10 @@ impl MailApp {
         } else {
             NaiveDate::from_ymd_opt(self.cal_year, self.cal_month, 1)
         };
+        // The week grid shows the week of the picked day: follow the month there too.
+        if self.cal_view_mode == CalendarViewMode::Week {
+            self.cal_picked_day = self.cal_scroll_target;
+        }
     }
 
     /// Puts a suggested address in place of the recipient being typed, ready for the next one.
@@ -2967,6 +2971,10 @@ impl MailApp {
             UiHit::CalendarSetView(vm) => {
                 self.cal_view_mode = vm;
                 self.cal_scroll = 0.0;
+                self.cal_scroll_target = Some(
+                    self.cal_picked_day
+                        .unwrap_or_else(|| Local::now().date_naive()),
+                );
                 self.dirty = true;
             }
             UiHit::ToggleCalendarAccount(acc_id) => {

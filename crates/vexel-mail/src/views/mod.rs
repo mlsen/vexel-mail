@@ -1,6 +1,7 @@
 mod calendar;
 mod contacts;
 mod modals;
+mod week;
 
 pub use calendar::{
     agenda_offset_for_day, render_calendar_view, render_new_event_modal, CalendarViewMode,
@@ -12,6 +13,7 @@ pub use modals::{
     render_outbox_modal, render_source_modal, AutoReplyModalState, ContextMenuState,
     FolderModalState, MoveFolderModalState, SourceModalState,
 };
+pub use week::week_scroll_for_day;
 
 use chrono::NaiveDate;
 use vexel_mail_core::i18n::t;
@@ -192,7 +194,8 @@ mod tests {
 
     #[test]
     fn agenda_offset_lands_on_the_first_event_of_the_day() {
-        let events = [ev("a", 1, 9), ev("b", 1, 11), ev("c", 3, 9), ev("d", 5, 9)];
+        let owned = [ev("a", 1, 9), ev("b", 1, 11), ev("c", 3, 9), ev("d", 5, 9)];
+        let events: Vec<&CalendarEvent> = owned.iter().collect();
         let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
         let (card, hdr) = calendar::agenda_metrics(1.0);
         assert_eq!(agenda_offset_for_day(&events, d(1), 1.0), 4.0);

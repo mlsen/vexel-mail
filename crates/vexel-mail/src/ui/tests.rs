@@ -1362,3 +1362,20 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
     assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::ImportVCard));
     assert!(renderer.hits.iter().any(|(_, h)| *h == UiHit::ExportVCard));
 }
+
+#[test]
+fn pane_widths_never_invert_on_narrow_windows() {
+    // The window's minimum is 680 logical px; dragging the list splitter there used to panic
+    // in f32::clamp because the list's minimum exceeded its maximum.
+    for s in [1.0f32, 1.15, 2.3] {
+        for w_logical in [400.0f32, 680.0, 700.0, 729.0, 1200.0] {
+            let w = w_logical * s;
+            for drag in [-500.0f32, 0.0, 150.0, 2000.0] {
+                let (sb, list) = super::pane_widths(w, s, Some(drag), Some(drag));
+                assert!(sb >= 150.0 * s - 0.5 && list >= 220.0 * s - 0.5);
+            }
+        }
+    }
+    let (sb, list) = super::pane_widths(1200.0, 1.0, None, None);
+    assert_eq!((sb, list), (212.0, 324.0));
+}

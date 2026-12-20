@@ -42,7 +42,7 @@ pub(crate) fn format_day_month_short_year(date: chrono::NaiveDate) -> String {
 
 /// A full date as the language shows it in text: `19.12.2026`, `Dec 19, 2026`. (Text fields
 /// that are read back use `i18n::format_date`, which the parsers understand.)
-pub(crate) fn format_display_date(date: chrono::NaiveDate) -> String {
+pub fn format_display_date(date: chrono::NaiveDate) -> String {
     tf(
         "mail.core.date.pattern.display",
         &[

@@ -841,6 +841,31 @@ impl MailApp {
         }
     }
 
+    /// Read-modify-write of `config.toml` for a UI preference. Goes through
+    /// [`AppConfig::load_for_update`], so an unreadable file is reported instead of being
+    /// replaced by defaults (which would drop every account in it).
+    pub(crate) fn update_config(&mut self, change: impl FnOnce(&mut AppConfig)) {
+        let saved = AppConfig::load_for_update().and_then(|mut cfg| {
+            change(&mut cfg);
+            cfg.save_default()
+        });
+        if let Err(err) = saved {
+            self.set_status(tf(
+                "mail.app.status.setting_not_saved",
+                &[("err", &err.to_string())],
+            ));
+        }
+    }
+
+    /// Remembers the dragged sidebar/list widths.
+    pub(crate) fn save_pane_widths(&mut self) {
+        let (sidebar, list) = (self.sidebar_width, self.list_width);
+        self.update_config(|cfg| {
+            cfg.sidebar_width = sidebar;
+            cfg.list_width = list;
+        });
+    }
+
     pub(crate) fn sync_theme_from_wm(&mut self) {
         if !self.follow_wm_theme {
             return;
@@ -902,10 +927,18 @@ impl MailApp {
             self.shm_argb.resize(byte_len, 0);
         }
 
-        if self.mode == AppMode::Calendar && !self.events.is_empty() {
+        if self.mode == AppMode::Calendar {
             if let Some(day) = self.cal_scroll_target.take() {
                 let s = ui_layout_scale(self.scale.factor() as f32);
-                self.cal_scroll = views::agenda_offset_for_day(&self.events, day, s);
+                let visible: Vec<&CalendarEvent> = self
+                    .events
+                    .iter()
+                    .filter(|e| !self.hidden_calendar_accounts.contains(&e.account_id))
+                    .collect();
+                self.cal_scroll = match self.cal_view_mode {
+                    CalendarViewMode::Week => views::week_scroll_for_day(&visible, day, s),
+                    CalendarViewMode::Agenda => views::agenda_offset_for_day(&visible, day, s),
+                };
             }
         }
         if let Some(ref mut canvas) = self.canvas {

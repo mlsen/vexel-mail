@@ -76,6 +76,21 @@ pub(super) struct RenderCtx<'a> {
     pub mono_font: Option<&'a str>,
 }
 
+/// Pixel widths of the mail sidebar and message list for a window `w` pixels wide, from the
+/// saved widths (logical px, `None` = default). The minimums win over the maximums, so a
+/// window too narrow for both never yields an inverted range.
+pub(crate) fn pane_widths(w: f32, s: f32, sidebar: Option<f32>, list: Option<f32>) -> (f32, f32) {
+    let sidebar_w = (sidebar.unwrap_or(212.0) * s)
+        .min(w * 0.34)
+        .max(150.0 * s)
+        .round();
+    let list_w = (list.unwrap_or(324.0) * s)
+        .min((w - sidebar_w) * 0.52)
+        .max(220.0 * s)
+        .round();
+    (sidebar_w, list_w)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusTarget {
     None,
@@ -654,14 +669,7 @@ impl MailRenderer {
         let body_y = toolbar_h;
         let body_h = (h - toolbar_h - status_h).max(1.0);
 
-        let sidebar_w = (input.sidebar_width.unwrap_or(212.0) * s)
-            .min(w * 0.34)
-            .max(150.0 * s)
-            .round();
-        let list_w = (input.list_width.unwrap_or(324.0) * s)
-            .min((w - sidebar_w) * 0.52)
-            .max(220.0 * s)
-            .round();
+        let (sidebar_w, list_w) = pane_widths(w, s, input.sidebar_width, input.list_width);
         let reader_x = sidebar_w + list_w;
         let reader_w = (w - reader_x).max(1.0);
         if input.mode == AppMode::Mail {
