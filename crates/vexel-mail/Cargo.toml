@@ -8,6 +8,8 @@ license.workspace = true
 chrono.workspace = true
 clap.workspace = true
 libc = "0.2"
+gif = "0.13"
+image-webp = "0.2"
 png = "0.17"
 serde_json.workspace = true
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }

@@ -2572,20 +2572,39 @@ fn draw_rich_block(
                         .min(1.0);
                     let dw = (img.width as f32 * scale).round().max(1.0) as u32;
                     let dh = (img.height as f32 * scale).round().max(1.0) as u32;
-                    if ry >= clip_top && ry + dh as f32 <= clip_bottom {
-                        canvas.draw_rgba_scaled_smooth(
-                            &img.rgba, img.width, img.height, rx as i32, ry as i32, dw as i32,
-                            dh as i32,
-                        );
-                        canvas.stroke_rounded_rect(
-                            rx,
-                            ry,
-                            dw as f32,
-                            dh as f32,
-                            4.0 * s,
-                            1.0,
-                            c_border_soft,
-                        );
+                    // Draw just the rows inside the pane, so an image scrolled half out of
+                    // view stays half visible instead of vanishing.
+                    let row0 = (clip_top - ry).max(0.0).ceil() as u32;
+                    let row1 = ((clip_bottom - ry).floor().max(0.0) as u32).min(dh);
+                    if row1 > row0 {
+                        img.with_scaled(dw, dh, |px| {
+                            let stride = dw as usize * 4;
+                            if let Some(rows) =
+                                px.get(row0 as usize * stride..row1 as usize * stride)
+                            {
+                                let h = (row1 - row0) as i32;
+                                canvas.draw_rgba_scaled(
+                                    rows,
+                                    dw,
+                                    row1 - row0,
+                                    rx as i32,
+                                    (ry + row0 as f32) as i32,
+                                    dw as i32,
+                                    h,
+                                );
+                            }
+                        });
+                        if row0 == 0 && row1 == dh {
+                            canvas.stroke_rounded_rect(
+                                rx,
+                                ry,
+                                dw as f32,
+                                dh as f32,
+                                4.0 * s,
+                                1.0,
+                                c_border_soft,
+                            );
+                        }
                     }
                 }
                 entry => {

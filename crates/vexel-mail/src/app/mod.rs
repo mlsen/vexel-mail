@@ -28,8 +28,9 @@ use smithay_client_toolkit::{
 use tracing::warn;
 use vexel_mail_core::i18n::{format_date, format_time, t, tf, tn, tnf};
 use vexel_mail_core::{
-    Account, AccountConfig, AppConfig, CalendarEvent, Contact, Folder, FolderSelection, ListFilter,
-    MailStore, MailboxCounts, Message, OutboxItem, OutgoingDraft,
+    config::image_sender_listed, Account, AccountConfig, AppConfig, CalendarEvent, Contact, Folder,
+    FolderRole, FolderSelection, ListFilter, MailStore, MailboxCounts, Message, OutboxItem,
+    OutgoingDraft,
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
@@ -286,16 +287,22 @@ impl MailApp {
             || self.settings.open
     }
 
+    /// Remote images of `msg` may load: allowed for this mail, or its sender is trusted —
+    /// except in Spam, where the sender address is too easily forged to go by.
     pub(super) fn is_remote_images_allowed(&self, msg: &Message) -> bool {
-        self.allowed_image_messages.contains(&msg.id)
-            || self
-                .allowed_image_senders
-                .iter()
-                .any(|s| s.trim().eq_ignore_ascii_case(msg.sender_email.trim()))
+        remote_images_allowed(
+            msg,
+            &self.allowed_image_messages,
+            &self.allowed_image_senders,
+            &self.folders,
+        )
     }
 
     pub(crate) fn poll_remote_images(&mut self) {
-        if self.remote_images.poll() {
+        let shown = self.renderer.reader_image_urls();
+        let done = self.remote_images.poll(&shown);
+        // Only a finished image of the open mail changes its layout.
+        if done.iter().any(|u| shown.contains(u)) {
             self.remote_images_rev = self.remote_images_rev.wrapping_add(1);
             self.dirty = true;
         }
@@ -309,9 +316,8 @@ impl MailApp {
             return;
         }
         let urls = self.renderer.reader_image_urls();
-        for url in urls {
-            self.remote_images.request(&url, self.waker.clone());
-        }
+        self.remote_images
+            .request_for_message(&urls, self.waker.clone());
     }
 
     pub(crate) fn set_status(&mut self, msg: impl Into<String>) {
@@ -999,11 +1005,12 @@ impl MailApp {
                 sync_limit: self.sync_limit,
             };
             let images_allowed_now = self.selected_message.as_ref().is_some_and(|m| {
-                self.allowed_image_messages.contains(&m.id)
-                    || self
-                        .allowed_image_senders
-                        .iter()
-                        .any(|s| s.trim().eq_ignore_ascii_case(m.sender_email.trim()))
+                remote_images_allowed(
+                    m,
+                    &self.allowed_image_messages,
+                    &self.allowed_image_senders,
+                    &self.folders,
+                )
             });
             let render_in = MailRenderInput {
                 mode: self.mode,
@@ -1090,9 +1097,9 @@ impl MailApp {
                 scale,
             );
             if images_allowed_now {
-                for url in self.renderer.reader_image_urls() {
-                    self.remote_images.request(&url, self.waker.clone());
-                }
+                let urls = self.renderer.reader_image_urls();
+                self.remote_images
+                    .request_for_message(&urls, self.waker.clone());
             }
             if self.mode == AppMode::Calendar {
                 self.cal_scroll = self.cal_scroll.min(self.renderer.list_max_scroll);
@@ -1373,4 +1380,20 @@ fn kept_event_selection(
         Some(id) if visible_events(events, hidden).any(|e| e.id == id) => Some(id),
         _ => visible.next().map(|e| e.id.clone()),
     }
+}
+
+/// See [`MailApp::is_remote_images_allowed`].
+fn remote_images_allowed(
+    msg: &Message,
+    allowed_messages: &HashSet<String>,
+    allowed_senders: &[String],
+    folders: &[Folder],
+) -> bool {
+    if allowed_messages.contains(&msg.id) {
+        return true;
+    }
+    let in_spam = folders
+        .iter()
+        .any(|f| f.id == msg.folder_id && f.role == FolderRole::Spam);
+    !in_spam && image_sender_listed(allowed_senders, &msg.sender_email)
 }

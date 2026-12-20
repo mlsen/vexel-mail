@@ -2207,6 +2207,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "gif",
+ "image-webp",
  "libc",
  "png",
  "serde_json",

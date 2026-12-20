@@ -23,6 +23,8 @@ pub enum RichBlock {
 
 const MAX_HTML_INPUT_BYTES: usize = 196_608;
 const MAX_BLOCKS: usize = 220;
+/// Remote images per mail shown as blocks (each one is a download).
+const MAX_IMAGE_BLOCKS: usize = 60;
 const MAX_CHUNK_BYTES: usize = 620;
 
 /// Builds rich reader blocks from a message's optional HTML body (preferred) or plain-text fallback.
@@ -634,9 +636,28 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
                         if let Some(src) = extract_attr(attrs, "src") {
                             let url = decode_entities_in_str(src.trim());
                             let low = url.to_ascii_lowercase();
-                            if (low.starts_with("https://") || low.starts_with("http://"))
-                                && !is_tiny_tracking_pixel(attrs)
+                            let remote = (low.starts_with("https://")
+                                || low.starts_with("http://"))
+                                && !is_tiny_tracking_pixel(attrs);
+                            let image_blocks = out
+                                .iter()
+                                .filter(|b| matches!(b, RichBlock::Image { .. }))
+                                .count();
+                            // Icons and emoji images sit in the text (as their alt text); an
+                            // image block would split the sentence, or the table cell, apart.
+                            if remote
+                                && (in_td
+                                    || is_inline_icon(attrs)
+                                    || image_blocks >= MAX_IMAGE_BLOCKS)
                             {
+                                if !alt_clean.is_empty() && active_link_url.is_none() {
+                                    let target = if in_td { &mut td_buf } else { &mut cur_text };
+                                    if !target.is_empty() && !target.ends_with(' ') {
+                                        target.push(' ');
+                                    }
+                                    target.push_str(&alt_clean);
+                                }
+                            } else if remote {
                                 let all_bold = para_has_bold && !para_has_non_bold;
                                 flush_current(
                                     &mut out,
@@ -1242,6 +1263,20 @@ pub fn count_external_images(raw_html: &str) -> usize {
         i = abs + rel_end + 1;
     }
     count
+}
+
+/// Declared at most icon size (`width`/`height` attributes, px).
+fn is_inline_icon(attrs: &str) -> bool {
+    let px = |name: &str| {
+        extract_attr(attrs, name)
+            .map(|v| v.trim().trim_end_matches("px").trim())
+            .and_then(|v| v.parse::<f32>().ok())
+    };
+    match (px("width"), px("height")) {
+        (Some(w), Some(h)) => w <= 40.0 && h <= 40.0,
+        (Some(d), None) | (None, Some(d)) => d <= 24.0,
+        (None, None) => false,
+    }
 }
 
 fn is_tiny_tracking_pixel(attrs: &str) -> bool {
@@ -2958,5 +2993,40 @@ mod print_tests {
         assert!(!html.contains("alert(1)"));
         let plain = print_view_html("S", &[], None, "a < b\nzweite");
         assert!(plain.contains("a &lt; b\nzweite"));
+    }
+}
+
+#[cfg(test)]
+mod image_block_tests {
+    use super::*;
+
+    #[test]
+    fn icons_stay_in_the_sentence_and_photos_become_blocks() {
+        let html = r#"<p>Hallo <img src="https://x/smile.png" width="16" height="16" alt="🙂"> Welt</p><p><img src="https://x/photo.jpg" width="600" alt="Foto"></p>"#;
+        let blocks = parse_message_blocks(Some(html), "");
+        let images: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                RichBlock::Image { url, .. } => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images, vec!["https://x/photo.jpg"]);
+        assert!(blocks.iter().any(
+            |b| matches!(b, RichBlock::Paragraph { text, .. } if text.contains("Hallo 🙂 Welt"))
+        ));
+    }
+
+    #[test]
+    fn image_blocks_are_capped() {
+        let html: String = (0..200)
+            .map(|i| format!(r#"<p><img src="https://x/{i}.png" alt=""></p>"#))
+            .collect();
+        let blocks = parse_message_blocks(Some(&html), "");
+        let n = blocks
+            .iter()
+            .filter(|b| matches!(b, RichBlock::Image { .. }))
+            .count();
+        assert_eq!(n, MAX_IMAGE_BLOCKS);
     }
 }
