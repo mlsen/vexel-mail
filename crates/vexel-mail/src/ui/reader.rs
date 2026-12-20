@@ -309,7 +309,6 @@ impl MailRenderer {
         matches
     }
 
-    #[allow(unused_variables)]
     pub(super) fn render_reader_pane(
         &mut self,
         canvas: &mut Canvas,
@@ -321,15 +320,9 @@ impl MailRenderer {
     ) {
         let RenderCtx {
             theme,
-            w,
-            h,
             s,
-            toolbar_h,
-            status_h,
             body_y,
             body_h,
-            sidebar_w,
-            list_w,
             reader_x,
             reader_w,
             mx,
@@ -338,7 +331,6 @@ impl MailRenderer {
             c_surface,
             c_titlebar,
             c_crust,
-            c_border,
             c_border_soft,
             c_hover,
             c_accent,
@@ -355,6 +347,7 @@ impl MailRenderer {
             acc_palette,
             ui_font,
             mono_font,
+            ..
         } = *ctx;
 
         let selected_msg = input.selected_message;

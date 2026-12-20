@@ -948,7 +948,6 @@ impl MailRenderer {
         Some(((trow, tcol.min(tb)), x))
     }
 
-    #[allow(unused_variables)]
     pub(super) fn render_compose_modal(
         &mut self,
         canvas: &mut Canvas,
@@ -964,19 +963,11 @@ impl MailRenderer {
             s,
             toolbar_h,
             status_h,
-            body_y,
-            body_h,
-            sidebar_w,
-            list_w,
-            reader_x,
-            reader_w,
             mx,
             my,
             c_bg,
             c_surface,
             c_titlebar,
-            c_crust,
-            c_border,
             c_border_soft,
             c_hover,
             c_accent,
@@ -986,13 +977,12 @@ impl MailRenderer {
             c_text,
             c_text_sec,
             c_text_muted,
-            c_ok,
-            c_warn,
             c_err,
             c_info,
             acc_palette,
             ui_font,
             mono_font,
+            ..
         } = *ctx;
 
         if compose.open {

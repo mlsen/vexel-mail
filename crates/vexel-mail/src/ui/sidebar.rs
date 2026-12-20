@@ -8,7 +8,6 @@ use super::{
 };
 
 impl MailRenderer {
-    #[allow(unused_variables)]
     pub(super) fn render_sidebar(
         &mut self,
         canvas: &mut Canvas,
@@ -17,41 +16,26 @@ impl MailRenderer {
         ctx: &RenderCtx<'_>,
     ) {
         let RenderCtx {
-            theme,
-            w,
-            h,
             s,
-            toolbar_h,
-            status_h,
             body_y,
             body_h,
             sidebar_w,
-            list_w,
-            reader_x,
-            reader_w,
             mx,
             my,
-            c_bg,
             c_surface,
             c_titlebar,
-            c_crust,
-            c_border,
             c_border_soft,
             c_hover,
             c_accent,
             c_accent_soft,
-            c_accent_border,
-            c_accent_text,
             c_text,
             c_text_sec,
             c_text_muted,
-            c_ok,
             c_warn,
-            c_err,
-            c_info,
             acc_palette,
             ui_font,
             mono_font,
+            ..
         } = *ctx;
 
         canvas.fill_rect(0.0, body_y, sidebar_w, body_h, c_titlebar);

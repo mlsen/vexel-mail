@@ -176,8 +176,7 @@ pub(crate) struct MailApp {
     thread_members: HashMap<String, Vec<String>>,
     /// Drafts whose sending failed, waiting to be reopened in compose.
     /// Drafts to reopen in compose, with the send time of a scheduled one.
-    failed_drafts:
-        std::collections::VecDeque<(Box<OutgoingDraft>, Option<chrono::DateTime<Utc>>)>,
+    failed_drafts: std::collections::VecDeque<(Box<OutgoingDraft>, Option<chrono::DateTime<Utc>>)>,
     /// Last crash-protection snapshot of the open compose window (time, content hash).
     compose_autosave: Option<(Instant, u64)>,
     /// Horizontal caret position kept across consecutive Up/Down presses in the compose body.
