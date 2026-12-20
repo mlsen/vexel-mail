@@ -12,31 +12,31 @@ license = "MIT"
 authors = ["VEXEL Contributors"]
 
 [workspace.dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "1"
-thiserror = "2"
-clap = { version = "4", features = ["derive"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rusqlite = { version = "0.44", features = ["bundled", "functions"] }
-chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1", features = ["v4", "serde"] }
-imap = "2.4"
-native-tls = "0.2"
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "native-tls"] }
-mail-parser = "1"
-ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "json"] }
-sha2 = "0.11"
-base64 = "0.23"
-url = "2"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+toml = "=1.2.3"
+thiserror = "=2.0.21"
+clap = { version = "=4.6.10", features = ["derive"] }
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
+rusqlite = { version = "=0.44.0", features = ["bundled", "functions"] }
+chrono = { version = "=0.4.46", features = ["serde"] }
+uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+imap = "=2.4.1"
+native-tls = "=0.2.18"
+lettre = { version = "=0.11.26", default-features = false, features = ["smtp-transport", "builder", "hostname", "native-tls"] }
+mail-parser = "=1.0.6"
+ureq = { version = "=3.6.0", default-features = false, features = ["native-tls-no-default", "json"] }
+sha2 = "=0.11.3"
+base64 = "=0.23.1"
+url = "=2.5.9"
 
-# Shared crates of the desktop, pinned to a commit of vexel-de by Cargo.lock. To build against a
-# local checkout (../vexel-de) instead, use dev/cargo-local; `cargo update -p vexel-ui -p
-# vexel-protocol -p vexel-i18n` moves the pin once vexel-de changes are pushed.
-vexel-protocol = { git = "https://github.com/mlsen/vexel-de" }
-vexel-ui = { git = "https://github.com/mlsen/vexel-de" }
-vexel-i18n = { git = "https://github.com/mlsen/vexel-de" }
+# Shared crates of the desktop, pinned to a commit of vexel-de. To build against a local checkout
+# (../vexel-de) instead, use dev/cargo-local; once vexel-de changes are pushed, set `rev` here to
+# the new commit (all three lines) and run `cargo update -p vexel-ui -p vexel-protocol -p vexel-i18n`.
+vexel-protocol = { git = "https://github.com/mlsen/vexel-de", rev = "3d73bbe46aebdc8f9a414cf14fab1bdf4fb8fd59" }
+vexel-ui = { git = "https://github.com/mlsen/vexel-de", rev = "3d73bbe46aebdc8f9a414cf14fab1bdf4fb8fd59" }
+vexel-i18n = { git = "https://github.com/mlsen/vexel-de", rev = "3d73bbe46aebdc8f9a414cf14fab1bdf4fb8fd59" }
 vexel-mail-core = { path = "crates/vexel-mail-core" }
 
 [profile.release]

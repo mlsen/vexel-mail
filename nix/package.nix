@@ -42,7 +42,7 @@ pkgs.rustPlatform.buildRustPackage {
 
   cargoLock = {
     lockFile = ../Cargo.lock;
-    # vexel-ui, vexel-protocol and vexel-i18n: git deps on vexel-de, pinned by Cargo.lock.
+    # vexel-ui, vexel-protocol and vexel-i18n: git deps on vexel-de, pinned by `rev` in Cargo.toml.
     allowBuiltinFetchGit = true;
   };
 

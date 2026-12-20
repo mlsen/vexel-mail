@@ -8,8 +8,8 @@ license.workspace = true
 base64.workspace = true
 chrono.workspace = true
 imap.workspace = true
-iana-time-zone = "0.1"
-libc = "0.2"
+iana-time-zone = "=0.1.65"
+libc = "=0.2.192"
 lettre.workspace = true
 mail-parser.workspace = true
 native-tls.workspace = true

@@ -52,7 +52,7 @@ Da `vexel-mail` keine fest einprogrammierten App-Secrets enthält, registrierst 
 
 ## Entwicklung, Packaging & Desktop-Integration
 
-VEXEL Mail nutzt `vexel-ui`, `vexel-protocol` und `vexel-i18n` aus [vexel-de](https://github.com/mlsen/vexel-de) als Git-Abhängigkeiten; welcher Stand, legt `Cargo.lock` fest. `cargo build` und `nix build` brauchen also keinen vexel-de-Checkout.
+VEXEL Mail nutzt `vexel-ui`, `vexel-protocol` und `vexel-i18n` aus [vexel-de](https://github.com/mlsen/vexel-de) als Git-Abhängigkeiten, festgenagelt auf einen Commit (`rev` in `Cargo.toml`). Alle anderen Abhängigkeiten stehen auf exakten Versionen (`=x.y.z`). `cargo build` und `nix build` brauchen also keinen vexel-de-Checkout.
 
 ```bash
 # Gegen einen lokalen vexel-de-Checkout (../vexel-de oder $VEXEL_DE_DIR) bauen, z. B. für
@@ -60,7 +60,8 @@ VEXEL Mail nutzt `vexel-ui`, `vexel-protocol` und `vexel-i18n` aus [vexel-de](ht
 cargo-local build
 cargo-local test --workspace
 
-# Pin nachziehen, nachdem Änderungen in vexel-de gepusht sind
+# Pin nachziehen, nachdem Änderungen in vexel-de gepusht sind: `rev` in Cargo.toml auf den
+# neuen Commit setzen (alle drei Zeilen), dann
 cargo update -p vexel-ui -p vexel-protocol -p vexel-i18n
 
 # Entwicklungs-Shell mit Rust, Wayland-Libs & Fonts

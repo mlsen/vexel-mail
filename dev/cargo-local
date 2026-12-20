@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cargo against a local vexel-de checkout instead of the commit Cargo.lock pins, for changes that
+# cargo against a local vexel-de checkout instead of the pinned commit (`rev` in Cargo.toml), for changes that
 # span both repos: `cargo-local build`, `cargo-local test`, … (on PATH in `nix develop`).
 # The checkout is ../vexel-de, or $VEXEL_DE_DIR.
 #
