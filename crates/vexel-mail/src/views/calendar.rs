@@ -381,7 +381,7 @@ pub fn render_calendar_view(
         .filter(|e| e.day_span().1 >= today)
         .count();
     let week_end = today + chrono::Duration::days(6);
-    let week_count = events
+    let week_count = visible_events
         .iter()
         .filter(|e| {
             let (first, last) = e.day_span();
@@ -935,60 +935,76 @@ pub fn render_calendar_view(
             dy += 24.0 * s;
         }
 
+        // An invitation from someone else is answered (RSVP) and changed by its organizer;
+        // an own event is edited, and there is nobody to answer.
+        let own_event = match ev.response_status {
+            EventResponseStatus::Organizer => true,
+            EventResponseStatus::None => {
+                ev.organizer_email.trim().is_empty()
+                    || accounts.iter().any(|a| {
+                        a.id == ev.account_id
+                            && a.email.eq_ignore_ascii_case(ev.organizer_email.trim())
+                    })
+            }
+            _ => false,
+        };
         // RSVP Buttons + Online Meeting Join Button
         let mut bx = detail_x + dpad;
         let bh = 26.0 * s;
-        for (lbl, st, col) in [
-            (
-                t("mail.views.calendar.accept"),
-                EventResponseStatus::Accepted,
-                pal.ok,
-            ),
-            (
-                t("mail.views.calendar.tentative"),
-                EventResponseStatus::Tentative,
-                pal.warn,
-            ),
-            (
-                t("mail.views.calendar.decline"),
-                EventResponseStatus::Declined,
-                pal.err,
-            ),
-        ] {
-            let bw = 88.0 * s;
-            let r = UiRect::new(bx, dy, bw, bh);
-            let active = ev.response_status == st;
-            draw_subtle_button(
-                canvas,
-                text,
-                r,
-                &lbl,
-                r.contains(mx, my) || active,
-                if active {
-                    col.with_alpha(36)
-                } else {
-                    pal.surface
-                },
-                col.with_alpha(48),
-                if active { col } else { pal.border_soft },
-                if active { col } else { pal.text_sec },
-                pal.ui_font,
-                11.4 * s,
-                s,
-            );
-            hits.push((r, UiHit::RespondEvent(ev.id.clone(), st)));
-            bx += bw + 8.0 * s;
+        if !own_event {
+            for (lbl, st, col) in [
+                (
+                    t("mail.views.calendar.accept"),
+                    EventResponseStatus::Accepted,
+                    pal.ok,
+                ),
+                (
+                    t("mail.views.calendar.tentative"),
+                    EventResponseStatus::Tentative,
+                    pal.warn,
+                ),
+                (
+                    t("mail.views.calendar.decline"),
+                    EventResponseStatus::Declined,
+                    pal.err,
+                ),
+            ] {
+                let bw = 88.0 * s;
+                let r = UiRect::new(bx, dy, bw, bh);
+                let active = ev.response_status == st;
+                draw_subtle_button(
+                    canvas,
+                    text,
+                    r,
+                    &lbl,
+                    r.contains(mx, my) || active,
+                    if active {
+                        col.with_alpha(36)
+                    } else {
+                        pal.surface
+                    },
+                    col.with_alpha(48),
+                    if active { col } else { pal.border_soft },
+                    if active { col } else { pal.text_sec },
+                    pal.ui_font,
+                    11.4 * s,
+                    s,
+                );
+                hits.push((r, UiHit::RespondEvent(ev.id.clone(), st)));
+                bx += bw + 8.0 * s;
+            }
         }
 
         if let Some(ref url) = ev.meeting_url {
             let jw = 132.0 * s;
             // Not enough room next to the RSVP buttons: put "Beitreten" on its own row instead
             // of letting it run past the panel edge.
-            let jr = if bx + 6.0 * s + jw > detail_x + detail_w - dpad {
+            let jx = if own_event { bx } else { bx + 6.0 * s };
+            let jr = if jx + jw > detail_x + detail_w - dpad {
                 dy += bh + 8.0 * s;
                 UiRect::new(detail_x + dpad, dy, jw, bh)
             } else {
-                UiRect::new(bx + 6.0 * s, dy, jw, bh)
+                UiRect::new(jx, dy, jw, bh)
             };
             canvas.fill_rounded_rect(jr.x, jr.y, jr.w, jr.h, 5.0 * s, pal.accent);
             text.draw_text(
@@ -1009,21 +1025,12 @@ pub fn render_calendar_view(
             );
             hits.push((jr, UiHit::OpenUrl(url.clone())));
         }
-        dy += bh + 10.0 * s;
+        // No row at all for an own event without a meeting link.
+        if !own_event || ev.meeting_url.is_some() {
+            dy += bh + 10.0 * s;
+        }
 
-        // Edit & Delete Event buttons. An invitation from someone else is changed by its
-        // organizer; deleting it just removes it from this calendar.
-        let own_event = match ev.response_status {
-            EventResponseStatus::Organizer => true,
-            EventResponseStatus::None => {
-                ev.organizer_email.trim().is_empty()
-                    || accounts.iter().any(|a| {
-                        a.id == ev.account_id
-                            && a.email.eq_ignore_ascii_case(ev.organizer_email.trim())
-                    })
-            }
-            _ => false,
-        };
+        // Edit & Delete Event buttons; deleting an invitation just removes it from this calendar.
         let mut del_x = detail_x + dpad;
         if own_event {
             let edit_r = UiRect::new(detail_x + dpad, dy, 92.0 * s, bh);
