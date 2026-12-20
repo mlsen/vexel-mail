@@ -216,6 +216,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         compact,
         search_input,
         parked_searches: Default::default(),
+        demo: cli.demo,
         quick_reply_input,
         compose: ComposeState::new(),
         account_modal: AccountModalState::new(),

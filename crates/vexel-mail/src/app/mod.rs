@@ -228,6 +228,8 @@ pub(crate) struct MailApp {
     /// Each mode's search text while another mode is shown (Mail, Calendar, Contacts): the
     /// field is shared, the searches are not.
     parked_searches: [String; 3],
+    /// Started with `--demo`: own database, settings not saved.
+    demo: bool,
     quick_reply_input: TextInput,
     compose: ComposeState,
     account_modal: AccountModalState,
@@ -878,31 +880,26 @@ impl MailApp {
             }
         }
         self.dirty = true;
-        let saved = AppConfig::load_for_update().and_then(|mut cfg| {
-            match change {
-                SettingsChange::Theme(t) => cfg.theme = t,
-                SettingsChange::Compact(c) => {
-                    cfg.density = if c { "compact" } else { "comfortable" }.to_string();
-                }
-                SettingsChange::SpellLang(lang) => cfg.spell_lang = Some(lang),
-                SettingsChange::ReminderMinutes(m) => cfg.reminder_minutes = m,
-                SettingsChange::NotifyNewMail(on) => cfg.notify_new_mail = on,
-                SettingsChange::SyncLimit(n) => cfg.sync_limit = n,
+        self.update_config(|cfg| match change {
+            SettingsChange::Theme(t) => cfg.theme = t,
+            SettingsChange::Compact(c) => {
+                cfg.density = if c { "compact" } else { "comfortable" }.to_string();
             }
-            cfg.save_default()
+            SettingsChange::SpellLang(lang) => cfg.spell_lang = Some(lang),
+            SettingsChange::ReminderMinutes(m) => cfg.reminder_minutes = m,
+            SettingsChange::NotifyNewMail(on) => cfg.notify_new_mail = on,
+            SettingsChange::SyncLimit(n) => cfg.sync_limit = n,
         });
-        if let Err(err) = saved {
-            self.set_status(tf(
-                "mail.app.status.setting_not_saved",
-                &[("err", &err.to_string())],
-            ));
-        }
     }
 
     /// Read-modify-write of `config.toml` for a UI preference. Goes through
     /// [`AppConfig::load_for_update`], so an unreadable file is reported instead of being
-    /// replaced by defaults (which would drop every account in it).
+    /// replaced by defaults (which would drop every account in it). A `--demo` window keeps
+    /// its settings in memory: it must not change the real instance's settings.
     pub(crate) fn update_config(&mut self, change: impl FnOnce(&mut AppConfig)) {
+        if self.demo {
+            return;
+        }
         let saved = AppConfig::load_for_update().and_then(|mut cfg| {
             change(&mut cfg);
             cfg.save_default()
