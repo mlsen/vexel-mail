@@ -215,6 +215,7 @@ fn main() {
         undo_send_secs: cfg.undo_send_secs,
         group_threads: cfg.group_threads,
         thread_counts: HashMap::new(),
+        thread_members: HashMap::new(),
         failed_drafts: Default::default(),
         compose_autosave: None,
         compose_goal_x: None,

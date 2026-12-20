@@ -26,6 +26,8 @@ attachments.one = "{count} Anh."
 attachments.other = "{count} Anh."
 count.one = "{count} Mail"
 count.other = "{count} Mails"
+conversations.one = "{count} Unterhaltung"
+conversations.other = "{count} Unterhaltungen"
 
 # Reader pane while several mails are selected (the letter after two spaces is the shortcut).
 [mail.ui.selection]

@@ -444,6 +444,41 @@ impl MailStore {
     }
 
     /// `(Message-ID, References)` of a stored mail, if known.
+    /// The conversation root (first `References` entry, else the own Message-ID) of each of
+    /// `ids` that has thread headers.
+    pub fn thread_roots(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
+        let mut out = HashMap::new();
+        for chunk in ids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT message_id, rfc_message_id, refs FROM message_thread_headers
+                 WHERE message_id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let args: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|k| k as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(args.as_slice(), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, own, refs) = row?;
+                let root = refs
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_string)
+                    .unwrap_or(own);
+                if !root.trim().is_empty() {
+                    out.insert(id, root);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn thread_headers(&self, message_id: &str) -> Result<Option<(String, String)>> {
         Ok(self
             .conn

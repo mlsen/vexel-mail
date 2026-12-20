@@ -523,7 +523,11 @@ impl MailRenderer {
             fx += thr_w + 4.0 * s;
         }
 
-        let count_lbl = tn("mail.ui.list.count", input.messages.len());
+        let count_lbl = if input.group_threads {
+            tn("mail.ui.list.conversations", input.messages.len())
+        } else {
+            tn("mail.ui.list.count", input.messages.len())
+        };
         let count_style = TextStyle {
             font_family: ui_font,
             size: 10.5 * s,

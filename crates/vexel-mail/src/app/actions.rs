@@ -1945,8 +1945,25 @@ impl MailApp {
         }
     }
 
-    /// The mails an action applies to: the multi-selection (in list order), else the open one.
+    /// The mails an action applies to: [`Self::action_rows`], with grouped threads each row's
+    /// whole conversation, all as they are stored (a row shows the conversation's combined
+    /// unread/flag state, which is not any one mail's).
     pub(super) fn action_targets(&self) -> Vec<Message> {
+        let rows = self.action_rows();
+        if !self.group_threads {
+            return rows;
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let hidden = self.thread_members.get(&row.id);
+            let ids = std::iter::once(&row.id).chain(hidden.into_iter().flatten());
+            out.extend(ids.filter_map(|id| self.store.get_message(id).ok().flatten()));
+        }
+        out
+    }
+
+    /// The rows an action is about: the multi-selection (in list order), else the open mail.
+    pub(super) fn action_rows(&self) -> Vec<Message> {
         if !self.multi_selected.is_empty() {
             return self
                 .messages
@@ -3363,7 +3380,7 @@ impl MailApp {
         }
         // Right-clicking inside a multi-selection acts on the whole selection, like the
         // toolbar; labels follow those targets, not whichever mail the reader shows.
-        let targets = self.action_targets();
+        let targets = self.action_rows();
         if targets.is_empty() {
             return;
         }

@@ -1,5 +1,6 @@
 mod actions;
 mod input;
+mod threads;
 mod wayland;
 
 #[cfg(test)]
@@ -170,6 +171,8 @@ pub(crate) struct MailApp {
     pub(crate) undo_send_secs: u64,
     pub(crate) group_threads: bool,
     pub(crate) thread_counts: HashMap<String, usize>,
+    /// With grouped threads: for each list row, the mails of its conversation it hides.
+    pub(crate) thread_members: HashMap<String, Vec<String>>,
     /// Drafts whose sending failed, waiting to be reopened in compose.
     /// Drafts to reopen in compose, with the send time of a scheduled one.
     pub(crate) failed_drafts:
@@ -361,26 +364,16 @@ impl MailApp {
                 .retain(|(m, _)| !hidden.contains(m.id.as_str()));
         }
         self.thread_counts.clear();
+        self.thread_members.clear();
         if self.group_threads {
-            let mut grouped: Vec<(Message, usize)> = Vec::with_capacity(self.messages.len());
-            let mut by_key: HashMap<(String, String), usize> = HashMap::new();
-            for (msg, att_count) in self.messages.drain(..) {
-                let norm = vexel_mail_core::conversation_subject(&msg.subject).to_lowercase();
-                let key = (msg.account_id.clone(), norm);
-                if let Some(&idx) = by_key.get(&key) {
-                    let (rep, rep_att) = &mut grouped[idx];
-                    rep.unread |= msg.unread;
-                    rep.flagged |= msg.flagged;
-                    *rep_att += att_count;
-                    *self.thread_counts.entry(rep.id.clone()).or_insert(1) += 1;
-                } else {
-                    let idx = grouped.len();
-                    by_key.insert(key, idx);
-                    self.thread_counts.insert(msg.id.clone(), 1);
-                    grouped.push((msg, att_count));
-                }
+            let ids: Vec<&str> = self.messages.iter().map(|(m, _)| m.id.as_str()).collect();
+            let roots = self.store.thread_roots(&ids).unwrap_or_default();
+            let grouped = threads::group(std::mem::take(&mut self.messages), &roots);
+            for (rep, hidden) in &grouped.members {
+                self.thread_counts.insert(rep.clone(), hidden.len() + 1);
             }
-            self.messages = grouped;
+            self.messages = grouped.rows;
+            self.thread_members = grouped.members;
         }
         self.update_older_available();
         if !self.multi_selected.is_empty() {
@@ -781,9 +774,20 @@ impl MailApp {
         self.quick_reply_input.clear();
     }
 
+    /// The list row of the selected mail, or of the conversation hiding it.
     pub(super) fn selected_list_position(&self) -> Option<usize> {
         let id = self.selected_id.as_deref()?;
-        self.messages.iter().position(|(m, _)| m.id == id)
+        self.messages
+            .iter()
+            .position(|(m, _)| m.id == id)
+            .or_else(|| {
+                let rep = self
+                    .thread_members
+                    .iter()
+                    .find(|(_, hidden)| hidden.iter().any(|h| h == id))?
+                    .0;
+                self.messages.iter().position(|(m, _)| &m.id == rep)
+            })
     }
 
     pub(crate) fn update_title(&mut self) {
