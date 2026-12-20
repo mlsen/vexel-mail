@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use smithay_client_toolkit::{
-    compositor::CompositorState,
+    compositor::{CompositorState, FrameCallbackData},
     output::OutputState,
     registry::RegistryState,
     seat::{
@@ -99,6 +99,11 @@ pub(crate) enum SplitterDrag {
 pub(super) struct RepeatKey {
     pub(super) keysym: Keysym,
     pub(super) utf8: Option<String>,
+}
+
+/// Repeats list navigation (j/k, arrows) a little slower than typing.
+pub(super) fn nav_repeater() -> KeyRepeater<Keysym> {
+    KeyRepeater::new(300, 95)
 }
 
 pub(crate) struct MailApp {
@@ -277,6 +282,9 @@ pub(crate) struct MailApp {
     modifiers: Modifiers,
     key_repeater: KeyRepeater<RepeatKey>,
     nav_repeater: KeyRepeater<Keysym>,
+    /// The held key that may repeat (decided on press), for repeats the compositor sends
+    /// itself (wl_keyboard v10).
+    repeatable_key: Option<Keysym>,
     pointer_pos: (f32, f32),
     hovered_hit: Option<UiHit>,
 }
@@ -1165,7 +1173,7 @@ impl MailApp {
         let surface = self.window.wl_surface();
         self.scale.apply(surface, self.width, self.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
-        surface.frame(qh, surface.clone());
+        surface.frame(qh, FrameCallbackData(surface.clone()));
         if let Err(err) = buffer.attach_to(surface) {
             warn!(error = ?err, "failed to attach buffer");
             return;

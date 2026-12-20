@@ -12,7 +12,7 @@ gif = "0.14"
 image-webp = "0.2"
 png = "0.18"
 serde_json.workspace = true
-smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["xkbcommon"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

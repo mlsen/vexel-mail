@@ -2,13 +2,12 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     compositor::CompositorHandler,
-    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
     },
@@ -184,6 +183,7 @@ impl KeyboardHandler for MailApp {
     ) {
         self.key_repeater.clear();
         self.nav_repeater.clear();
+        self.repeatable_key = None;
     }
 
     fn press_key(
@@ -217,14 +217,17 @@ impl KeyboardHandler for MailApp {
                     | Keysym::BackSpace
                     | Keysym::Delete
             );
+        self.repeatable_key = None;
         if is_list_nav && !self.modifiers.ctrl && !self.modifiers.alt {
             self.key_repeater.clear();
             self.nav_repeater.on_press(event.keysym);
+            self.repeatable_key = Some(event.keysym);
         } else if typing
             && ((!self.modifiers.ctrl && !self.modifiers.alt) || ctrl_nav_repeatable)
             && is_repeatable_keysym(event.keysym)
         {
             self.nav_repeater.clear();
+            self.repeatable_key = Some(event.keysym);
             self.key_repeater.on_press(RepeatKey {
                 keysym: event.keysym,
                 utf8: event.utf8,
@@ -232,6 +235,44 @@ impl KeyboardHandler for MailApp {
         } else {
             self.key_repeater.clear();
             self.nav_repeater.clear();
+        }
+    }
+
+    /// A repeat the compositor sends itself (wl_keyboard v10, after a repeat rate of 0): it
+    /// counts only for a key the app would have repeated on its own, never for `d` or `e`.
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        if self.repeatable_key == Some(event.keysym) {
+            self.handle_key_input(event.keysym, event.utf8.as_deref());
+        }
+    }
+
+    /// The system's repeat rate and delay for typing; rate 0 turns the app's own repeating off
+    /// (the compositor then repeats, or nothing does).
+    fn update_repeat_info(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        info: RepeatInfo,
+    ) {
+        match info {
+            RepeatInfo::Repeat { rate, delay } => {
+                let rate = i32::try_from(rate.get()).unwrap_or(i32::MAX);
+                let delay = i32::try_from(delay).unwrap_or(i32::MAX);
+                self.key_repeater.set_repeat_info(rate, delay);
+                self.nav_repeater = super::nav_repeater();
+            }
+            RepeatInfo::Disable => {
+                self.key_repeater.set_repeat_info(0, 0);
+                self.nav_repeater.set_repeat_info(0, 0);
+            }
         }
     }
 
@@ -246,6 +287,9 @@ impl KeyboardHandler for MailApp {
         self.key_repeater
             .on_release_if(|held| held.keysym == event.keysym);
         self.nav_repeater.on_release_if(|&sym| sym == event.keysym);
+        if self.repeatable_key == Some(event.keysym) {
+            self.repeatable_key = None;
+        }
     }
 
     fn update_modifiers(
@@ -255,6 +299,7 @@ impl KeyboardHandler for MailApp {
         _: &wl_keyboard::WlKeyboard,
         _: u32,
         modifiers: Modifiers,
+        _: RawModifiers,
         _: u32,
     ) {
         self.modifiers = modifiers;
@@ -512,16 +557,9 @@ impl ShmHandler for MailApp {
     }
 }
 
-delegate_compositor!(MailApp);
 vexel_ui::delegate_fractional_scale!(MailApp);
-delegate_output!(MailApp);
-delegate_shm!(MailApp);
-delegate_seat!(MailApp);
-delegate_keyboard!(MailApp);
-delegate_pointer!(MailApp);
-delegate_xdg_shell!(MailApp);
-delegate_xdg_window!(MailApp);
 delegate_registry!(MailApp);
+delegate_dispatch2!(MailApp);
 
 impl ProvidesRegistryState for MailApp {
     fn registry(&mut self) -> &mut RegistryState {

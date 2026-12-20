@@ -257,7 +257,8 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         keyboard: None,
         modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
-        nav_repeater: KeyRepeater::new(300, 95),
+        nav_repeater: super::nav_repeater(),
+        repeatable_key: None,
         pointer_pos: (-1.0, -1.0),
         hovered_hit: None,
     };
