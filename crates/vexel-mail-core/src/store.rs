@@ -189,6 +189,19 @@ impl MailStore {
         let _ = self
             .conn
             .execute("ALTER TABLE messages ADD COLUMN raw_headers TEXT", []);
+        // Mail rules look at each mail once, when it arrives; what was cached before counts
+        // as seen.
+        if self
+            .conn
+            .execute(
+                "ALTER TABLE messages ADD COLUMN rules_checked INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok()
+        {
+            self.conn
+                .execute("UPDATE messages SET rules_checked = 1", [])?;
+        }
         let _ = self
             .conn
             .execute("ALTER TABLE events ADD COLUMN reminder_minutes INTEGER", []);
@@ -1421,6 +1434,29 @@ impl MailStore {
         Ok(())
     }
 
+    /// Ids of the mails mail rules have not looked at yet (arrived since the last pass).
+    pub fn rules_unchecked_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM messages WHERE rules_checked = 0")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(ids)
+    }
+
+    pub fn mark_rules_checked<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE messages SET rules_checked = 1 WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn move_message_to_folder(&self, message_id: &str, target_folder_id: &str) -> Result<()> {
         let changed = self.conn.execute(
             "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
@@ -2467,6 +2503,20 @@ mod tests {
             .find(|i| i.id == "sched")
             .unwrap();
         assert!(again.should_send(Utc::now(), false));
+    }
+
+    #[test]
+    fn rules_see_each_mail_once() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+        let fresh = store.rules_unchecked_ids().unwrap();
+        assert!(!fresh.is_empty(), "mails cached on a new database are new");
+        store.mark_rules_checked(&fresh).unwrap();
+        assert!(store.rules_unchecked_ids().unwrap().is_empty());
+        // Re-syncing a known mail does not make it new again.
+        let msg = store.get_message("msg-1").unwrap().unwrap();
+        store.set_unread(&msg.id, true).unwrap();
+        assert!(store.rules_unchecked_ids().unwrap().is_empty());
     }
 
     #[test]

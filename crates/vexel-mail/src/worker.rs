@@ -15,7 +15,7 @@ use vexel_mail_core::{
     poll_device_code, save_token_bundle, start_device_code, AccountConfig, AppConfig,
     AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, ContactSource, CredentialStore,
     DavClient, EventResponseStatus, Folder, FolderRole, GraphBackend, ImapBackend, MailStore,
-    NewEventDraft, OAuthTokenBundle, OutboxItem, OutboxKind, OutgoingDraft, ProtocolKind,
+    Message, NewEventDraft, OAuthTokenBundle, OutboxItem, OutboxKind, OutgoingDraft, ProtocolKind,
     RecurrenceRule, SecretStorageKind,
 };
 
@@ -549,7 +549,7 @@ fn run_worker_loop(
                     }
                 }
                 let _ = store.harvest_contacts_from_messages();
-                apply_local_mail_rules(&store, &attachments_dir, &accounts, &secrets);
+                apply_local_mail_rules(&store, &accounts, &secrets, self_cmd_tx);
                 // Best-effort Graph Calendar & Contacts sync (non-fatal if Entra scopes not yet granted)
                 for acc in &syncable {
                     if acc.protocol == ProtocolKind::Exchange365 {
@@ -599,7 +599,7 @@ fn run_worker_loop(
                 match res {
                     Ok(s) => {
                         let _ = store.harvest_contacts_from_messages();
-                        apply_local_mail_rules(&store, &attachments_dir, &accounts, &secrets);
+                        apply_local_mail_rules(&store, &accounts, &secrets, self_cmd_tx);
                         emit(WorkerEvent::SyncFinished {
                             summary: tnf(
                                 "mail.worker.sync.account_done",
@@ -2254,31 +2254,85 @@ fn delete_message_everywhere(
     let _ = store.delete_message(message_id);
 }
 
-/// Applies configured local `MailRule`s to unread inbox messages after a sync.
+/// Applies the configured local `MailRule`s to mails that arrived unread in an inbox since
+/// the last pass: each mail is looked at once, so a mail the user marks unread again or moves
+/// back is left alone. The first enabled rule that matches a mail applies (later ones are not
+/// checked). Moves go through [`WorkerCmd::MoveMessages`] like the user's own, so IMAP UIDs
+/// are refreshed afterwards.
 fn apply_local_mail_rules(
     store: &MailStore,
-    attachments_dir: &Path,
     accounts: &[AccountConfig],
     secrets: &CredentialStore,
+    self_cmd_tx: &Sender<WorkerCmd>,
 ) {
-    let rules = AppConfig::load_or_default().rules;
-    if rules.is_empty() || !rules.iter().any(|r| r.enabled) {
+    let Ok(unchecked) = store.rules_unchecked_ids() else {
+        return;
+    };
+    if unchecked.is_empty() {
         return;
     }
-    let inbox_unread = match store.query_message_headers(
-        &vexel_mail_core::FolderSelection::UnifiedInbox,
-        vexel_mail_core::ListFilter::Unread,
-        "",
-    ) {
-        Ok(list) => list,
-        Err(_) => return,
-    };
+    let rules = AppConfig::load_or_default().rules;
+    if rules.iter().any(|r| r.enabled) {
+        if let Ok(inbox_unread) = store.query_message_headers(
+            &vexel_mail_core::FolderSelection::UnifiedInbox,
+            vexel_mail_core::ListFilter::Unread,
+            "",
+        ) {
+            let fresh: Vec<Message> = inbox_unread
+                .into_iter()
+                .map(|(m, _)| m)
+                .filter(|m| unchecked.contains(&m.id))
+                .collect();
+            run_rules(store, accounts, secrets, self_cmd_tx, &rules, fresh);
+        }
+    }
+    if let Err(err) = store.mark_rules_checked(&unchecked) {
+        warn!(error = %err, "could not remember which mails the rules have seen");
+    }
+}
+
+fn run_rules(
+    store: &MailStore,
+    accounts: &[AccountConfig],
+    secrets: &CredentialStore,
+    self_cmd_tx: &Sender<WorkerCmd>,
+    rules: &[vexel_mail_core::MailRule],
+    mails: Vec<Message>,
+) {
+    enum Remote {
+        Imap(ImapBackend),
+        Graph(GraphBackend),
+        None,
+    }
+    // One backend per account for the whole pass.
+    let mut backends: HashMap<String, Remote> = HashMap::new();
+    fn backend<'m>(
+        backends: &'m mut HashMap<String, Remote>,
+        accounts: &[AccountConfig],
+        secrets: &CredentialStore,
+        acc_id: &str,
+    ) -> &'m mut Remote {
+        backends.entry(acc_id.to_string()).or_insert_with(|| {
+            let Some(acc) = accounts.iter().find(|a| a.id == acc_id) else {
+                return Remote::None;
+            };
+            match acc.protocol {
+                ProtocolKind::Imap => ImapBackend::from_config(acc, secrets)
+                    .map(Remote::Imap)
+                    .unwrap_or(Remote::None),
+                ProtocolKind::Exchange365 => GraphBackend::from_config(acc, secrets)
+                    .map(Remote::Graph)
+                    .unwrap_or(Remote::None),
+                ProtocolKind::ExchangeOnPrem => Remote::None,
+            }
+        })
+    }
     let folders = store.list_folders().unwrap_or_default();
-    for (msg, _) in inbox_unread {
+    let mut moves = Vec::new();
+    for msg in mails {
         let Some(rule) = rules.iter().find(|r| r.matches(&msg)) else {
             continue;
         };
-        let acc = accounts.iter().find(|a| a.id == msg.account_id);
         let src_remote = folders
             .iter()
             .find(|f| f.id == msg.folder_id)
@@ -2286,79 +2340,60 @@ fn apply_local_mail_rules(
             .unwrap_or_else(|| "INBOX".into());
         if rule.mark_read && msg.unread {
             let _ = store.set_unread(&msg.id, false);
-            if let Some(acc) = acc {
-                match acc.protocol {
-                    ProtocolKind::Imap => {
-                        if let Ok(b) = ImapBackend::from_config(acc, secrets) {
-                            let _ = b.set_read_remote(&src_remote, &msg.remote_uid, true);
-                        }
-                    }
-                    ProtocolKind::Exchange365 => {
-                        if let Ok(b) = GraphBackend::from_config(acc, secrets) {
-                            let _ = b.set_read_remote(&msg.remote_uid, true);
-                        }
-                    }
-                    ProtocolKind::ExchangeOnPrem => {}
-                }
+            let res = match backend(&mut backends, accounts, secrets, &msg.account_id) {
+                Remote::Imap(b) => b.set_read_remote(&src_remote, &msg.remote_uid, true),
+                Remote::Graph(b) => b.set_read_remote(&msg.remote_uid, true),
+                Remote::None => Ok(()),
+            };
+            if let Err(err) = res {
+                warn!(message = %msg.id, error = %err, "rule could not mark read on the server");
             }
         }
         if rule.flag && !msg.flagged {
             let _ = store.set_flagged(&msg.id, true);
-            if let Some(acc) = acc {
-                match acc.protocol {
-                    ProtocolKind::Imap => {
-                        if let Ok(b) = ImapBackend::from_config(acc, secrets) {
-                            let _ = b.set_flagged_remote(&src_remote, &msg.remote_uid, true);
-                        }
-                    }
-                    ProtocolKind::Exchange365 => {
-                        if let Ok(b) = GraphBackend::from_config(acc, secrets) {
-                            let _ = b.set_flagged_remote(&msg.remote_uid, true);
-                        }
-                    }
-                    ProtocolKind::ExchangeOnPrem => {}
-                }
+            let res = match backend(&mut backends, accounts, secrets, &msg.account_id) {
+                Remote::Imap(b) => b.set_flagged_remote(&src_remote, &msg.remote_uid, true),
+                Remote::Graph(b) => b.set_flagged_remote(&msg.remote_uid, true),
+                Remote::None => Ok(()),
+            };
+            if let Err(err) = res {
+                warn!(message = %msg.id, error = %err, "rule could not flag on the server");
             }
         }
-        if let Some(ref target) = rule.move_to_folder {
-            let target_low = target.trim().to_lowercase();
-            let dest = folders.iter().find(|f| {
-                f.account_id == msg.account_id
-                    && (f.role.as_db_str() == target_low
-                        || f.name.to_lowercase() == target_low
-                        || f.display_name().to_lowercase() == target_low)
+        let Some(target) = rule.move_to_folder.as_deref() else {
+            continue;
+        };
+        let target_low = target.trim().to_lowercase();
+        let Some(dest) = folders.iter().find(|f| {
+            f.account_id == msg.account_id
+                && (f.role.as_db_str() == target_low
+                    || f.name.to_lowercase() == target_low
+                    || f.display_name().to_lowercase() == target_low)
+        }) else {
+            warn!(rule = %rule.name, folder = %target, "rule target folder not found");
+            continue;
+        };
+        if dest.id == msg.folder_id || store.move_message_to_folder(&msg.id, &dest.id).is_err() {
+            continue;
+        }
+        if matches!(
+            msg.account_protocol,
+            ProtocolKind::Imap | ProtocolKind::Exchange365
+        ) {
+            let _ = store.mark_remote_pending(&msg.id);
+            moves.push(PendingMove {
+                account_id: msg.account_id.clone(),
+                message_id: msg.id.clone(),
+                from_folder_id: msg.folder_id.clone(),
+                from_remote: src_remote,
+                to_folder_id: dest.id.clone(),
+                to_remote: dest.remote_name.clone(),
+                remote_uid: msg.remote_uid.clone(),
             });
-            if let Some(dest) = dest {
-                if dest.id != msg.folder_id {
-                    let _ = store.move_message_to_folder(&msg.id, &dest.id);
-                    if let Some(acc) = acc {
-                        match acc.protocol {
-                            ProtocolKind::Imap => {
-                                if let Ok(b) = ImapBackend::from_config(acc, secrets) {
-                                    let _ = b.move_remote(
-                                        &src_remote,
-                                        &dest.remote_name,
-                                        &msg.remote_uid,
-                                    );
-                                }
-                            }
-                            ProtocolKind::Exchange365 => {
-                                if let Ok(b) = GraphBackend::from_config(acc, secrets) {
-                                    let _ = b.move_message(
-                                        store,
-                                        attachments_dir,
-                                        &msg.id,
-                                        &msg.remote_uid,
-                                        dest,
-                                    );
-                                }
-                            }
-                            ProtocolKind::ExchangeOnPrem => {}
-                        }
-                    }
-                }
-            }
         }
+    }
+    if !moves.is_empty() {
+        let _ = self_cmd_tx.send(WorkerCmd::MoveMessages(moves));
     }
 }
 

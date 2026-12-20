@@ -336,7 +336,8 @@ pub struct AppConfig {
     /// Group messages belonging to the same conversation into one row in the mail list.
     #[serde(default)]
     pub group_threads: bool,
-    /// Local automatic filter rules applied to newly synced inbox messages.
+    /// Local automatic filter rules, applied once to each mail that arrives unread in an
+    /// inbox. Per mail, the first enabled rule that matches applies; later ones are skipped.
     #[serde(default)]
     pub rules: Vec<MailRule>,
     /// Accounts whose events the calendar hides.
