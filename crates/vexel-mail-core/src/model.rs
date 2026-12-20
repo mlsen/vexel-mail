@@ -774,6 +774,49 @@ pub struct OutboxItem {
     pub attempts: u32,
     pub last_error: String,
     pub next_attempt_at: DateTime<Utc>,
+    pub kind: OutboxKind,
+}
+
+/// Why a mail sits in the outbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxKind {
+    /// Could not be sent (offline); retried automatically.
+    Retry,
+    /// Waits for its send time (scheduled send, or the undo-send window).
+    Scheduled,
+    /// Rejected by the server; waits for the user to edit or delete it.
+    Held,
+}
+
+impl OutboxKind {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            OutboxKind::Retry => "retry",
+            OutboxKind::Scheduled => "scheduled",
+            OutboxKind::Held => "held",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "scheduled" => OutboxKind::Scheduled,
+            "held" => OutboxKind::Held,
+            _ => OutboxKind::Retry,
+        }
+    }
+}
+
+impl OutboxItem {
+    /// Whether a flush at `now` should send it: due and not waiting for the user. `force`
+    /// ("send now") also retries offline failures early, but never sends a scheduled mail
+    /// before its time.
+    pub fn should_send(&self, now: DateTime<Utc>, force: bool) -> bool {
+        match self.kind {
+            OutboxKind::Held => false,
+            OutboxKind::Scheduled => self.next_attempt_at <= now,
+            OutboxKind::Retry => force || self.next_attempt_at <= now,
+        }
+    }
 }
 
 /// Wait before the next automatic send attempt: 1, 2, 5, 10, then 30 minutes.

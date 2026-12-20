@@ -362,6 +362,7 @@ pub enum UiHit {
     OpenConversationMessage(String),
     OutboxClose,
     OutboxSendNow,
+    OutboxSendItem(String),
     OutboxEdit(String),
     OutboxDelete(String),
     ReaderFindBox,

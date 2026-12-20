@@ -30,9 +30,9 @@ use smithay_client_toolkit::{
     },
     shm::{slot::SlotPool, Shm},
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use vexel_mail_core::i18n::t;
+use vexel_mail_core::i18n::{t, tf};
 use vexel_mail_core::store::DEFAULT_LIST_LIMIT;
 use vexel_mail_core::{
     parse_mailto_uri, seed_demo_data_if_empty, AppConfig, FolderSelection, ListFilter, MailStore,
@@ -466,10 +466,33 @@ fn run_background_daemon() -> i32 {
 
     loop {
         for ev in worker.poll_events() {
-            if let crate::worker::WorkerEvent::SyncFinished { fetched, summary } = ev {
-                if fetched > 0 && cfg.notify_new_mail {
-                    send_clickable_mail_notification(&summary);
+            use crate::worker::WorkerEvent;
+            match ev {
+                WorkerEvent::SyncFinished { fetched, summary } => {
+                    if fetched > 0 && cfg.notify_new_mail {
+                        send_clickable_mail_notification(&summary);
+                    }
                 }
+                WorkerEvent::OutboxHeld { subject, error } => {
+                    warn!(%subject, %error, "outbox mail rejected, kept in the outbox");
+                    send_clickable_mail_notification(&tf(
+                        "mail.worker.outbox.rejected",
+                        &[("subject", &subject), ("error", &error)],
+                    ));
+                }
+                // No compose window to hand a failed draft back to: keep it in the outbox.
+                WorkerEvent::SendFailed { draft, error, .. } => {
+                    warn!(%error, "send failed in the daemon, keeping the mail in the outbox");
+                    let id = format!("outbox-{}", uuid::Uuid::new_v4());
+                    let kept = crate::worker::stash_outbox_attachments(&id, &draft)
+                        .and_then(|queued| store.outbox_add(&id, &queued, &error))
+                        .and_then(|()| store.outbox_hold(&id, &error));
+                    if let Err(err) = kept {
+                        error!(error = %err, subject = %draft.subject, "could not keep failed mail");
+                    }
+                }
+                WorkerEvent::Error(msg) => warn!(%msg, "daemon worker error"),
+                _ => {}
             }
         }
         let now_utc = chrono::Utc::now();

@@ -72,13 +72,18 @@ pub(super) struct UndoBatch {
     pub(super) moves: Vec<(String, String)>,
     pub(super) label: String,
     pub(super) deadline: Instant,
+    pub(super) started: Instant,
 }
 
-/// Outgoing mail held briefly before transmission so the user can click Undo.
+/// Outgoing mail held briefly before transmission so the user can click Undo. It already sits
+/// in the outbox (as scheduled for the end of the window), so a crash in the window does not
+/// lose it: the next start, or the daemon, sends it.
 pub(super) struct PendingSend {
+    pub(super) outbox_id: String,
     pub(super) draft: OutgoingDraft,
     pub(super) label: String,
     pub(super) deadline: Instant,
+    pub(super) started: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +170,9 @@ pub(crate) struct MailApp {
     pub(crate) group_threads: bool,
     pub(crate) thread_counts: HashMap<String, usize>,
     /// Drafts whose sending failed, waiting to be reopened in compose.
-    pub(crate) failed_drafts: std::collections::VecDeque<Box<OutgoingDraft>>,
+    /// Drafts to reopen in compose, with the send time of a scheduled one.
+    pub(crate) failed_drafts:
+        std::collections::VecDeque<(Box<OutgoingDraft>, Option<chrono::DateTime<Utc>>)>,
     /// Last crash-protection snapshot of the open compose window (time, content hash).
     pub(crate) compose_autosave: Option<(Instant, u64)>,
     /// Horizontal caret position kept across consecutive Up/Down presses in the compose body.
@@ -324,7 +331,7 @@ impl MailApp {
         self.account_unread = self.store.account_unread_counts().unwrap_or_default();
         self.folders = self.store.list_folders().unwrap_or_default();
         self.counts = self.store.counts().unwrap_or_default();
-        self.outbox = self.store.outbox_list().unwrap_or_default();
+        self.outbox = self.visible_outbox();
         // A sync may have brought new replies: look the conversation up again.
         self.store_revision += 1;
         if self.outbox.is_empty() {
@@ -517,11 +524,15 @@ impl MailApp {
                     self.reload_from_store();
                     self.set_status(msg);
                 }
-                WorkerEvent::SendFailed { draft, error } => {
+                WorkerEvent::SendFailed {
+                    draft,
+                    error,
+                    send_at,
+                } => {
                     self.syncing = false;
                     // Reopened by `restore_failed_draft` as soon as compose is free (the user
                     // may already be writing another mail, which must not be clobbered).
-                    self.failed_drafts.push_back(draft);
+                    self.failed_drafts.push_back((draft, send_at));
                     self.set_status(tf(
                         "mail.app.compose.send_failed_reopen",
                         &[("error", &error)],
@@ -530,6 +541,14 @@ impl MailApp {
                 WorkerEvent::Info(msg) => {
                     self.syncing = false;
                     self.set_status(msg);
+                }
+                WorkerEvent::OutboxHeld { subject, error } => {
+                    self.syncing = false;
+                    self.reload_from_store();
+                    self.set_status(tf(
+                        "mail.worker.outbox.rejected",
+                        &[("subject", &subject), ("error", &error)],
+                    ));
                 }
                 WorkerEvent::M365AuthPrompt { url, code } => {
                     if let Some(ref c) = code {
@@ -857,6 +876,15 @@ impl MailApp {
         }
     }
 
+    /// The outbox as the user sees it: without the mail currently in its undo window, which
+    /// the toast already shows.
+    pub(crate) fn visible_outbox(&self) -> Vec<OutboxItem> {
+        let pending = self.pending_send.as_ref().map(|p| p.outbox_id.as_str());
+        let mut items = self.store.outbox_list().unwrap_or_default();
+        items.retain(|i| Some(i.id.as_str()) != pending);
+        items
+    }
+
     /// Remembers the dragged sidebar/list widths.
     pub(crate) fn save_pane_widths(&mut self) {
         let (sidebar, list) = (self.sidebar_width, self.list_width);
@@ -985,11 +1013,13 @@ impl MailApp {
                 selected_id: self.selected_id.as_deref(),
                 selected_message: self.selected_message.as_ref(),
                 multi_selected: &self.multi_selected,
-                undo_label: self
-                    .pending_send
-                    .as_ref()
-                    .map(|p| p.label.as_str())
-                    .or_else(|| self.undo.as_ref().map(|u| u.label.as_str())),
+                // The most recent of a pending send and a staged move (see
+                // `undo_targets_send`, which this mirrors field by field).
+                undo_label: match (&self.pending_send, &self.undo) {
+                    (Some(p), Some(u)) if p.started < u.started => Some(u.label.as_str()),
+                    (Some(p), _) => Some(p.label.as_str()),
+                    (None, u) => u.as_ref().map(|u| u.label.as_str()),
+                },
                 outbox: &self.outbox,
                 outbox_open: self.outbox_open,
                 spell: self

@@ -22,7 +22,10 @@ use crate::spell;
 use crate::ui::{AccountModalTab, FocusTarget, UiHit};
 use crate::views::{AppMode, CalendarViewMode};
 use crate::wizard::{default_label, finished_config, host_port, WizardStep};
-use crate::worker::{spawn_detached, PendingMove, WorkerCmd};
+use crate::worker::{
+    remove_outbox_files, spawn_detached, stash_outbox_attachments, PendingMove, WorkerCmd,
+    OUTBOX_CLAIM_LEASE,
+};
 
 use super::{
     datetime_field_text, local_to_utc, parse_local_date, parse_local_datetime, reminder_text,
@@ -355,7 +358,7 @@ impl MailApp {
         if self.compose.open {
             return;
         }
-        let Some(draft) = self.failed_drafts.pop_front() else {
+        let Some((draft, send_at)) = self.failed_drafts.pop_front() else {
             return;
         };
         let account = self
@@ -364,6 +367,13 @@ impl MailApp {
             .find(|a| a.id == draft.account_id)
             .cloned();
         self.compose.restore_draft(&draft, account.as_ref());
+        // A scheduled mail taken back for editing keeps its send time.
+        if let Some(at) = send_at.filter(|at| *at > Utc::now()) {
+            self.compose.schedule_open = true;
+            self.compose
+                .schedule_input
+                .set_text(datetime_field_text(at.with_timezone(&Local).naive_local()));
+        }
         self.focus = FocusTarget::ComposeBody;
         self.dirty = true;
     }
@@ -582,8 +592,15 @@ impl MailApp {
                 return;
             }
             let id = format!("sched-{}", uuid::Uuid::new_v4());
-            if let Err(err) = self.store.outbox_schedule(&id, &draft, send_at) {
-                self.set_status(format!("Fehler: {err}"));
+            // Attachments are copied: the originals may be gone by the send time.
+            let saved = stash_outbox_attachments(&id, &draft)
+                .and_then(|queued| self.store.outbox_schedule(&id, &queued, send_at));
+            if let Err(err) = saved {
+                remove_outbox_files(&id);
+                self.set_status(tf(
+                    "mail.app.status.schedule_failed",
+                    &[("err", &err.to_string())],
+                ));
                 return;
             }
             self.close_compose();
@@ -601,27 +618,56 @@ impl MailApp {
     pub(super) fn enqueue_or_send_draft(&mut self, draft: OutgoingDraft, label: String) {
         self.commit_pending_send();
         if self.undo_send_secs > 0 {
-            self.pending_send = Some(PendingSend {
-                draft,
-                label,
-                deadline: Instant::now() + std::time::Duration::from_secs(self.undo_send_secs),
-            });
-            self.dirty = true;
-        } else {
-            self.syncing = true;
-            self.set_status(t("mail.app.compose.sending"));
-            self.worker.send(WorkerCmd::SendDraft(draft));
+            let window = std::time::Duration::from_secs(self.undo_send_secs);
+            let outbox_id = format!("undo-{}", uuid::Uuid::new_v4());
+            let due = Utc::now() + chrono::Duration::from_std(window).unwrap_or_default();
+            // Parked in the outbox for the window: survives a crash, and the GUI's claim
+            // keeps a running daemon from sending it while it can still be undone.
+            let parked = self.store.outbox_schedule(&outbox_id, &draft, due).is_ok()
+                && self
+                    .store
+                    .outbox_claim(&outbox_id, OUTBOX_CLAIM_LEASE)
+                    .unwrap_or(false);
+            if parked {
+                let now = Instant::now();
+                self.pending_send = Some(PendingSend {
+                    outbox_id,
+                    draft,
+                    label,
+                    deadline: now + window,
+                    started: now,
+                });
+                self.dirty = true;
+                return;
+            }
+            let _ = self.store.outbox_remove(&outbox_id);
         }
+        self.syncing = true;
+        self.set_status(t("mail.app.compose.sending"));
+        self.worker.send(WorkerCmd::SendDraft(draft));
     }
 
     pub(crate) fn commit_pending_send(&mut self) -> bool {
         let Some(ps) = self.pending_send.take() else {
             return false;
         };
+        // Out of the outbox again: the worker sends it right away (and reopens compose if the
+        // server rejects it).
+        let _ = self.store.outbox_remove(&ps.outbox_id);
         self.syncing = true;
         self.set_status(t("mail.app.compose.sending"));
         self.worker.send(WorkerCmd::SendDraft(ps.draft));
         true
+    }
+
+    /// Whether Undo / Ctrl+Z means the pending send rather than the last move: whichever
+    /// happened last.
+    pub(crate) fn undo_targets_send(&self) -> bool {
+        match (&self.pending_send, &self.undo) {
+            (Some(ps), Some(batch)) => ps.started >= batch.started,
+            (Some(_), None) => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn tick_pending_send(&mut self) {
@@ -1922,6 +1968,7 @@ impl MailApp {
             moves,
             label,
             deadline: Instant::now() + UNDO_WINDOW,
+            started: Instant::now(),
         });
         self.reload_from_store();
         self.dirty = true;
@@ -1969,7 +2016,11 @@ impl MailApp {
     }
 
     pub(super) fn undo_last(&mut self) {
+        if !self.undo_targets_send() {
+            return self.undo_last_move();
+        }
         if let Some(ps) = self.pending_send.take() {
+            let _ = self.store.outbox_remove(&ps.outbox_id);
             let acc = self
                 .accounts
                 .iter()
@@ -1978,8 +2029,10 @@ impl MailApp {
             self.compose.restore_draft(&ps.draft, acc.as_ref());
             self.focus = FocusTarget::ComposeBody;
             self.set_status(t("mail.app.status.send_cancelled"));
-            return;
         }
+    }
+
+    fn undo_last_move(&mut self) {
         let Some(batch) = self.undo.take() else {
             self.set_status(t("mail.app.status.undo_nothing"));
             return;
@@ -2294,7 +2347,7 @@ impl MailApp {
             }
             UiHit::AutoReplySave => self.save_auto_reply(),
             UiHit::OpenOutbox => {
-                self.outbox = self.store.outbox_list().unwrap_or_default();
+                self.outbox = self.visible_outbox();
                 self.outbox_open = true;
                 self.dirty = true;
             }
@@ -2308,6 +2361,10 @@ impl MailApp {
                     report: true,
                 });
                 self.next_outbox_flush = Instant::now() + OUTBOX_RETRY_INTERVAL;
+                self.set_status(t("mail.app.status.outbox_sending"));
+            }
+            UiHit::OutboxSendItem(id) => {
+                self.worker.send(WorkerCmd::OutboxSendItem { id });
                 self.set_status(t("mail.app.status.outbox_sending"));
             }
             UiHit::OutboxEdit(id) => {

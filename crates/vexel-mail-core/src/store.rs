@@ -10,7 +10,7 @@ use crate::error::{CoreError, Result};
 use crate::model::{
     Account, Attachment, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder,
     FolderRole, FolderSelection, ListFilter, MailboxCounts, MeetingInvite, Message, OutboxItem,
-    OutgoingDraft, ProtocolKind,
+    OutboxKind, OutgoingDraft, ProtocolKind,
 };
 
 /// Rows the mail list shows before "Ältere laden" is used.
@@ -204,6 +204,25 @@ impl MailStore {
             )",
             [],
         )?;
+        // Older databases told scheduled mails apart by `attempts = 0`; `kind` says it.
+        if self
+            .conn
+            .execute(
+                "ALTER TABLE outbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'retry'",
+                [],
+            )
+            .is_ok()
+        {
+            self.conn.execute(
+                "UPDATE outbox SET kind = 'scheduled' WHERE attempts = 0 AND last_error = ''",
+                [],
+            )?;
+        }
+        // A process sending a mail claims it until then, so the GUI and the daemon never
+        // send the same mail twice.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE outbox ADD COLUMN claimed_until TEXT", []);
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS reminders_fired (
                 event_id TEXT NOT NULL,
@@ -1554,8 +1573,9 @@ impl MailStore {
         let now = Utc::now();
         self.conn.execute(
             "INSERT OR REPLACE INTO outbox
-                (id, account_id, draft_json, created_at, attempts, last_error, next_attempt_at)
-             VALUES (?1, ?2, ?3, ?4, 0, '', ?5)",
+                (id, account_id, draft_json, created_at, attempts, last_error, next_attempt_at,
+                 kind, claimed_until)
+             VALUES (?1, ?2, ?3, ?4, 0, '', ?5, 'scheduled', NULL)",
             params![
                 id,
                 draft.account_id,
@@ -1572,8 +1592,9 @@ impl MailStore {
         let now = Utc::now();
         self.conn.execute(
             "INSERT OR REPLACE INTO outbox
-                (id, account_id, draft_json, created_at, attempts, last_error, next_attempt_at)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+                (id, account_id, draft_json, created_at, attempts, last_error, next_attempt_at,
+                 kind, claimed_until)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, 'retry', NULL)",
             params![
                 id,
                 draft.account_id,
@@ -1588,7 +1609,7 @@ impl MailStore {
 
     pub fn outbox_list(&self) -> Result<Vec<OutboxItem>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, draft_json, created_at, attempts, last_error, next_attempt_at
+            "SELECT id, draft_json, created_at, attempts, last_error, next_attempt_at, kind
              FROM outbox ORDER BY created_at ASC",
         )?;
         let parse = |s: String| {
@@ -1604,11 +1625,12 @@ impl MailStore {
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, json, created, attempts, last_error, next) = row?;
+            let (id, json, created, attempts, last_error, next, kind) = row?;
             let Ok(draft) = serde_json::from_str::<OutgoingDraft>(&json) else {
                 continue;
             };
@@ -1619,6 +1641,7 @@ impl MailStore {
                 attempts: attempts.max(0) as u32,
                 last_error,
                 next_attempt_at: parse(next),
+                kind: OutboxKind::from_db_str(&kind),
             });
         }
         Ok(out)
@@ -1645,8 +1668,54 @@ impl MailStore {
             + 1;
         let next = Utc::now() + crate::model::outbox_backoff(attempts.max(0) as u32);
         self.conn.execute(
-            "UPDATE outbox SET attempts = ?1, last_error = ?2, next_attempt_at = ?3 WHERE id = ?4",
+            "UPDATE outbox SET attempts = ?1, last_error = ?2, next_attempt_at = ?3,
+                kind = 'retry', claimed_until = NULL
+             WHERE id = ?4",
             params![attempts, error, next.to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Claims a mail for sending, editing or deleting. `false` if another process holds a
+    /// claim that has not expired yet (or the mail is gone). The claim lapses after `lease`,
+    /// so a process that died mid-send does not block the mail forever.
+    pub fn outbox_claim(&self, id: &str, lease: chrono::Duration) -> Result<bool> {
+        let now = Utc::now();
+        let n = self.conn.execute(
+            "UPDATE outbox SET claimed_until = ?1
+             WHERE id = ?2 AND (claimed_until IS NULL OR claimed_until < ?3)",
+            params![(now + lease).to_rfc3339(), id, now.to_rfc3339()],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Gives up a claim without changing anything else.
+    pub fn outbox_release(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET claimed_until = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps a mail the server rejected until the user edits or deletes it.
+    pub fn outbox_hold(&self, id: &str, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET kind = 'held', last_error = ?1, attempts = attempts + 1,
+                claimed_until = NULL
+             WHERE id = ?2",
+            params![error, id],
+        )?;
+        Ok(())
+    }
+
+    /// Makes a scheduled or waiting mail due right away.
+    pub fn outbox_due_now(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET next_attempt_at = ?1, kind = CASE kind WHEN 'held' THEN 'retry'
+                ELSE kind END
+             WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), id],
         )?;
         Ok(())
     }
@@ -2356,6 +2425,113 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_mails_wait_for_their_time_even_when_forced() {
+        let store = MailStore::open_in_memory().unwrap();
+        let draft = OutgoingDraft {
+            account_id: "acc".into(),
+            to: vec!["a@b.de".into()],
+            subject: "Später".into(),
+            ..Default::default()
+        };
+        let now = Utc::now();
+        store
+            .outbox_schedule("sched", &draft, now + chrono::Duration::days(7))
+            .unwrap();
+        store.outbox_add("retry", &draft, "offline").unwrap();
+        let items = store.outbox_list().unwrap();
+        let get = |id: &str| items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(get("sched").kind, OutboxKind::Scheduled);
+        assert_eq!(get("retry").kind, OutboxKind::Retry);
+        // "Send now" retries the offline mail early, but not next week's.
+        assert!(get("retry").should_send(now, true));
+        assert!(!get("retry").should_send(now, false));
+        assert!(!get("sched").should_send(now, true));
+        assert!(get("sched").should_send(now + chrono::Duration::days(8), false));
+
+        // A rejection keeps it, out of the automatic runs; "send" on it makes it due again.
+        store.outbox_hold("sched", "550 mailbox unknown").unwrap();
+        let held = store
+            .outbox_list()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == "sched")
+            .unwrap();
+        assert_eq!(held.kind, OutboxKind::Held);
+        assert_eq!(held.last_error, "550 mailbox unknown");
+        assert!(!held.should_send(now + chrono::Duration::days(8), true));
+        store.outbox_due_now("sched").unwrap();
+        let again = store
+            .outbox_list()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == "sched")
+            .unwrap();
+        assert!(again.should_send(Utc::now(), false));
+    }
+
+    #[test]
+    fn an_outbox_claim_is_exclusive_until_released_or_expired() {
+        let store = MailStore::open_in_memory().unwrap();
+        let draft = OutgoingDraft {
+            account_id: "acc".into(),
+            to: vec!["a@b.de".into()],
+            ..Default::default()
+        };
+        store.outbox_add("o1", &draft, "offline").unwrap();
+        let lease = chrono::Duration::minutes(10);
+        assert!(store.outbox_claim("o1", lease).unwrap());
+        assert!(
+            !store.outbox_claim("o1", lease).unwrap(),
+            "second sender must back off"
+        );
+        store.outbox_release("o1").unwrap();
+        assert!(store.outbox_claim("o1", lease).unwrap());
+        // A failed attempt frees it for the next run.
+        store.outbox_failed_again("o1", "offline").unwrap();
+        assert!(store
+            .outbox_claim("o1", chrono::Duration::seconds(-1))
+            .unwrap());
+        // An expired claim (its holder died) can be taken over.
+        assert!(store.outbox_claim("o1", lease).unwrap());
+        assert!(!store.outbox_claim("missing", lease).unwrap());
+    }
+
+    #[test]
+    fn old_outbox_rows_are_migrated_to_kinds() {
+        let path = std::env::temp_dir().join(format!("vexel-outbox-{}.db", uuid::Uuid::new_v4()));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE outbox (
+                    id TEXT PRIMARY KEY, account_id TEXT NOT NULL, draft_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '', next_attempt_at TEXT NOT NULL);",
+            )
+            .unwrap();
+            let json = serde_json::to_string(&OutgoingDraft {
+                account_id: "a".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            for (id, attempts, err) in [("s", 0, ""), ("r", 2, "offline")] {
+                conn.execute(
+                    "INSERT INTO outbox VALUES (?1, 'a', ?2, '2026-01-01T00:00:00Z', ?3, ?4,
+                        '2030-01-01T00:00:00Z')",
+                    params![id, json, attempts, err],
+                )
+                .unwrap();
+            }
+        }
+        let store = MailStore::open(&path).unwrap();
+        let items = store.outbox_list().unwrap();
+        let kind = |id: &str| items.iter().find(|i| i.id == id).map(|i| i.kind);
+        assert_eq!(kind("s"), Some(OutboxKind::Scheduled));
+        assert_eq!(kind("r"), Some(OutboxKind::Retry));
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn folders_can_be_renamed_and_deleted() {
         let store = MailStore::open_in_memory().unwrap();
         seed_demo_data_if_empty(&store).unwrap();
@@ -2612,8 +2788,7 @@ mod tests {
         store.outbox_schedule("sched-1", &draft, future).unwrap();
         let items = store.outbox_list().unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].attempts, 0);
-        assert!(items[0].last_error.is_empty());
+        assert_eq!(items[0].kind, OutboxKind::Scheduled);
 
         // Local MailRule matching
         let rule = crate::config::MailRule {

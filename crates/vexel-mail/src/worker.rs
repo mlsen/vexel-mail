@@ -15,7 +15,7 @@ use vexel_mail_core::{
     poll_device_code, save_token_bundle, start_device_code, AccountConfig, AppConfig,
     AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, CredentialStore, DavClient,
     EventResponseStatus, Folder, FolderRole, GraphBackend, ImapBackend, MailStore, NewEventDraft,
-    OAuthTokenBundle, OutgoingDraft, ProtocolKind, SecretStorageKind,
+    OAuthTokenBundle, OutboxItem, OutboxKind, OutgoingDraft, ProtocolKind, SecretStorageKind,
 };
 
 use crate::waker::Waker;
@@ -42,11 +42,16 @@ pub enum WorkerCmd {
     SendDraft(OutgoingDraft),
     /// Store an unfinished mail in the account's Drafts folder (server, else local cache).
     SaveDraft(OutgoingDraft),
-    /// Retry the outbox: due mails only, or all of them (`force`: "Jetzt senden", back online).
+    /// Send what is due in the outbox. `force` ("Jetzt senden", back online) also retries
+    /// offline failures early; scheduled mails still wait for their time.
     FlushOutbox {
         force: bool,
         /// Report a still-failing connection (only when the user asked to send now).
         report: bool,
+    },
+    /// Send one outbox mail now, scheduled or held ones included.
+    OutboxSendItem {
+        id: String,
     },
     /// Remove a mail from the outbox and hand it back for editing (as `SendFailed`).
     OutboxTake {
@@ -158,6 +163,13 @@ pub enum WorkerEvent {
     /// Sending failed: the draft comes back so the UI can reopen it instead of losing it.
     SendFailed {
         draft: Box<OutgoingDraft>,
+        error: String,
+        /// For a scheduled mail taken back for editing: when it was due.
+        send_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// The server rejected an outbox mail; it stays there until edited or deleted.
+    OutboxHeld {
+        subject: String,
         error: String,
     },
     Info(String),
@@ -807,86 +819,78 @@ fn run_worker_loop(
                                     "mail.worker.outbox.queue_failed",
                                     &[("error", &error), ("err", &err.to_string())],
                                 ),
+                                send_at: None,
                             }),
                         }
                     }
                     Err(error) => emit(WorkerEvent::SendFailed {
                         draft: Box::new(draft),
                         error,
+                        send_at: None,
                     }),
                 }
             }
 
             WorkerCmd::FlushOutbox { force, report } => {
-                let now = chrono::Utc::now();
-                let items = store.outbox_list().unwrap_or_default();
-                let mut sent = 0usize;
-                for item in items
-                    .into_iter()
-                    .filter(|i| i.next_attempt_at <= now || (force && (i.attempts > 0 || report)))
-                {
-                    match send_draft_now(
-                        &store,
-                        &mut accounts,
-                        &secrets,
-                        watchers,
-                        self_cmd_tx,
-                        &emit,
-                        &item.draft,
-                    ) {
-                        Ok(_) => {
-                            let _ = store.outbox_remove(&item.id);
-                            remove_outbox_files(&item.id);
-                            sent += 1;
-                        }
-                        Err(error) if is_transient_send_error(&error) => {
-                            let _ = store.outbox_failed_again(&item.id, &error);
-                            if report {
-                                emit(WorkerEvent::Error(tf(
-                                    "mail.worker.outbox.still_offline",
-                                    &[("error", &error)],
-                                )));
-                            }
-                            // Offline: the remaining mails would fail the same way.
-                            break;
-                        }
-                        Err(error) => {
-                            // Rejected for good (address, size, auth): back to compose.
-                            let _ = store.outbox_remove(&item.id);
-                            emit(WorkerEvent::SendFailed {
-                                draft: Box::new(item.draft),
-                                error: tf("mail.worker.outbox.rejected", &[("error", &error)]),
-                            });
-                        }
-                    }
-                }
-                if sent > 0 {
-                    emit(WorkerEvent::MailSent(tn("mail.worker.outbox.sent", sent)));
-                }
-                emit(WorkerEvent::StoreChanged);
+                flush_outbox(
+                    &store,
+                    &mut accounts,
+                    &secrets,
+                    watchers,
+                    self_cmd_tx,
+                    &emit,
+                    |item, now| item.should_send(now, force),
+                    report,
+                );
+            }
+
+            WorkerCmd::OutboxSendItem { id } => {
+                let _ = store.outbox_due_now(&id);
+                flush_outbox(
+                    &store,
+                    &mut accounts,
+                    &secrets,
+                    watchers,
+                    self_cmd_tx,
+                    &emit,
+                    |item, _| item.id == id,
+                    true,
+                );
             }
 
             WorkerCmd::OutboxTake { id } => {
-                // Back into compose for editing; leaves the queue.
-                if let Some(item) = store
+                // Back into compose for editing; leaves the queue. Not while another process
+                // is sending it.
+                let item = store
                     .outbox_list()
                     .unwrap_or_default()
                     .into_iter()
-                    .find(|i| i.id == id)
-                {
-                    let _ = store.outbox_remove(&id);
-                    emit(WorkerEvent::SendFailed {
-                        draft: Box::new(item.draft),
-                        error: t("mail.worker.outbox.taken"),
-                    });
+                    .find(|i| i.id == id);
+                match item {
+                    Some(item) if store.outbox_claim(&id, OUTBOX_CLAIM_LEASE).unwrap_or(false) => {
+                        let _ = store.outbox_remove(&id);
+                        let send_at =
+                            (item.kind == OutboxKind::Scheduled).then_some(item.next_attempt_at);
+                        emit(WorkerEvent::SendFailed {
+                            draft: Box::new(item.draft),
+                            error: t("mail.worker.outbox.taken"),
+                            send_at,
+                        });
+                    }
+                    Some(_) => emit(WorkerEvent::Info(t("mail.worker.outbox.busy"))),
+                    None => {}
                 }
                 emit(WorkerEvent::StoreChanged);
             }
 
             WorkerCmd::OutboxDelete { id } => {
-                let _ = store.outbox_remove(&id);
-                remove_outbox_files(&id);
-                emit(WorkerEvent::Info(t("mail.worker.outbox.deleted")));
+                if store.outbox_claim(&id, OUTBOX_CLAIM_LEASE).unwrap_or(false) {
+                    let _ = store.outbox_remove(&id);
+                    remove_outbox_files(&id);
+                    emit(WorkerEvent::Info(t("mail.worker.outbox.deleted")));
+                } else {
+                    emit(WorkerEvent::Info(t("mail.worker.outbox.busy")));
+                }
                 emit(WorkerEvent::StoreChanged);
             }
 
@@ -2062,40 +2066,122 @@ fn outbox_dir(id: &str) -> PathBuf {
 
 /// Puts a mail into the outbox. Attachments are copied next to it: the originals may be moved
 /// or deleted before the connection comes back.
+/// How long a process may take to send a claimed outbox mail before another one may retry
+/// it (covers a process that died mid-send).
+pub(crate) const OUTBOX_CLAIM_LEASE: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Sends the outbox mails `pick` selects, each under a claim, so a second process (GUI and
+/// daemon) never sends the same mail. Offline stops the run; a rejection keeps the mail as
+/// held instead of dropping it.
+#[allow(clippy::too_many_arguments)]
+fn flush_outbox(
+    store: &MailStore,
+    accounts: &mut Vec<AccountConfig>,
+    secrets: &CredentialStore,
+    watchers: &mut Watchers,
+    self_cmd_tx: &Sender<WorkerCmd>,
+    emit: &dyn Fn(WorkerEvent),
+    pick: impl Fn(&OutboxItem, chrono::DateTime<chrono::Utc>) -> bool,
+    report: bool,
+) {
+    let now = chrono::Utc::now();
+    let items = store.outbox_list().unwrap_or_default();
+    let mut sent = 0usize;
+    for item in items.into_iter().filter(|i| pick(i, now)) {
+        if !store
+            .outbox_claim(&item.id, OUTBOX_CLAIM_LEASE)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        match send_draft_now(
+            store,
+            accounts,
+            secrets,
+            watchers,
+            self_cmd_tx,
+            emit,
+            &item.draft,
+        ) {
+            Ok(_) => {
+                let _ = store.outbox_remove(&item.id);
+                remove_outbox_files(&item.id);
+                sent += 1;
+            }
+            Err(error) if is_transient_send_error(&error) => {
+                let _ = store.outbox_failed_again(&item.id, &error);
+                if report {
+                    emit(WorkerEvent::Error(tf(
+                        "mail.worker.outbox.still_offline",
+                        &[("error", &error)],
+                    )));
+                }
+                // Offline: the remaining mails would fail the same way.
+                break;
+            }
+            Err(error) => {
+                // Rejected for good (address, size, auth). Kept, not handed back: this may be
+                // the daemon, or hours after the user wrote it.
+                let _ = store.outbox_hold(&item.id, &error);
+                emit(WorkerEvent::OutboxHeld {
+                    subject: item.draft.subject.clone(),
+                    error,
+                });
+            }
+        }
+    }
+    if sent > 0 {
+        emit(WorkerEvent::MailSent(tn("mail.worker.outbox.sent", sent)));
+    }
+    emit(WorkerEvent::StoreChanged);
+}
+
 fn queue_in_outbox(
     store: &MailStore,
     draft: &OutgoingDraft,
     error: &str,
 ) -> vexel_mail_core::Result<()> {
     let id = format!("outbox-{}", uuid::Uuid::new_v4());
-    let mut queued = draft.clone();
-    if !draft.attachments.is_empty() {
-        let dir = outbox_dir(&id);
-        std::fs::create_dir_all(&dir)?;
-        queued.attachments = Vec::with_capacity(draft.attachments.len());
-        for (i, src) in draft.attachments.iter().enumerate() {
-            let name = Path::new(src)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| {
-                    tf(
-                        "mail.worker.outbox.attachment_fallback",
-                        &[("n", &i.to_string())],
-                    )
-                });
-            // Own sub-directory per attachment: two files of the same name both survive.
-            let target = dir.join(i.to_string()).join(name);
-            std::fs::create_dir_all(target.parent().unwrap_or(&dir))?;
-            std::fs::copy(src, &target)?;
-            queued
-                .attachments
-                .push(target.to_string_lossy().into_owned());
-        }
-    }
+    let queued = stash_outbox_attachments(&id, draft)?;
     store.outbox_add(&id, &queued, error)
 }
 
-fn remove_outbox_files(id: &str) {
+/// Copies a draft's attachments into the outbox item's own directory, so the mail can still
+/// be sent later when the originals have been moved or deleted. Returns the draft pointing at
+/// the copies.
+pub(crate) fn stash_outbox_attachments(
+    id: &str,
+    draft: &OutgoingDraft,
+) -> vexel_mail_core::Result<OutgoingDraft> {
+    let mut queued = draft.clone();
+    if draft.attachments.is_empty() {
+        return Ok(queued);
+    }
+    let dir = outbox_dir(id);
+    std::fs::create_dir_all(&dir)?;
+    queued.attachments = Vec::with_capacity(draft.attachments.len());
+    for (i, src) in draft.attachments.iter().enumerate() {
+        let name = Path::new(src)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                tf(
+                    "mail.worker.outbox.attachment_fallback",
+                    &[("n", &i.to_string())],
+                )
+            });
+        // Own sub-directory per attachment: two files of the same name both survive.
+        let target = dir.join(i.to_string()).join(name);
+        std::fs::create_dir_all(target.parent().unwrap_or(&dir))?;
+        std::fs::copy(src, &target)?;
+        queued
+            .attachments
+            .push(target.to_string_lossy().into_owned());
+    }
+    Ok(queued)
+}
+
+pub(crate) fn remove_outbox_files(id: &str) {
     let _ = std::fs::remove_dir_all(outbox_dir(id));
 }
 

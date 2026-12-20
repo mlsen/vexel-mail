@@ -154,6 +154,9 @@ edit = "Bearbeiten"
 send_now = "Jetzt senden"
 auto_send_note = "Wird automatisch gesendet, sobald die Verbindung wieder steht."
 scheduled = "Geplant für {time}"
+held = "Abgelehnt: {error} – bearbeiten oder löschen"
+send_item = "Senden"
+scheduled_note = "Geplante Nachrichten gehen zur geplanten Zeit raus, solange VEXEL Mail oder sein Daemon läuft."
 
 [mail.views.source]
 title = "Original & Header"

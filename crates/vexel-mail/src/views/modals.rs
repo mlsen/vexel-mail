@@ -1,6 +1,8 @@
 use chrono::{Datelike, Local, Timelike};
 use vexel_mail_core::i18n::{format_time, t, tf, tn, tnf};
-use vexel_mail_core::{Account, AutoReplyStatus, ExternalAudience, Folder, FolderRole, OutboxItem};
+use vexel_mail_core::{
+    Account, AutoReplyStatus, ExternalAudience, Folder, FolderRole, OutboxItem, OutboxKind,
+};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect};
 
 use crate::ui::{draw_subtle_button, FocusTarget, UiHit};
@@ -858,7 +860,10 @@ pub fn render_outbox_modal(
             24.0 * s,
         );
         let edit_r = UiRect::new(del_r.x - btn_w - 6.0 * s, del_r.y, btn_w, del_r.h);
-        let text_w = edit_r.x - r.x - 18.0 * s;
+        // Scheduled and rejected mails are only sent on request, one by one.
+        let send_r = (item.kind != OutboxKind::Retry)
+            .then(|| UiRect::new(edit_r.x - btn_w - 6.0 * s, del_r.y, btn_w, del_r.h));
+        let text_w = send_r.unwrap_or(edit_r).x - r.x - 18.0 * s;
         let subject = if item.draft.subject.trim().is_empty() {
             t("mail.views.outbox.no_subject")
         } else {
@@ -882,7 +887,9 @@ pub fn render_outbox_modal(
             },
         );
         let next = item.next_attempt_at.with_timezone(&Local);
-        let detail = if item.attempts == 0 && item.last_error.is_empty() {
+        let detail = if item.kind == OutboxKind::Held {
+            tf("mail.views.outbox.held", &[("error", &item.last_error)])
+        } else if item.kind == OutboxKind::Scheduled {
             let d = next.date_naive();
             tf(
                 "mail.views.outbox.scheduled",
@@ -915,10 +922,31 @@ pub fn render_outbox_modal(
             TextStyle {
                 font_family: pal.ui_font,
                 size: 10.6 * s,
-                color: pal.text_muted,
+                color: if item.kind == OutboxKind::Held {
+                    pal.err
+                } else {
+                    pal.text_muted
+                },
                 ..TextStyle::default()
             },
         );
+        if let Some(send_r) = send_r {
+            draw_subtle_button(
+                canvas,
+                text,
+                send_r,
+                &t("mail.views.outbox.send_item"),
+                send_r.contains(mx, my),
+                pal.surface,
+                pal.hover,
+                pal.border_soft,
+                pal.text_sec,
+                pal.ui_font,
+                11.0 * s,
+                s,
+            );
+            hits.push((send_r, UiHit::OutboxSendItem(item.id.clone())));
+        }
         draw_subtle_button(
             canvas,
             text,
@@ -965,7 +993,9 @@ pub fn render_outbox_modal(
         send_w,
         28.0 * s,
     );
-    if !items.is_empty() {
+    // "Send now" retries the mails that failed offline; scheduled ones keep their time.
+    let retries = items.iter().any(|i| i.kind == OutboxKind::Retry);
+    if retries {
         canvas.fill_rounded_rect(send_r.x, send_r.y, send_r.w, send_r.h, 5.0 * s, pal.accent);
         text.draw_text(
             canvas,
@@ -985,9 +1015,16 @@ pub fn render_outbox_modal(
         );
         hits.push((send_r, UiHit::OutboxSendNow));
     }
+    let note = if retries {
+        t("mail.views.outbox.auto_send_note")
+    } else if items.iter().any(|i| i.kind == OutboxKind::Scheduled) {
+        t("mail.views.outbox.scheduled_note")
+    } else {
+        String::new()
+    };
     text.draw_text_ellipsized(
         canvas,
-        &t("mail.views.outbox.auto_send_note"),
+        &note,
         (mx0 + 14.0 * s) as i32,
         send_r.y as i32,
         (send_r.x - mx0 - 24.0 * s) as i32,

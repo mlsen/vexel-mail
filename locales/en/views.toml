@@ -154,6 +154,9 @@ edit = "Edit"
 send_now = "Send now"
 auto_send_note = "Sent automatically as soon as the connection is back."
 scheduled = "Scheduled for {time}"
+held = "Rejected: {error} – edit or delete it"
+send_item = "Send now"
+scheduled_note = "Scheduled messages are sent at their time while VEXEL Mail or its daemon runs."
 
 [mail.views.source]
 title = "Source & Headers"
