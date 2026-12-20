@@ -27,8 +27,8 @@ native-tls = "0.2"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "native-tls"] }
 mail-parser = "1"
 ureq = { version = "2.12", default-features = false, features = ["native-tls", "json"] }
-sha2 = "0.10"
-base64 = "0.22"
+sha2 = "0.11"
+base64 = "0.23"
 url = "2"
 
 # Shared crates of the desktop, pinned to a commit of vexel-de by Cargo.lock. To build against a
