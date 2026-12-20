@@ -1,7 +1,7 @@
 use smithay_client_toolkit::seat::keyboard::Keysym;
 use vexel_mail_core::i18n::t;
 use vexel_mail_core::AutoReplyStatus;
-use vexel_ui::{InputKey, TextInputEvent};
+use vexel_ui::{ui_layout_scale, InputKey, TextInputEvent};
 
 use crate::settings::SettingsPage;
 use crate::textarea::AreaKey;
@@ -196,6 +196,47 @@ impl MailApp {
         }
     }
 
+    fn handle_context_menu_key(&mut self, keysym: Keysym) {
+        match keysym {
+            Keysym::Escape => self.context_menu.close(),
+            Keysym::Down | Keysym::Tab => self.context_menu.step(1),
+            Keysym::Up | Keysym::ISO_Left_Tab => self.context_menu.step(-1),
+            Keysym::Home => self.context_menu.active = Some(0),
+            Keysym::End => {
+                self.context_menu.active = self.context_menu.items.len().checked_sub(1);
+            }
+            Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                if let Some(hit) = self.context_menu.active_hit() {
+                    self.context_menu.close();
+                    self.handle_hit(hit);
+                }
+            }
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
+    fn handle_source_modal_key(&mut self, keysym: Keysym, ctrl: bool) {
+        let s = ui_layout_scale(self.scale.factor() as f32);
+        let line = 16.0 * s;
+        let page = (self.source_modal.viewport.h - line).max(line);
+        match keysym {
+            Keysym::Escape => self.source_modal.open = false,
+            Keysym::c | Keysym::C if ctrl => {
+                self.handle_hit(UiHit::SourceCopy);
+                return;
+            }
+            Keysym::Down => self.source_modal.scroll_by(line),
+            Keysym::Up => self.source_modal.scroll_by(-line),
+            Keysym::Page_Down | Keysym::space => self.source_modal.scroll_by(page),
+            Keysym::Page_Up => self.source_modal.scroll_by(-page),
+            Keysym::Home => self.source_modal.scroll = 0.0,
+            Keysym::End => self.source_modal.scroll = self.source_modal.max_scroll,
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
     pub(crate) fn handle_key_input(&mut self, keysym: Keysym, utf8: Option<&str>) {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
@@ -206,23 +247,18 @@ impl MailApp {
             return;
         }
 
+        // Overlays on top of everything take every key, so nothing reaches the mail list
+        // underneath (a stray `d` must not delete the mail behind a menu).
+        if self.context_menu.open {
+            self.handle_context_menu_key(keysym);
+            return;
+        }
+        if self.source_modal.open {
+            self.handle_source_modal_key(keysym, ctrl);
+            return;
+        }
+
         if ctrl && keysym == Keysym::comma && !self.account_modal.auto_reply.open {
-            if self.context_menu.open {
-                if keysym == Keysym::Escape {
-                    self.context_menu.close();
-                    self.dirty = true;
-                }
-                return;
-            }
-            if self.source_modal.open {
-                if keysym == Keysym::Escape {
-                    self.source_modal.open = false;
-                    self.dirty = true;
-                } else if ctrl && matches!(keysym, Keysym::c | Keysym::C) {
-                    self.handle_hit(UiHit::SourceCopy);
-                }
-                return;
-            }
             if self.settings.open {
                 self.close_settings();
             } else {

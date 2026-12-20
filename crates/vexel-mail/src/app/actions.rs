@@ -3203,55 +3203,58 @@ impl MailApp {
             self.clear_multi_selection();
             self.select_message_by_id(msg_id);
         }
-        let Some(msg) = self.selected_message() else {
+        // Right-clicking inside a multi-selection acts on the whole selection, like the
+        // toolbar; labels follow those targets, not whichever mail the reader shows.
+        let targets = self.action_targets();
+        if targets.is_empty() {
             return;
-        };
-        let mut items = vec![
-            (t("mail.ui.reader.reply"), UiHit::ReplyBtn, false),
-            (t("mail.ui.reader.reply_all"), UiHit::ReplyAllBtn, false),
-            (t("mail.ui.reader.forward"), UiHit::ForwardBtn, false),
-            (
-                if msg.unread {
-                    t("mail.ui.reader.mark_read")
-                } else {
-                    t("mail.ui.reader.mark_unread")
-                },
-                UiHit::ToggleUnreadBtn,
-                false,
-            ),
-            (
-                if msg.flagged {
-                    t("mail.ui.selection.unflag")
-                } else {
-                    t("mail.ui.selection.flag")
-                },
-                UiHit::FlagBtn,
-                false,
-            ),
-            (t("mail.ui.reader.archive"), UiHit::ArchiveBtn, false),
-            (t("mail.ui.reader.move"), UiHit::MoveBtn, false),
-            (
-                if msg.folder_role == FolderRole::Spam {
-                    t("mail.ui.reader.not_spam")
-                } else {
-                    t("mail.ui.reader.spam")
-                },
-                UiHit::SpamBtn,
-                false,
-            ),
-            (t("mail.ui.reader.source"), UiHit::ViewSource, false),
-            (t("mail.ui.reader.delete"), UiHit::DeleteBtn, true),
-        ];
-        if msg.list_unsubscribe.is_some() {
-            items.insert(
-                8,
-                (t("mail.ui.reader.unsubscribe"), UiHit::Unsubscribe, false),
-            );
         }
-        self.context_menu.x = x;
-        self.context_menu.y = y;
-        self.context_menu.items = items;
-        self.context_menu.open = true;
+        let single = (targets.len() == 1).then(|| &targets[0]);
+        let mut items = Vec::new();
+        if single.is_some() {
+            items.push((t("mail.ui.reader.reply"), UiHit::ReplyBtn, false));
+            items.push((t("mail.ui.reader.reply_all"), UiHit::ReplyAllBtn, false));
+            items.push((t("mail.ui.reader.forward"), UiHit::ForwardBtn, false));
+        }
+        items.push((
+            if targets.iter().any(|m| m.unread) {
+                t("mail.ui.selection.mark_read")
+            } else {
+                t("mail.ui.selection.mark_unread")
+            },
+            UiHit::ToggleUnreadBtn,
+            false,
+        ));
+        items.push((
+            if targets.iter().all(|m| m.flagged) {
+                t("mail.ui.selection.unflag")
+            } else {
+                t("mail.ui.selection.flag")
+            },
+            UiHit::FlagBtn,
+            false,
+        ));
+        items.push((t("mail.ui.selection.archive"), UiHit::ArchiveBtn, false));
+        items.push((t("mail.ui.selection.move"), UiHit::MoveBtn, false));
+        let all_spam = targets.iter().all(|m| m.folder_role == FolderRole::Spam);
+        items.push((
+            if all_spam {
+                t("mail.ui.selection.not_spam")
+            } else {
+                t("mail.ui.selection.spam")
+            },
+            UiHit::SpamBtn,
+            false,
+        ));
+        if let Some(msg) = single {
+            // Unsubscribing from spam only confirms the address to the sender.
+            if msg.list_unsubscribe.is_some() && msg.folder_role != FolderRole::Spam {
+                items.push((t("mail.ui.reader.unsubscribe"), UiHit::Unsubscribe, false));
+            }
+            items.push((t("mail.ui.reader.source"), UiHit::ViewSource, false));
+        }
+        items.push((t("mail.ui.selection.delete"), UiHit::DeleteBtn, true));
+        self.context_menu.open_at(x, y, items);
         self.dirty = true;
     }
 

@@ -1024,6 +1024,11 @@ impl SourceModalState {
         }
     }
 
+    /// Scrolls by `delta` pixels within the content.
+    pub fn scroll_by(&mut self, delta: f32) {
+        self.scroll = (self.scroll + delta).clamp(0.0, self.max_scroll);
+    }
+
     pub fn open_for(&mut self, subject: String, source: String) {
         self.subject = subject;
         let mut wrapped = Vec::new();
@@ -1232,7 +1237,10 @@ pub struct ContextMenuState {
     pub open: bool,
     pub x: f32,
     pub y: f32,
+    /// Label (a shortcut may follow after two spaces), action, and whether it is destructive.
     pub items: Vec<(String, UiHit, bool)>,
+    /// Item chosen with the arrow keys.
+    pub active: Option<usize>,
 }
 
 impl ContextMenuState {
@@ -1242,12 +1250,43 @@ impl ContextMenuState {
             x: 0.0,
             y: 0.0,
             items: Vec::new(),
+            active: None,
         }
+    }
+
+    pub fn open_at(&mut self, x: f32, y: f32, items: Vec<(String, UiHit, bool)>) {
+        self.x = x;
+        self.y = y;
+        self.items = items;
+        self.active = None;
+        self.open = !self.items.is_empty();
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.items.clear();
+        self.active = None;
+    }
+
+    /// Moves the keyboard highlight by `delta`, wrapping around.
+    pub fn step(&mut self, delta: isize) {
+        let n = self.items.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let next = match self.active {
+            Some(i) => (i as isize + delta).rem_euclid(n),
+            None if delta < 0 => n - 1,
+            None => 0,
+        };
+        self.active = Some(next as usize);
+    }
+
+    /// The highlighted item's action.
+    pub fn active_hit(&self) -> Option<UiHit> {
+        self.active
+            .and_then(|i| self.items.get(i))
+            .map(|(_, hit, _)| hit.clone())
     }
 }
 
@@ -1294,7 +1333,7 @@ pub fn render_context_menu(
             mw - 8.0 * s,
             row_h,
         );
-        if r.contains(mx, my) {
+        if r.contains(mx, my) || menu.active == Some(idx) {
             canvas.fill_rounded_rect(
                 r.x,
                 r.y,
@@ -1308,12 +1347,17 @@ pub fn render_context_menu(
                 },
             );
         }
+        let (label, shortcut) = label
+            .split_once("  ")
+            .map(|(l, k)| (l.trim_end(), Some(k.trim())))
+            .unwrap_or((label.as_str(), None));
+        let key_w = if shortcut.is_some() { 22.0 * s } else { 0.0 };
         text.draw_text_ellipsized(
             canvas,
             label,
             (r.x + 10.0 * s) as i32,
             r.y as i32,
-            (r.w - 16.0 * s) as i32,
+            (r.w - 16.0 * s - key_w) as i32,
             r.h as i32,
             TextStyle {
                 font_family: pal.ui_font,
@@ -1322,6 +1366,70 @@ pub fn render_context_menu(
                 ..TextStyle::default()
             },
         );
+        if let Some(key) = shortcut {
+            text.draw_text(
+                canvas,
+                key,
+                (r.x + r.w - 10.0 * s - key_w) as i32,
+                r.y as i32,
+                key_w as i32,
+                r.h as i32,
+                TextStyle {
+                    font_family: pal.mono_font,
+                    monospace: true,
+                    size: 10.4 * s,
+                    color: pal.text_muted,
+                    align: TextAlign::Right,
+                    ..TextStyle::default()
+                },
+            );
+        }
         hits.push((r, hit.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_menu_arrow_keys_wrap_and_pick_the_highlighted_action() {
+        let mut menu = ContextMenuState::new();
+        menu.open_at(
+            10.0,
+            20.0,
+            vec![
+                ("Reply".into(), UiHit::ReplyBtn, false),
+                ("Archive  e".into(), UiHit::ArchiveBtn, false),
+                ("Delete  d".into(), UiHit::DeleteBtn, true),
+            ],
+        );
+        assert!(menu.open);
+        assert_eq!(
+            menu.active_hit(),
+            None,
+            "nothing is chosen before a key is pressed"
+        );
+        menu.step(-1);
+        assert_eq!(menu.active_hit(), Some(UiHit::DeleteBtn));
+        menu.step(1);
+        assert_eq!(menu.active_hit(), Some(UiHit::ReplyBtn));
+        menu.step(1);
+        assert_eq!(menu.active_hit(), Some(UiHit::ArchiveBtn));
+        menu.close();
+        assert!(!menu.open && menu.active.is_none() && menu.items.is_empty());
+        menu.open_at(0.0, 0.0, Vec::new());
+        assert!(!menu.open, "an empty menu does not open");
+    }
+
+    #[test]
+    fn source_viewer_scrolling_stays_in_range() {
+        let mut src = SourceModalState::new();
+        src.max_scroll = 100.0;
+        src.scroll_by(-20.0);
+        assert_eq!(src.scroll, 0.0);
+        src.scroll_by(70.0);
+        src.scroll_by(70.0);
+        assert_eq!(src.scroll, 100.0);
     }
 }

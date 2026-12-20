@@ -1531,7 +1531,8 @@ impl MailRenderer {
                     10.5,
                 ),
             ];
-            if msg.list_unsubscribe.is_some() {
+            // Unsubscribing from spam only confirms the address to the sender.
+            if msg.list_unsubscribe.is_some() && msg.folder_role != FolderRole::Spam {
                 actions.push((
                     t("mail.ui.reader.unsubscribe"),
                     68.0,
