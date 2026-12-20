@@ -330,7 +330,7 @@ fn shortcuts() -> Vec<(String, Vec<(String, String)>)> {
                 row("?", t("mail.settings.shortcuts.overview")),
                 row("Alt+1 / 2 / 3", t("mail.settings.shortcuts.views")),
                 (
-                    format!("/  ·  {}", ctrl("F")),
+                    format!("/  ·  {}", ctrl("K")),
                     t("mail.settings.shortcuts.search"),
                 ),
                 row("F5", t("mail.settings.shortcuts.fetch")),
@@ -358,6 +358,9 @@ fn shortcuts() -> Vec<(String, Vec<(String, String)>)> {
                 row("s", t("mail.settings.shortcuts.flag")),
                 row("u", t("mail.settings.shortcuts.read_unread")),
                 row("!", t("mail.settings.shortcuts.spam")),
+                (ctrl("F"), t("mail.settings.shortcuts.find_in_mail")),
+                (ctrl("C"), t("mail.settings.shortcuts.copy")),
+                row("Alt+U", t("mail.settings.shortcuts.view_source")),
                 (ctrl("A"), t("mail.settings.shortcuts.select_all")),
                 (ctrl("Z"), t("mail.settings.shortcuts.undo")),
                 (ctrl("P"), t("mail.settings.shortcuts.print")),
