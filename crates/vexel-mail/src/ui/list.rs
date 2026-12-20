@@ -521,10 +521,20 @@ impl MailRenderer {
             align: TextAlign::Right,
             ..TextStyle::default()
         };
-        // Only when it doesn't collide with the filter pills (narrow list column).
+        // Only when it doesn't collide with the filter pills (narrow list column); the bare
+        // number when the label is too long ("5 conversations" next to the Threads pill).
         let count_right = list_x + list_w - 8.0 * s;
-        let count_w = text.measure_width(&count_lbl, count_style);
-        if count_right - count_w > fx + 4.0 * s {
+        let fits = |text: &mut TextEngine, lbl: &str| {
+            count_right - text.measure_width(lbl, count_style) > fx + 4.0 * s
+        };
+        let count_lbl = if fits(text, &count_lbl) {
+            Some(count_lbl)
+        } else {
+            let n = input.messages.len().to_string();
+            fits(text, &n).then_some(n)
+        };
+        if let Some(count_lbl) = count_lbl {
+            let count_w = text.measure_width(&count_lbl, count_style);
             // At least the old 70 px box; wider for longer texts ("1,234 messages").
             let box_w = (count_w + 4.0 * s).max(70.0 * s);
             text.draw_text(
