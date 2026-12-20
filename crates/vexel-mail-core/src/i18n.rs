@@ -140,12 +140,11 @@ mod tests {
     fn catalogs() -> BTreeMap<&'static str, BTreeMap<String, String>> {
         let mut out: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
         for &(code, raw) in CATALOGS {
-            let value: toml::Value = raw
-                .parse()
+            // A whole document: toml 1 parses `str` into `Value` as a single value only.
+            let table: toml::Table = toml::from_str(raw)
                 .unwrap_or_else(|e| panic!("a {code} catalog does not parse: {e}"));
-            let table = value.as_table().expect("catalog root is a table");
             assert!(!table.contains_key("meta"), "app catalogs bring no [meta]");
-            for (k, v) in table {
+            for (k, v) in &table {
                 assert_eq!(k, "mail", "every key lives under [mail.…] ({code}: {k})");
                 flatten(k, v, out.entry(code).or_default());
             }
