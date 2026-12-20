@@ -8,9 +8,9 @@ license.workspace = true
 chrono.workspace = true
 clap.workspace = true
 libc = "0.2"
-gif = "0.13"
+gif = "0.14"
 image-webp = "0.2"
-png = "0.17"
+png = "0.18"
 serde_json.workspace = true
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
 toml.workspace = true
@@ -22,4 +22,4 @@ vexel-mail-core.workspace = true
 vexel-protocol.workspace = true
 vexel-ui.workspace = true
 wayland-client = "0.31"
-zune-jpeg = "0.4"
+zune-jpeg = "0.5"

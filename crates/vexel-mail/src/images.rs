@@ -396,14 +396,14 @@ fn dims_ok(w: u32, h: u32) -> bool {
 }
 
 fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
-    let mut decoder = png::Decoder::new(bytes);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
     let info = reader.info();
     if !dims_ok(info.width, info.height) {
         return None;
     }
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
     let out_info = reader.next_frame(&mut buf).ok()?;
     let raw = &buf[..out_info.buffer_size()];
     let rgba = match out_info.color_type {
@@ -441,7 +441,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<DecodedImage> {
     use zune_jpeg::zune_core::options::DecoderOptions;
 
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(bytes, opts);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(bytes), opts);
     decoder.decode_headers().ok()?;
     let (w, h) = decoder.dimensions()?;
     let (w, h) = (w as u32, h as u32);
@@ -500,6 +500,19 @@ fn decode_webp(bytes: &[u8]) -> Option<DecodedImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_jpeg_to_rgba() {
+        let img = decode_image_bytes(include_bytes!("testdata/red-3x2.jpg")).expect("decodes");
+        assert_eq!((img.width, img.height), (3, 2));
+        assert_eq!(img.rgba.len(), 3 * 2 * 4);
+        for px in img.rgba.chunks(4) {
+            assert!(
+                px[0] > 240 && px[1] < 16 && px[2] < 16 && px[3] == 255,
+                "{px:?}"
+            );
+        }
+    }
 
     #[test]
     fn decodes_minimal_png_to_rgba() {
