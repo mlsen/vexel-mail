@@ -1026,7 +1026,34 @@ impl SourceModalState {
 
     pub fn open_for(&mut self, subject: String, source: String) {
         self.subject = subject;
-        self.lines = source.lines().map(String::from).collect();
+        let mut wrapped = Vec::new();
+        const MAX_COLS: usize = 96;
+        for line in source.lines() {
+            if line.chars().count() <= MAX_COLS {
+                wrapped.push(line.to_string());
+                continue;
+            }
+            let mut rest = line;
+            while rest.chars().count() > MAX_COLS {
+                let split_byte = rest
+                    .char_indices()
+                    .nth(MAX_COLS)
+                    .map(|(i, _)| i)
+                    .unwrap_or(rest.len());
+                let chunk = &rest[..split_byte];
+                let break_at = chunk
+                    .rfind(|c: char| c.is_whitespace() || c == '>' || c == ';')
+                    .filter(|&i| i >= split_byte / 2)
+                    .map(|i| i + rest[i..].chars().next().map_or(1, char::len_utf8))
+                    .unwrap_or(split_byte);
+                wrapped.push(rest[..break_at].to_string());
+                rest = &rest[break_at..];
+            }
+            if !rest.is_empty() {
+                wrapped.push(rest.to_string());
+            }
+        }
+        self.lines = wrapped;
         self.raw = source;
         self.scroll = 0.0;
         self.max_scroll = 0.0;
@@ -1129,6 +1156,11 @@ pub fn render_source_modal(
     modal.max_scroll = (total_h - body_h).max(0.0);
     modal.scroll = modal.scroll.clamp(0.0, modal.max_scroll);
 
+    let header_end = modal
+        .lines
+        .iter()
+        .position(|l| l.trim().is_empty())
+        .unwrap_or(0);
     let clip_top = body_y + 4.0 * s;
     let clip_bot = body_y + body_h - 4.0 * s;
     let start_idx = ((modal.scroll - pad).max(0.0) / line_h).floor() as usize;
@@ -1140,7 +1172,7 @@ pub fn render_source_modal(
         if ly + line_h <= clip_top {
             continue;
         }
-        let is_hdr = line.contains(':') && !line.starts_with(' ') && !line.starts_with('<');
+        let is_hdr = idx < header_end && line.contains(':') && !line.starts_with(' ');
         text.draw_text_ellipsized(
             canvas,
             line,

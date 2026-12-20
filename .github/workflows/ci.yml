@@ -29,7 +29,8 @@ jobs:
             libssl-dev \
             libsqlite3-dev \
             fonts-inter \
-            fonts-jetbrains-mono
+            fonts-jetbrains-mono \
+            fonts-dejavu-core
 
       - uses: dtolnay/rust-toolchain@stable
         with:

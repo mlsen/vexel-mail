@@ -7,20 +7,21 @@ Ein schlanker, nativer E-Mail-, Kalender- & Kontakte-Client für Linux (Wayland)
 Strikt getrennt in zwei Crates, damit die UI-Schicht jederzeit austauschbar bleibt:
 
 - **`crates/vexel-mail-core` (UI-frei):**
-  - **IMAP + SMTP** inkl. `IMAP IDLE` Push, `IMAP APPEND` in Gesendet, CC & Dateianhänge, `.ics`-Termineinladungen
+  - **IMAP + SMTP** inkl. kurzem Session-Pooling, `XOAUTH2`-Authentifizierung (z. B. Gmail/Outlook), `IMAP IDLE` Push, `IMAP APPEND` in Gesendet, CC & Dateianhänge, `.ics`-Termineinladungen, RFC-2369 `List-Unsubscribe` & Roh-Header-Speicherung
   - **Rechtschreibprüfung beim Schreiben:** rote Wellenlinie unter unbekannten Wörtern, Vorschläge für das Wort am Cursor in der Format-Leiste, „lernen“ schreibt in `~/.config/vexel-mail/dictionary.txt`; nutzt hunspell, enchant-2 oder aspell (Sprache aus dem Locale oder `spell_lang = "de_DE"` in der `config.toml`, `"off"` schaltet ab). Zitate und Signatur werden übersprungen
   - **HTML-Signatur & Inline-Bilder:** in *Konten → Verwalten* eine `.html`-Datei als Signatur hinterlegen (Bilder daneben werden eingebettet); im Verfassen-Fenster fügt `🖼 Bild` Bilder als `![Name](Pfad)` ein, die beim Senden als `cid:`-Teile eingebettet werden
   - **OpenPGP & S/MIME über GnuPG:** in *Konten → Verwalten* `pgp` oder `smime` (optional `:Schlüssel-ID`) eintragen; beim Verfassen `🔏 Signieren` / `🔒 Verschlüsseln` (PGP/MIME bzw. S/MIME, auch für Exchange 365 per MIME-Versand). Eingehende Signaturen werden beim Sync geprüft und im Reader angezeigt; verschlüsselte Mails werden erst auf Klick entschlüsselt – der Klartext bleibt im Arbeitsspeicher, nicht im Cache. Schlüssel/Zertifikate kommen aus `gpg` bzw. `gpgsm`, Passphrasen fragt gpg-agent ab
-  - **CalDAV/CardDAV für IMAP-Konten** (Nextcloud, mailbox.org, Posteo, Fastmail, …): in *Konten → Verwalten* Kalender- bzw. Adressbuch-Adresse (oder DAV-Wurzel, z. B. `https://cloud…/remote.php/dav/`) eintragen; Login wie IMAP. Kalenderfenster: 60 Tage zurück bis 1 Jahr voraus
-  - **Microsoft 365 / Exchange 365 (Graph API)** inkl. OAuth2 (Browser-PKCE & Device Code), automatischer Token-Rotation, `@odata.deltaLink`-Sync, **Kalender** (`/me/calendarView`, RSVP, Termin erstellen) & **Kontakte** (`/me/contacts`)
-  - **Lokaler SQLite-Cache (WAL)** inkl. FTS5-Volltextsuche, Rich-HTML-Parser (inkl. Outlook/Gmail/Plain-Text-Quotes & Tracking-Bild-Blocker), Attachment-Cache & automatischer Kontakterkennung aus E-Mails
+  - **CalDAV/CardDAV für IMAP-Konten** (Nextcloud, mailbox.org, Posteo, Fastmail, …): vollständiges Lesen, Erstellen, Bearbeiten & Löschen von Terminen (inkl. `RRULE`-Wiederholungen) und Kontakten inkl. vCard-Import/Export (`.vcf`). Kalenderfenster: 60 Tage zurück bis 1 Jahr voraus
+  - **Microsoft 365 / Exchange 365 (Graph API)** inkl. OAuth2 (Browser-PKCE & Device Code), automatischer Token-Rotation, `@odata.deltaLink`-Sync, **Kalender** (`/me/calendarView`, RSVP, Termin erstellen/bearbeiten/löschen inkl. Serien) & **Kontakte** (`/me/contacts`, Lesen/Schreiben/Löschen)
+  - **Lokaler SQLite-Cache (WAL)** inkl. FTS5-Volltextsuche mit strukturierten Suchoperatoren (`from:`, `to:`, `subject:`, `has:attachment`, `has:invite`, `is:unread`/`read`/`flagged`, `before:`, `after:`, `in:`/`folder:`), Rich-HTML-Parser (inkl. Inline-Bilder, Outlook/Gmail/Plain-Text-Quotes & 1×1-Tracking-Blocker), Attachment-Cache, zeitgesteuerter Postausgang (`outbox_schedule`), lokale Filterregeln (`[[rules]]` in `config.toml`) & automatischer Kontakterkennung
   - Sichere Credential-Ablage (System Secret Service / `0600` `~/.config/vexel-mail/secrets.toml` / `password_cmd`)
   - `mailto:`-URI-Parser (RFC 6068) & vorbereitet für On-Premises Exchange (EWS)
 - **`crates/vexel-mail` (Wayland-UI auf `vexel-ui`):**
-  - **Mail:** Variante-A Three-Pane-Layout, Ungelesen-Zähler pro Konto & Ordner, nativer Rich-HTML-Lesebereich mit Datenschutz-Banner für blockierte externe Bilder, interaktive Termineinladungen, Verschieben in beliebige Ordner, Antworten mit Zitat, Allen antworten, Weiterleiten, Absender-Umschalter, CC, Dateianhänge, Kontakt-Autocomplete, Signaturen & Kontenverwaltung
-  - **Kalender:** Monats-Mini-Kalender, Tages-Agenda, Detailansicht mit RSVP (`Zusagen`/`Vorbehalt`/`Ablehnen`), Teams/Zoom/Meet-Beitrittsbutton & `+ Termin`-Dialog
-  - **Kontakte:** Adressbuch (M365, Lokal & automatisch aus Mails erkannt), Schnellsuche, Detailansicht mit Direkt-Mail & `+ Kontakt`-Dialog
-  - **Shortcuts:** `Alt+1/2/3` (Mail/Kalender/Kontakte), `j`/`k` (Navigation), `/` (Suche), `c` (Verfassen), `r` (Antworten), `a` (Allen antworten), `f` (Weiterleiten), `m` (Ordner), `s` (Markieren), `u` (Ungelesen), `e` (Archiv), `d` (Löschen), `!` (Spam / Kein Spam), `Strg+P` (Drucken / PDF), `F5` (Sync), `Alt+t` (Theme)
+  - **Mail:** Variante-A Three-Pane-Layout mit frei verschiebbaren Spaltentrennern (persistent in `config.toml`), Rechtsklick-Kontextmenü, Thread-Gruppierung (`Threads`-Toggle), Ungelesen-Zähler pro Konto & Ordner, nativer Rich-HTML-Lesebereich mit Textauswahl (`Strg+C`), Suche in der Mail (`Strg+F`), On-Demand-Laden externer Bilder inkl. Absender-Whitelist, `Abbestellen` (`List-Unsubscribe`), Quelltext-Ansicht, Undo-Send-Toast & zeitgesteuertem Versand (`⏰`), interaktiven Termineinladungen, Verschieben in beliebige Ordner, Antworten/Allen antworten/Weiterleiten, Kontakt-Autocomplete, Signaturen & Kontenverwaltung
+  - **Kalender:** Monats-Mini-Kalender, **Agenda- und 7-Tage-Wochenansicht**, Multi-Kalender-Ein-/Ausblenden pro Konto, Detailansicht mit RSVP (`Zusagen`/`Vorbehalt`/`Ablehnen`), Teams/Zoom/Meet-Beitrittsbutton & vollständigem Erstellen/Bearbeiten/Löschen inkl. Serienregeln
+  - **Kontakte:** Adressbuch (M365, CardDAV, Lokal & automatisch aus Mails erkannt), Schnellsuche, Detailansicht mit Direkt-Mail, Erstellen/Bearbeiten/Löschen & `.vcf` vCard-Import/Export
+  - **Hintergrund-Daemon (`vexel-mail daemon`):** kopfloser Sync-Dienst für IMAP IDLE, geplante Postausgänge, Kalender-Erinnerungen & klickbare Desktop-Benachrichtigungen
+  - **Shortcuts:** `Alt+1/2/3` (Mail/Kalender/Kontakte), `j`/`k` (Navigation), `/` (Suche), `Strg+F` (In Mail suchen), `Strg+C` (Markierten Text kopieren), `c` (Verfassen), `r` (Antworten), `a` (Allen antworten), `f` (Weiterleiten), `m` (Ordner), `s` (Markieren), `u` (Ungelesen), `e` (Archiv), `d` (Löschen), `!` (Spam / Kein Spam), `Strg+P` (Drucken / PDF), `F5` (Sync), `Alt+t` (Theme)
 
 ## Exchange 365 / Microsoft 365 einrichten (Entra ID)
 
@@ -35,7 +36,7 @@ Da `vexel-mail` keine fest einprogrammierten App-Secrets enthält, registrierst 
    - `Mail.ReadWrite`
    - `Mail.Send`
    - `Calendars.ReadWrite` *(für Kalender & RSVP)*
-   - `Contacts.Read` *(für M365-Kontakte)*
+   - `Contacts.ReadWrite` *(für M365-Kontakte lesen/bearbeiten)*
    - `MailboxSettings.ReadWrite` *(für die Abwesenheitsnotiz; bestehende Konten einmal neu anmelden)*
 5. **Client-ID** und optional **Tenant-ID** in `vexel-mail` unter **`Konten` → `Exchange 365`** oder per CLI eingeben.
 
@@ -55,9 +56,13 @@ cargo update -p vexel-ui -p vexel-protocol -p vexel-i18n
 # Entwicklungs-Shell mit Rust, Wayland-Libs & Fonts
 nix develop
 
-# Tests & Clippy
+# Tests, Clippy & Nix Flake Checks
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+nix flake check
+
+# Hintergrund-Daemon (IMAP IDLE, geplante Mails, Erinnerungen & Benachrichtigungen)
+vexel-mail daemon
 
 # Release bauen & starten
 cargo build --release -p vexel-mail

@@ -1594,7 +1594,12 @@ impl MailRenderer {
 
             // Multi-line top-aligned Nachricht textarea with selection highlight & click-to-caret
             let foot_h = 40.0 * s;
-            let body_box_h = (my0 + mh - foot_h - fy - 8.0 * s).max(80.0 * s);
+            let sched_h = if compose.schedule_open {
+                (32.0 * s).round()
+            } else {
+                0.0
+            };
+            let body_box_h = (my0 + mh - foot_h - sched_h - fy - 8.0 * s).max(60.0 * s);
             let body_rect = UiRect::new(mx0 + 12.0 * s, fy, mw - 24.0 * s, body_box_h);
             let body_focused = input.focus == FocusTarget::ComposeBody;
             canvas.fill_rounded_rect(

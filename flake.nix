@@ -39,10 +39,19 @@
               pkgs.clippy
               pkgs.rustfmt
             ];
+            FONTCONFIG_FILE = pkgs.makeFontsConf {
+              fontDirectories = [
+                pkgs.inter
+                pkgs.jetbrains-mono
+                pkgs.dejavu_fonts
+              ];
+            };
             cargoBuildFlags = [ ];
             doCheck = false;
             buildPhase = ''
               runHook preBuild
+              export XDG_CACHE_HOME="$TMPDIR/cache"
+              mkdir -p "$XDG_CACHE_HOME"
               cargo fmt --all -- --check
               cargo clippy --workspace --all-targets -- -D warnings
               cargo test --workspace
