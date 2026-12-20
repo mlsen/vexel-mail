@@ -23,6 +23,13 @@ fn config_stamp() -> Option<(std::time::SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
+/// Whether the worker must restart for `new`: an account added, removed or edited, or a
+/// different sync limit. (Compared as JSON: TOML cannot serialize a bare list.)
+fn worker_settings_changed(old: &AppConfig, new: &AppConfig) -> bool {
+    let accounts = |c: &AppConfig| serde_json::to_string(&c.accounts).unwrap_or_default();
+    accounts(old) != accounts(new) || old.sync_limit != new.sync_limit
+}
+
 fn spawn_daemon_worker(cfg: &AppConfig) -> Option<SyncWorker> {
     if cfg.accounts.is_empty() {
         info!("no accounts configured; daemon waiting for config changes");
@@ -85,10 +92,7 @@ pub(crate) fn run_background_daemon() -> i32 {
                 stamp = current;
                 match AppConfig::load_for_update() {
                     Ok(new) => {
-                        let accounts_changed = toml::to_string(&new.accounts).ok()
-                            != toml::to_string(&cfg.accounts).ok()
-                            || new.sync_limit != cfg.sync_limit;
-                        if accounts_changed {
+                        if worker_settings_changed(&cfg, &new) {
                             info!("accounts changed in config.toml; restarting the daemon worker");
                             if let Some(w) = worker.take() {
                                 w.shutdown_after_queued(Duration::from_secs(20));
@@ -215,4 +219,24 @@ fn send_clickable_mail_notification(body: &str) {
             _ => vexel_ui::send_desktop_notification(&app_name, &summary, &body),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn added_or_changed_accounts_restart_the_worker() {
+        let empty: AppConfig = toml::from_str("").unwrap();
+        let one: AppConfig = toml::from_str(
+            "[[accounts]]\nid = \"a\"\nname = \"A\"\nemail = \"a@example.org\"\nprotocol = \"imap\"\n",
+        )
+        .unwrap();
+        assert!(worker_settings_changed(&empty, &one));
+        assert!(worker_settings_changed(&one, &empty));
+        assert!(!worker_settings_changed(&one, &one.clone()));
+        let mut renamed = one.clone();
+        renamed.accounts[0].name = "B".into();
+        assert!(worker_settings_changed(&one, &renamed));
+    }
 }
