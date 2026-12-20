@@ -109,6 +109,7 @@ pub(super) fn draw_modal_row_input(
         None,
     );
     hits.push((res.box_rect, hit));
+    hits.extend(crate::ui::clear_button_hit(&res, input, ft));
     *fy += fh + 7.0 * s;
 }
 

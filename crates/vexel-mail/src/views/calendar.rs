@@ -1316,6 +1316,11 @@ pub fn render_new_event_modal(
         None,
     );
     hits.push((d1.box_rect, UiHit::EventFieldDate));
+    hits.extend(crate::ui::clear_button_hit(
+        &d1,
+        &modal.date,
+        FocusTarget::EventDate,
+    ));
     dash(canvas, text, fx + half_w, fy);
     modal.end_date.focused = focus == FocusTarget::EventEndDate;
     let d2 = modal.end_date.render(
@@ -1332,6 +1337,11 @@ pub fn render_new_event_modal(
         None,
     );
     hits.push((d2.box_rect, UiHit::EventFieldEndDate));
+    hits.extend(crate::ui::clear_button_hit(
+        &d2,
+        &modal.end_date,
+        FocusTarget::EventEndDate,
+    ));
     fy += fh + 7.0 * s;
 
     // Start & end time side by side, with the all-day switch.
@@ -1386,6 +1396,11 @@ pub fn render_new_event_modal(
             None,
         );
         hits.push((r1.box_rect, UiHit::EventFieldStart));
+        hits.extend(crate::ui::clear_button_hit(
+            &r1,
+            &modal.start_time,
+            FocusTarget::EventStart,
+        ));
         dash(canvas, text, fx + time_w, fy);
         modal.end_time.focused = focus == FocusTarget::EventEnd;
         let r2 = modal.end_time.render(
@@ -1402,6 +1417,11 @@ pub fn render_new_event_modal(
             None,
         );
         hits.push((r2.box_rect, UiHit::EventFieldEnd));
+        hits.extend(crate::ui::clear_button_hit(
+            &r2,
+            &modal.end_time,
+            FocusTarget::EventEnd,
+        ));
     }
     fy += fh + 7.0 * s;
 

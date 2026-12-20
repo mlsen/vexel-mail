@@ -871,6 +871,8 @@ impl<'p> Ctx<'_, 'p> {
             _ => UiHit::AccountManageFieldCardDav,
         };
         self.hits.push((res.box_rect, hit));
+        self.hits
+            .extend(crate::ui::clear_button_hit(&res, input, target));
     }
 
     fn switch(&mut self, y: f32, on: bool, change: SettingsChange) {

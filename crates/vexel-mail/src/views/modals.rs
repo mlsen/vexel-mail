@@ -451,6 +451,11 @@ pub fn render_folder_modal(
         None,
     );
     hits.push((res.box_rect, UiHit::FolderFieldName));
+    hits.extend(crate::ui::clear_button_hit(
+        &res,
+        &modal.name,
+        FocusTarget::FolderName,
+    ));
     let ok_r = UiRect::new(mx0 + mw - 12.0 * s - btn_w, fy, btn_w, fh);
     canvas.fill_rounded_rect(ok_r.x, ok_r.y, ok_r.w, ok_r.h, 5.0 * s, pal.accent);
     text.draw_text(

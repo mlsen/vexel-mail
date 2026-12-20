@@ -2604,6 +2604,13 @@ impl MailApp {
                 self.focus = FocusTarget::Search;
                 self.dirty = true;
             }
+            UiHit::ClearField(target) => {
+                if let Some(input) = self.text_input_mut(target) {
+                    input.clear();
+                }
+                self.focus = target;
+                self.dirty = true;
+            }
             UiHit::SearchClear => {
                 self.search_input.clear();
                 self.list_scroll = 0.0;

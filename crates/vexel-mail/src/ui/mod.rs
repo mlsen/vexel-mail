@@ -215,6 +215,8 @@ pub enum UiHit {
     SearchBox,
     /// The × in the search field.
     SearchClear,
+    /// The × of a dialog's text field: clears the field behind that focus target.
+    ClearField(FocusTarget),
     SelectFolder(FolderSelection),
     SetFilter(ListFilter),
     ToggleThreads,
@@ -1146,4 +1148,16 @@ pub(crate) fn account_color(
             .unwrap_or(0)
     });
     palette[idx % palette.len()]
+}
+
+/// The hit of a text field's × (drawn by `TextInput` once it has text), so it clears the
+/// field instead of only focusing it. Password fields draw an eye there instead.
+pub(crate) fn clear_button_hit(
+    res: &vexel_ui::TextInputDrawResult,
+    input: &vexel_ui::TextInput,
+    target: FocusTarget,
+) -> Option<(UiRect, UiHit)> {
+    res.action_rect
+        .filter(|_| !input.masked && !input.is_empty())
+        .map(|r| (r, UiHit::ClearField(target)))
 }

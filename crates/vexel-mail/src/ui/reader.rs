@@ -1334,6 +1334,11 @@ impl MailRenderer {
                     None,
                 );
                 self.hits.push((find_res.box_rect, UiHit::ReaderFindBox));
+                self.hits.extend(super::clear_button_hit(
+                    &find_res,
+                    &reader_find.input,
+                    FocusTarget::ReaderFind,
+                ));
 
                 let count_lbl = if reader_find.input.text().trim().is_empty() {
                     String::new()
@@ -1784,6 +1789,11 @@ impl MailRenderer {
                     None,
                 );
                 self.hits.push((qr_res.box_rect, UiHit::QuickReplyBox));
+                self.hits.extend(super::clear_button_hit(
+                    &qr_res,
+                    quick_reply_input,
+                    FocusTarget::QuickReply,
+                ));
 
                 let send_r =
                     UiRect::new(reader_x + pad + input_w + 8.0 * s, input_y, send_w, input_h);

@@ -333,6 +333,32 @@ impl MailApp {
         self.dirty = true;
     }
 
+    /// The single-line dialog field behind a focus target, for its × button.
+    fn text_input_mut(&mut self, focus: FocusTarget) -> Option<&mut TextInput> {
+        let ev = &mut self.event_modal;
+        let ct = &mut self.contact_modal;
+        Some(match focus {
+            FocusTarget::EventTitle => &mut ev.title,
+            FocusTarget::EventDate => &mut ev.date,
+            FocusTarget::EventEndDate => &mut ev.end_date,
+            FocusTarget::EventStart => &mut ev.start_time,
+            FocusTarget::EventEnd => &mut ev.end_time,
+            FocusTarget::EventLocation => &mut ev.location,
+            FocusTarget::EventAttendees => &mut ev.attendees,
+            FocusTarget::EventNotes => &mut ev.notes,
+            FocusTarget::ContactName => &mut ct.display_name,
+            FocusTarget::ContactEmail => &mut ct.email,
+            FocusTarget::ContactPhone => &mut ct.phone,
+            FocusTarget::ContactCompany => &mut ct.company,
+            FocusTarget::ContactJobTitle => &mut ct.job_title,
+            FocusTarget::ContactNotes => &mut ct.notes,
+            FocusTarget::FolderName => &mut self.folder_modal.name,
+            FocusTarget::ReaderFind => &mut self.reader_find.input,
+            FocusTarget::QuickReply => &mut self.quick_reply_input,
+            other => return self.settings.form.input_mut(other),
+        })
+    }
+
     /// The mail search, also while the calendar or contacts show their own search.
     pub(crate) fn mail_search(&self) -> &str {
         if self.mode == AppMode::Mail {
