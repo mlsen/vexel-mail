@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use vexel_mail_core::i18n::{t, tf, tn, tnf};
 use vexel_mail_core::{
     count_external_images, parse_message_blocks, EventResponseStatus, FolderRole, Message,
@@ -91,6 +94,9 @@ pub(super) struct ReaderLayoutCache {
     body_max_w: i32,
     scale_tenths: u32,
     blocks: Vec<CachedReaderBlock>,
+    /// Find-bar matches for the last query: searched once per query and layout, not on
+    /// every frame. Replaced together with the layout.
+    find: RefCell<Option<(String, Rc<[ReaderFindMatch]>)>>,
     attachments_y: f32,
     total_h: f32,
 }
@@ -268,14 +274,16 @@ impl MailRenderer {
     }
 
     /// Case-insensitive substring matches across all reader blocks.
-    pub fn reader_find_matches(&self, query: &str) -> Vec<ReaderFindMatch> {
+    pub fn reader_find_matches(&self, query: &str) -> Rc<[ReaderFindMatch]> {
         let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return Vec::new();
-        }
-        let Some(layout) = self.reader_cache.as_ref() else {
-            return Vec::new();
+        let Some(layout) = self.reader_cache.as_ref().filter(|_| !q.is_empty()) else {
+            return Rc::from([]);
         };
+        if let Some((cached_q, hits)) = layout.find.borrow().as_ref() {
+            if *cached_q == q {
+                return hits.clone();
+            }
+        }
         let mut matches = Vec::new();
         for (b_idx, entry) in layout.blocks.iter().enumerate() {
             if entry.plain_text.is_empty() {
@@ -296,6 +304,8 @@ impl MailRenderer {
                 });
             }
         }
+        let matches: Rc<[ReaderFindMatch]> = matches.into();
+        *layout.find.borrow_mut() = Some((q, matches.clone()));
         matches
     }
 
@@ -593,6 +603,7 @@ impl MailRenderer {
                     body_max_w,
                     scale_tenths,
                     blocks,
+                    find: RefCell::new(None),
                     attachments_y,
                     total_h: cur_y + 12.0 * s,
                 });
@@ -601,7 +612,7 @@ impl MailRenderer {
             let find_matches = if reader_find.open {
                 self.reader_find_matches(reader_find.input.text())
             } else {
-                Vec::new()
+                Rc::from([])
             };
             if !find_matches.is_empty() && reader_find.current >= find_matches.len() {
                 reader_find.current = 0;
