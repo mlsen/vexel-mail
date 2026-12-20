@@ -213,6 +213,8 @@ pub enum UiHit {
     SyncBtn,
     AddAccountBtn,
     SearchBox,
+    /// The × in the search field.
+    SearchClear,
     SelectFolder(FolderSelection),
     SetFilter(ListFilter),
     ToggleThreads,

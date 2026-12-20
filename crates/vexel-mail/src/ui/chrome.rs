@@ -254,6 +254,10 @@ impl MailRenderer {
             None,
         );
         self.hits.push((search_res.box_rect, UiHit::SearchBox));
+        // The clear button sits inside the box; later hits win the hit test.
+        if let Some(clear) = search_res.action_rect.filter(|_| !search_input.is_empty()) {
+            self.hits.push((clear, UiHit::SearchClear));
+        }
         if !search_input.focused && search_input.is_empty() && search_w > 160.0 * s {
             // Key cap for the "/" shortcut instead of "[/]" in the placeholder text.
             let kc = 16.0 * s;

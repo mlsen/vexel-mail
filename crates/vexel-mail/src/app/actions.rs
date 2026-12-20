@@ -2543,6 +2543,7 @@ impl MailApp {
                     self.cal_scroll_target = Some(today);
                     self.cal_picked_day = None;
                 }
+                self.swap_search_for_mode(m);
                 self.mode = m;
                 self.focus = FocusTarget::None;
                 self.reload_from_store();
@@ -2599,6 +2600,12 @@ impl MailApp {
             UiHit::SearchBox => {
                 self.focus = FocusTarget::Search;
                 self.dirty = true;
+            }
+            UiHit::SearchClear => {
+                self.search_input.clear();
+                self.list_scroll = 0.0;
+                self.focus = FocusTarget::Search;
+                self.reload_from_store();
             }
             UiHit::SelectFolder(sel) => {
                 if let FolderSelection::CustomFolder {

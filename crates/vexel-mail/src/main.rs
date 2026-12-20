@@ -254,6 +254,7 @@ fn main() {
         contacts_scroll: 0.0,
         compact,
         search_input,
+        parked_searches: Default::default(),
         quick_reply_input,
         compose: ComposeState::new(),
         account_modal: AccountModalState::new(),

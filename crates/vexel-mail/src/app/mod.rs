@@ -226,6 +226,9 @@ pub(crate) struct MailApp {
     pub(crate) sync_limit: usize,
 
     pub(crate) search_input: TextInput,
+    /// Each mode's search text while another mode is shown (Mail, Calendar, Contacts): the
+    /// field is shared, the searches are not.
+    pub(crate) parked_searches: [String; 3],
     pub(crate) quick_reply_input: TextInput,
     pub(crate) compose: ComposeState,
     pub(crate) account_modal: AccountModalState,
@@ -329,6 +332,30 @@ impl MailApp {
         self.dirty = true;
     }
 
+    /// The mail search, also while the calendar or contacts show their own search.
+    pub(crate) fn mail_search(&self) -> &str {
+        if self.mode == AppMode::Mail {
+            self.search_input.text()
+        } else {
+            &self.parked_searches[0]
+        }
+    }
+
+    /// Switches the shared search field to `mode`'s own search text.
+    pub(crate) fn swap_search_for_mode(&mut self, mode: AppMode) {
+        let slot = |m: AppMode| match m {
+            AppMode::Mail => 0,
+            AppMode::Calendar => 1,
+            AppMode::Contacts => 2,
+        };
+        if mode == self.mode {
+            return;
+        }
+        self.parked_searches[slot(self.mode)] = self.search_input.text().to_string();
+        let next = std::mem::take(&mut self.parked_searches[slot(mode)]);
+        self.search_input.set_text(next);
+    }
+
     pub(crate) fn reload_from_store(&mut self) {
         self.accounts = self.store.list_accounts().unwrap_or_default();
         self.account_configs = AppConfig::load_or_default().accounts;
@@ -354,7 +381,7 @@ impl MailApp {
             .query_message_headers_limited(
                 &self.selection,
                 self.filter,
-                self.search_input.text(),
+                self.mail_search(),
                 self.list_limit,
             )
             .unwrap_or_default();
@@ -407,7 +434,7 @@ impl MailApp {
                         (Some(new), Some(old)) => new.folder_id != old.folder_id,
                         _ => true,
                     };
-                if !gone && self.search_input.text().is_empty() {
+                if !gone && self.mail_search().is_empty() {
                     self.selected_message = fresh;
                 } else {
                     // Search narrowed the list: start at its top; a removed mail: neighbour.
