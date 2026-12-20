@@ -1,5 +1,5 @@
 use chrono::{DateTime, TimeZone, Utc};
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::{MessageParser, PartKind};
 
 use crate::i18n::{t, tf};
 use crate::model::MeetingInvite;
@@ -78,14 +78,14 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         .to()
         .into_iter()
         .chain(parsed.cc())
-        .flat_map(|addrs| addrs.iter())
+        .flat_map(|addrs| addrs.mailboxes())
         .filter_map(|a| a.address().map(String::from))
         .collect();
 
     let reply_to: Vec<String> = parsed
         .reply_to()
         .into_iter()
-        .flat_map(|addrs| addrs.iter())
+        .flat_map(|addrs| addrs.mailboxes())
         .filter_map(|a| a.address().map(String::from))
         .collect();
 
@@ -104,11 +104,10 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
     // Only a real text/html part: `body_html()` would convert a text/plain body to HTML,
     // which then hid the plain-text quote/signature detection and doubled the stored size.
     let body_html = parsed
-        .html_part(0)
-        .and_then(|part| match &part.body {
-            mail_parser::PartType::Html(h) => Some(h.to_string()),
-            _ => None,
-        })
+        .html_body()
+        .next()
+        .filter(|part| matches!(part.kind(), PartKind::Html))
+        .and_then(|part| part.text().map(String::from))
         .filter(|h| !h.trim().is_empty());
 
     // Some senders (PayPal's mailing system, for one) put HTML source into the text/plain
@@ -144,12 +143,12 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
             });
         let mime_type = part
             .content_type()
-            .map(|ct| match &ct.c_subtype {
-                Some(sub) => format!("{}/{}", ct.c_type, sub),
-                None => ct.c_type.to_string(),
+            .map(|ct| match ct.subtype() {
+                Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                None => ct.ctype().to_string(),
             })
             .unwrap_or_else(|| "application/octet-stream".into());
-        let data = part.contents().to_vec();
+        let data = part.decoded().into_owned();
         if invite.is_none()
             && (mime_type.eq_ignore_ascii_case("text/calendar")
                 || filename.to_ascii_lowercase().ends_with(".ics"))
@@ -259,9 +258,8 @@ fn thread_ids_of(parsed: &mail_parser::Message<'_>) -> (Option<String>, Vec<Stri
         .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>']));
     let references = parsed
         .references()
-        .as_text_list()
-        .unwrap_or_default()
         .into_iter()
+        .flat_map(|refs| refs.iter())
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>', ' ']))
         .collect();
@@ -702,5 +700,57 @@ mod review_tests {
             .raw_headers
             .as_deref()
             .is_some_and(|h| h.contains("List-Unsubscribe:")));
+    }
+
+    #[test]
+    fn multipart_mail_gives_html_attachments_invite_and_group_members() {
+        let raw = "From: \"Weber, Anna\" <anna@example.de>\r\n\
+To: Team: bo@example.de, cy@example.de;, dan@example.de\r\n\
+Subject: Plan\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"outer\"\r\n\
+\r\n\
+--outer\r\n\
+Content-Type: multipart/alternative; boundary=\"alt\"\r\n\
+\r\n\
+--alt\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Hallo Team\r\n\
+--alt\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<p>Hallo <b>Team</b></p>\r\n\
+--alt--\r\n\
+--outer\r\n\
+Content-Type: application/pdf; name=\"plan.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"../plan.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+JVBERi0xLjQ=\r\n\
+--outer\r\n\
+Content-Type: text/calendar; method=REQUEST\r\n\
+Content-Disposition: attachment; filename=\"invite.ics\"\r\n\
+\r\n\
+BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Planung\r\n\
+DTSTART:20270105T090000Z\r\nDTEND:20270105T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n\
+--outer--\r\n";
+        let parsed = parse_rfc822(raw.as_bytes());
+        assert_eq!(parsed.sender_name, "Weber, Anna");
+        assert_eq!(
+            parsed.recipients,
+            vec!["bo@example.de", "cy@example.de", "dan@example.de"]
+        );
+        assert_eq!(parsed.body_text.trim(), "Hallo Team");
+        assert!(parsed
+            .body_html
+            .as_deref()
+            .is_some_and(|h| h.contains("<b>Team</b>")));
+        let names: Vec<_> = parsed.attachments.iter().map(|a| &a.filename[..]).collect();
+        assert_eq!(names, ["plan.pdf", "invite.ics"]);
+        assert_eq!(parsed.attachments[0].mime_type, "application/pdf");
+        assert_eq!(parsed.attachments[0].data, b"%PDF-1.4");
+        assert_eq!(parsed.attachments[1].mime_type, "text/calendar");
+        assert!(parsed.invite.is_some());
     }
 }
