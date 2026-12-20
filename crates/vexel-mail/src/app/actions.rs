@@ -2144,12 +2144,24 @@ impl MailApp {
             return;
         };
         self.reload_from_store();
-        let ids: Vec<String> = batch.moves.into_iter().map(|(id, _)| id).collect();
-        if let Some(first) = ids.first().cloned() {
+        // Select the restored list rows: with grouped threads, the mails of one conversation
+        // are one row, which is a single selection again, not "2 messages selected".
+        let mut rows: Vec<String> = Vec::new();
+        for (id, _) in batch.moves {
+            let row = self
+                .thread_members
+                .iter()
+                .find(|(_, hidden)| hidden.contains(&id))
+                .map_or(id, |(rep, _)| rep.clone());
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        if let Some(first) = rows.first().cloned() {
             self.selected_id = None;
             self.select_message_by_id(first);
-            if ids.len() > 1 {
-                self.multi_selected = ids.into_iter().collect();
+            if rows.len() > 1 {
+                self.multi_selected = rows.into_iter().collect();
             }
             if let Some(idx) = self.selected_list_position() {
                 self.ensure_list_index_visible(idx);
