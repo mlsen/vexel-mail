@@ -12,6 +12,8 @@ use crate::wizard::WizardStep;
 use super::MailApp;
 
 impl MailApp {
+    /// ↑/↓ walk the recipient suggestions, Enter/Tab take the highlighted one, Esc hides them.
+    /// Returns whether the key was used.
     pub(super) fn handle_autocomplete_key(&mut self, keysym: Keysym, shift: bool) -> bool {
         let raw = match self.focus {
             FocusTarget::ComposeTo => self.compose.to.text(),
@@ -106,6 +108,7 @@ impl MailApp {
         }
     }
 
+    /// Keys while the settings window is open.
     pub(super) fn handle_settings_key(&mut self, keysym: Keysym, utf8: Option<&str>) {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;

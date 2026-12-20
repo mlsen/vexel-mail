@@ -818,6 +818,7 @@ impl MailRenderer {
             }
         }
 
+        // Toolbar after the columns, so content scrolled under it is covered.
         self.render_toolbar(canvas, text, input, search_input, &ctx);
         self.render_statusbar_and_toasts(canvas, text, input, &ctx);
         self.render_compose_modal(canvas, text, input, compose, &ctx);
@@ -995,6 +996,8 @@ impl MailRenderer {
     }
 }
 
+/// Splits `line` into byte ranges that each fit `max_w`, breaking after the last space where
+/// possible (else mid-word). An empty line yields one empty range.
 pub(crate) fn wrap_line_segments(
     text: &mut TextEngine,
     line: &str,

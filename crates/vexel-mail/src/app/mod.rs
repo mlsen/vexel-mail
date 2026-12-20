@@ -1185,6 +1185,7 @@ impl MailApp {
     }
 }
 
+/// "24.12.2026", "24.12.26" or "2026-12-24".
 pub(crate) fn parse_local_date(raw: &str) -> Option<NaiveDate> {
     let raw = raw.trim();
     // `%Y` would read the "26" of "24.12.26" as the year 26.

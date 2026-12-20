@@ -2171,6 +2171,8 @@ fn flush_outbox(
     emit(WorkerEvent::StoreChanged);
 }
 
+/// Puts a mail into the outbox. Attachments are copied next to it: the originals may be moved
+/// or deleted before the connection comes back.
 fn queue_in_outbox(
     store: &MailStore,
     draft: &OutgoingDraft,

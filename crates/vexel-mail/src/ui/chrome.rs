@@ -463,6 +463,7 @@ impl MailRenderer {
     }
 }
 
+/// Status bar text while nothing else is reported: the size of the current view.
 fn idle_status_text(input: &MailRenderInput<'_>) -> String {
     match input.mode {
         AppMode::Mail => {

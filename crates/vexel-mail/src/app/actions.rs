@@ -35,6 +35,8 @@ use super::{
 };
 
 impl MailApp {
+    /// Sends the automatic-reply form to the server (status, both texts and, when scheduled,
+    /// the period, which must end after it starts).
     pub(super) fn save_auto_reply(&mut self) {
         let ar = &mut self.account_modal.auto_reply;
         if ar.loading {
@@ -187,8 +189,6 @@ impl MailApp {
         self.dirty = true;
     }
 
-    /// Esc / ✕: a stray Esc must not throw away a half-written mail, so a compose window with
-    /// content needs a second Esc (the explicit "Verwerfen" button closes immediately).
     /// Month navigation in the mini calendar also moves the agenda: to today in the current
     /// month, otherwise to the first of the shown month.
     pub(super) fn scroll_calendar_to_month(&mut self) {
@@ -224,7 +224,8 @@ impl MailApp {
         self.dirty = true;
     }
 
-    /// ↑/↓ walk the recipient suggestions, Enter/Tab take the highlighted one, Esc hides them.
+    /// Esc / ✕: a stray Esc must not throw away a half-written mail, so a compose window with
+    /// content needs a second Esc (the explicit "Verwerfen" button closes immediately).
     pub(super) fn request_close_compose(&mut self) {
         let draft = self.compose_to_draft();
         if draft.has_content() && !draft.account_id.is_empty() && !self.compose.is_unchanged() {
@@ -960,6 +961,8 @@ impl MailApp {
         }
     }
 
+    /// The account a new mail is sent from: the one whose inbox or folder is open, else the
+    /// one of the mail being read, else the first that can send (on-prem Exchange can't yet).
     pub(super) fn default_compose_account(&self) -> Option<Account> {
         let can_send = |a: &&Account| a.protocol != ProtocolKind::ExchangeOnPrem;
         let by_id = |id: &str| self.accounts.iter().find(|a| a.id == id).filter(can_send);

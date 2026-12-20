@@ -1865,6 +1865,8 @@ fn attachment_chip_rows(
     rows
 }
 
+/// Whom the quick reply goes to: the sender, or for an own mail its first recipient (name
+/// only) and how many more.
 fn quick_reply_party(msg: &Message) -> String {
     if !msg.is_own_mail() || msg.recipients.is_empty() {
         return msg.sender_name.clone();
