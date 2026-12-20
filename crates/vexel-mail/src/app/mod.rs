@@ -440,13 +440,11 @@ impl MailApp {
                 ""
             })
             .unwrap_or_default();
-        if !self
-            .selected_event_id
-            .as_deref()
-            .is_some_and(|id| self.events.iter().any(|e| e.id == id))
-        {
-            self.selected_event_id = self.events.first().map(|e| e.id.clone());
-        }
+        self.selected_event_id = kept_event_selection(
+            self.selected_event_id.take(),
+            &self.events,
+            &self.hidden_calendar_accounts,
+        );
 
         self.contacts = self
             .store
@@ -881,6 +879,15 @@ impl MailApp {
         }
     }
 
+    /// Keeps the selected event, or picks the first visible one when it is gone or hidden.
+    pub(crate) fn keep_event_selection_visible(&mut self) {
+        self.selected_event_id = kept_event_selection(
+            self.selected_event_id.take(),
+            &self.events,
+            &self.hidden_calendar_accounts,
+        );
+    }
+
     /// The outbox as the user sees it: without the mail currently in its undo window, which
     /// the toast already shows.
     pub(crate) fn visible_outbox(&self) -> Vec<OutboxItem> {
@@ -963,11 +970,8 @@ impl MailApp {
         if self.mode == AppMode::Calendar {
             if let Some(day) = self.cal_scroll_target.take() {
                 let s = ui_layout_scale(self.scale.factor() as f32);
-                let visible: Vec<&CalendarEvent> = self
-                    .events
-                    .iter()
-                    .filter(|e| !self.hidden_calendar_accounts.contains(&e.account_id))
-                    .collect();
+                let visible: Vec<&CalendarEvent> =
+                    visible_events(&self.events, &self.hidden_calendar_accounts).collect();
                 self.cal_scroll = match self.cal_view_mode {
                     CalendarViewMode::Week => views::week_scroll_for_day(&visible, day, s),
                     CalendarViewMode::Agenda => views::agenda_offset_for_day(&visible, day, s),
@@ -1348,4 +1352,25 @@ pub(super) fn write_private_preview(html: &str) -> std::io::Result<PathBuf> {
         .open(&path)?;
     f.write_all(html.as_bytes())?;
     Ok(path)
+}
+
+/// Events of calendars the user has not hidden.
+pub(crate) fn visible_events<'a>(
+    events: &'a [CalendarEvent],
+    hidden: &'a HashSet<String>,
+) -> impl Iterator<Item = &'a CalendarEvent> {
+    events.iter().filter(|e| !hidden.contains(&e.account_id))
+}
+
+/// `selected` while it is a visible event, else the first visible one.
+fn kept_event_selection(
+    selected: Option<String>,
+    events: &[CalendarEvent],
+    hidden: &HashSet<String>,
+) -> Option<String> {
+    let mut visible = visible_events(events, hidden);
+    match selected {
+        Some(id) if visible_events(events, hidden).any(|e| e.id == id) => Some(id),
+        _ => visible.next().map(|e| e.id.clone()),
+    }
 }

@@ -237,7 +237,7 @@ fn main() {
         events: Vec::new(),
         selected_event_id: None,
         cal_view_mode: CalendarViewMode::Agenda,
-        hidden_calendar_accounts: HashSet::new(),
+        hidden_calendar_accounts: cfg.hidden_calendar_accounts.iter().cloned().collect(),
         cal_year: today_now.year(),
         cal_month: today_now.month(),
         cal_scroll: 0.0,

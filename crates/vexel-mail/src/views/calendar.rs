@@ -311,7 +311,8 @@ pub fn render_calendar_view(
                     canvas.fill_rounded_rect(cell.x, cell.y, cell.w, cell.h, 5.0 * s, pal.hover);
                 }
             }
-            let has_event = this_date.is_some_and(|td| events.iter().any(|e| e.covers_day(td)));
+            let has_event =
+                this_date.is_some_and(|td| visible_events.iter().any(|e| e.covers_day(td)));
 
             if is_today {
                 canvas.fill_rounded_rect(
@@ -371,8 +372,14 @@ pub fn render_calendar_view(
         pal.ui_font,
         s,
     );
-    let today_count = events.iter().filter(|e| e.covers_day(today)).count();
-    let upcoming_count = events.iter().filter(|e| e.day_span().1 >= today).count();
+    let today_count = visible_events
+        .iter()
+        .filter(|e| e.covers_day(today))
+        .count();
+    let upcoming_count = visible_events
+        .iter()
+        .filter(|e| e.day_span().1 >= today)
+        .count();
     let week_end = today + chrono::Duration::days(6);
     let week_count = events
         .iter()

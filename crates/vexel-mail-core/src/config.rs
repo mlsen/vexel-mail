@@ -339,6 +339,9 @@ pub struct AppConfig {
     /// Local automatic filter rules applied to newly synced inbox messages.
     #[serde(default)]
     pub rules: Vec<MailRule>,
+    /// Accounts whose events the calendar hides.
+    #[serde(default)]
+    pub hidden_calendar_accounts: Vec<String>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
 }
@@ -479,6 +482,7 @@ impl Default for AppConfig {
             undo_send_secs: default_undo_send_secs(),
             group_threads: false,
             rules: Vec::new(),
+            hidden_calendar_accounts: Vec::new(),
             accounts: Vec::new(),
         }
     }

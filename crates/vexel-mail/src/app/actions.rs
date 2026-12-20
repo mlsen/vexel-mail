@@ -3123,6 +3123,11 @@ impl MailApp {
                 if !self.hidden_calendar_accounts.remove(&acc_id) {
                     self.hidden_calendar_accounts.insert(acc_id);
                 }
+                self.keep_event_selection_visible();
+                let mut hidden: Vec<String> =
+                    self.hidden_calendar_accounts.iter().cloned().collect();
+                hidden.sort();
+                self.update_config(|cfg| cfg.hidden_calendar_accounts = hidden);
                 self.dirty = true;
             }
             UiHit::CalendarDay(day) => {
@@ -3130,7 +3135,10 @@ impl MailApp {
                 self.cal_picked_day = Some(day);
                 self.cal_year = day.year();
                 self.cal_month = day.month();
-                if let Some(ev) = self.events.iter().find(|e| e.covers_day(day)) {
+                if let Some(ev) =
+                    super::visible_events(&self.events, &self.hidden_calendar_accounts)
+                        .find(|e| e.covers_day(day))
+                {
                     self.selected_event_id = Some(ev.id.clone());
                 }
                 self.dirty = true;
