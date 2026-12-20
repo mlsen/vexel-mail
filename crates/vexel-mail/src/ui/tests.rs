@@ -1138,6 +1138,7 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
     source_modal.open_for(
         selected_msg.subject.clone(),
         selected_msg.formatted_source(),
+        "note".into(),
     );
     renderer.render(
         &mut canvas,
@@ -1439,4 +1440,14 @@ fn pane_widths_never_invert_on_narrow_windows() {
     }
     let (sb, list) = super::pane_widths(1200.0, 1.0, None, None);
     assert_eq!((sb, list), (212.0, 324.0));
+}
+
+#[test]
+fn source_lines_wrap_without_losing_text() {
+    let mut modal = SourceModalState::new();
+    let long = "äb ".repeat(200) + &"x".repeat(250);
+    modal.open_for("s".into(), format!("A: 1\n\n{long}\n"), String::new());
+    assert_eq!(modal.lines[..2], ["A: 1".to_string(), String::new()]);
+    assert!(modal.lines.iter().all(|l| l.chars().count() <= 96));
+    assert_eq!(modal.lines[2..].concat(), long);
 }

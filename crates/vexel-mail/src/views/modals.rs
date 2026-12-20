@@ -1041,6 +1041,8 @@ pub fn render_outbox_modal(
 pub struct SourceModalState {
     pub open: bool,
     pub subject: String,
+    /// Says what is shown: the stored headers are original, the body is the decoded one.
+    pub note: String,
     pub lines: Vec<String>,
     pub raw: String,
     pub scroll: f32,
@@ -1053,6 +1055,7 @@ impl SourceModalState {
         Self {
             open: false,
             subject: String::new(),
+            note: String::new(),
             lines: Vec::new(),
             raw: String::new(),
             scroll: 0.0,
@@ -1066,33 +1069,31 @@ impl SourceModalState {
         self.scroll = (self.scroll + delta).clamp(0.0, self.max_scroll);
     }
 
-    pub fn open_for(&mut self, subject: String, source: String) {
+    pub fn open_for(&mut self, subject: String, source: String, note: String) {
         self.subject = subject;
+        self.note = note;
         let mut wrapped = Vec::new();
         const MAX_COLS: usize = 96;
         for line in source.lines() {
-            if line.chars().count() <= MAX_COLS {
-                wrapped.push(line.to_string());
-                continue;
-            }
-            let mut rest = line;
-            while rest.chars().count() > MAX_COLS {
-                let split_byte = rest
+            // Byte offsets of every char, once per line: re-counting the rest of a long line
+            // for each chunk was quadratic on one-line HTML bodies.
+            let starts: Vec<usize> = line.char_indices().map(|(i, _)| i).collect();
+            let mut from = 0; // char index where the current row starts
+            while starts.len() - from > MAX_COLS {
+                let split_byte = starts[from + MAX_COLS];
+                let row = &line[starts[from]..split_byte];
+                let break_at = row
                     .char_indices()
-                    .nth(MAX_COLS)
-                    .map(|(i, _)| i)
-                    .unwrap_or(rest.len());
-                let chunk = &rest[..split_byte];
-                let break_at = chunk
-                    .rfind(|c: char| c.is_whitespace() || c == '>' || c == ';')
-                    .filter(|&i| i >= split_byte / 2)
-                    .map(|i| i + rest[i..].chars().next().map_or(1, char::len_utf8))
+                    .rev()
+                    .find(|&(_, c)| c.is_whitespace() || c == '>' || c == ';')
+                    .map(|(i, c)| starts[from] + i + c.len_utf8())
+                    .filter(|&end| end - starts[from] >= row.len() / 2)
                     .unwrap_or(split_byte);
-                wrapped.push(rest[..break_at].to_string());
-                rest = &rest[break_at..];
+                wrapped.push(line[starts[from]..break_at].to_string());
+                from = starts.partition_point(|&i| i < break_at);
             }
-            if !rest.is_empty() {
-                wrapped.push(rest.to_string());
+            if from < starts.len() || line.is_empty() {
+                wrapped.push(line[starts.get(from).copied().unwrap_or(0)..].to_string());
             }
         }
         self.lines = wrapped;
@@ -1238,6 +1239,22 @@ pub fn render_source_modal(
     let fh = 26.0 * s;
     let close_btn_r = UiRect::new(mx0 + mw - 12.0 * s - close_btn_w, fy, close_btn_w, fh);
     let copy_r = UiRect::new(close_btn_r.x - 8.0 * s - copy_w, fy, copy_w, fh);
+    if !modal.note.is_empty() {
+        text.draw_text_ellipsized(
+            canvas,
+            &modal.note,
+            (mx0 + 14.0 * s) as i32,
+            fy as i32,
+            (copy_r.x - mx0 - 26.0 * s).max(0.0) as i32,
+            fh as i32,
+            TextStyle {
+                font_family: pal.ui_font,
+                size: 10.8 * s,
+                color: pal.text_muted,
+                ..TextStyle::default()
+            },
+        );
+    }
     draw_subtle_button(
         canvas,
         text,

@@ -162,6 +162,8 @@ send_item = "Senden"
 scheduled_note = "Geplante Nachrichten gehen zur geplanten Zeit raus, solange VEXEL Mail oder sein Daemon läuft."
 
 [mail.views.source]
-title = "Original & Header"
+title = "Header & Inhalt"
+note_decoded = "Header im Original · Inhalt dekodiert, ohne MIME-Struktur"
+note_rebuilt = "Aus den gespeicherten Feldern nachgebaut – keine Originalquelle"
 copy = "Kopieren"
 close = "Schließen"

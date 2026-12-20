@@ -3352,8 +3352,15 @@ impl MailApp {
             }
             UiHit::ViewSource => {
                 if let Some(msg) = self.selected_message().cloned() {
+                    // Only the headers are stored as received; say so instead of passing the
+                    // decoded body off as the original message.
+                    let note = if msg.raw_headers.is_some() {
+                        t("mail.views.source.note_decoded")
+                    } else {
+                        t("mail.views.source.note_rebuilt")
+                    };
                     self.source_modal
-                        .open_for(msg.subject.clone(), msg.formatted_source());
+                        .open_for(msg.subject.clone(), msg.formatted_source(), note);
                     self.dirty = true;
                 }
             }
