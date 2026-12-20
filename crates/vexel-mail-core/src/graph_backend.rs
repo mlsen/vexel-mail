@@ -564,10 +564,30 @@ impl GraphBackend {
         query: &str,
         top: usize,
     ) -> Result<SyncSummary> {
-        let q = query.trim().replace('"', " ");
-        if q.chars().count() < 2 {
+        // Graph's $search speaks KQL: sender, recipient and subject operators carry over.
+        let terms = crate::store::ServerSearchTerms::parse(query);
+        if terms.is_empty() {
             return Ok(SyncSummary::default());
         }
+        let clean = |v: &str| v.replace('"', " ").trim().to_string();
+        let mut kql = vec![clean(&terms.text)];
+        for (key, values) in [
+            ("from", &terms.from),
+            ("to", &terms.to),
+            ("subject", &terms.subject),
+        ] {
+            for v in values {
+                // A value with spaces cannot be quoted inside $search: search it as text.
+                let v = clean(v);
+                kql.push(if v.contains(char::is_whitespace) {
+                    v
+                } else {
+                    format!("{key}:{v}")
+                });
+            }
+        }
+        kql.retain(|p| !p.is_empty());
+        let q = kql.join(" ");
         let encoded: String = format!("\"{q}\"")
             .bytes()
             .map(|b| match b {

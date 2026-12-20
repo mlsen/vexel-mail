@@ -41,6 +41,14 @@ impl MailStore {
     }
 
     fn init_schema(&self) -> Result<()> {
+        // SQLite's LOWER() folds ASCII only: searching "müller" must find "MÜLLER".
+        self.conn.create_scalar_function(
+            "vx_fold",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
+        )?;
         self.conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -1108,7 +1116,10 @@ impl MailStore {
         let mut clauses: Vec<String> = Vec::new();
         let mut binds: Vec<String> = Vec::new();
 
+        // `in:` names the folder to search: search that one, not the one that is open.
+        let folder_named = search_names_folder(search_query);
         match selection {
+            _ if folder_named => {}
             FolderSelection::UnifiedInbox => {
                 clauses.push("f.role = 'inbox'".into());
             }
@@ -1230,7 +1241,10 @@ impl MailStore {
         let mut clauses: Vec<String> = Vec::new();
         let mut binds: Vec<String> = Vec::new();
 
+        // `in:` names the folder to search: search that one, not the one that is open.
+        let folder_named = search_names_folder(search_query);
         match selection {
+            _ if folder_named => {}
             FolderSelection::UnifiedInbox => {
                 clauses.push("f.role = 'inbox'".into());
             }
@@ -2193,73 +2207,104 @@ impl MailStore {
     }
 }
 
+/// A search operator: the lower-cased key (German aliases mapped) and its value.
+fn search_operator(tok: &str) -> Option<(&'static str, &str)> {
+    let (key, val) = tok.split_once(':')?;
+    let key = match key.to_lowercase().as_str() {
+        "from" | "von" => "from",
+        "to" | "an" => "to",
+        "subject" | "betreff" => "subject",
+        "has" | "hat" => "has",
+        "is" | "ist" => "is",
+        "before" | "vor" => "before",
+        "after" | "nach" => "after",
+        "in" | "folder" | "ordner" => "in",
+        _ => return None,
+    };
+    let v = val.trim_matches('"').trim();
+    // "Re:" or "An:" alone is text, not an operator without a value.
+    (!v.is_empty()).then_some((key, v))
+}
+
+/// True when the search names a folder (`in:`), which then replaces the open folder.
+fn search_names_folder(raw: &str) -> bool {
+    split_search_tokens(raw.trim())
+        .iter()
+        .any(|t| matches!(search_operator(t), Some(("in", _))))
+}
+
+/// `%value%` for `LIKE … ESCAPE '\'`, Unicode-folded, with `%`, `_` and `\` matched literally.
+fn like_pattern(v: &str) -> String {
+    let mut out = String::from("%");
+    for c in v.to_lowercase().chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
 /// Parses structured search operators (`from:`, `to:`, `subject:`, `has:attachment`,
 /// `is:unread`, `is:read`, `is:flagged`, `before:`, `after:`, `in:`/`folder:`) plus free-text
-/// FTS5 terms into SQL WHERE clauses + bound parameters.
+/// FTS5 terms into SQL WHERE clauses + bound parameters. Dates are local days: `after:` from
+/// the start of that day, `before:` up to (not including) it. A date that cannot be read
+/// matches nothing rather than being ignored.
 fn apply_search_query(raw: &str, clauses: &mut Vec<String>, binds: &mut Vec<String>) {
     let tokens = split_search_tokens(raw.trim());
     let mut free_terms: Vec<String> = Vec::new();
     for tok in tokens {
-        if let Some((key, val)) = tok.split_once(':') {
-            let v = val.trim_matches('"').trim();
-            if v.is_empty() {
-                continue;
+        let Some((key, v)) = search_operator(&tok) else {
+            free_terms.push(tok);
+            continue;
+        };
+        match key {
+            "from" => {
+                clauses.push(
+                    "vx_fold(m.sender_name || ' ' || m.sender_email) LIKE ? ESCAPE '\\'".into(),
+                );
+                binds.push(like_pattern(v));
             }
-            match key.to_ascii_lowercase().as_str() {
-                "from" | "von" => {
-                    clauses.push("LOWER(m.sender_name || ' ' || m.sender_email) LIKE ?".into());
-                    binds.push(format!("%{}%", v.to_lowercase()));
-                }
-                "to" | "an" => {
-                    clauses.push("LOWER(m.recipients_json) LIKE ?".into());
-                    binds.push(format!("%{}%", v.to_lowercase()));
-                }
-                "subject" | "betreff" => {
-                    clauses.push("LOWER(m.subject) LIKE ?".into());
-                    binds.push(format!("%{}%", v.to_lowercase()));
-                }
-                "has" | "hat" => match v.to_ascii_lowercase().as_str() {
-                    "attachment" | "attachments" | "anhang" | "file" => {
-                        clauses.push(
-                            "(SELECT COUNT(*) FROM attachments att WHERE att.message_id = m.id) > 0"
-                                .into(),
-                        );
-                    }
-                    "invite" | "termin" => {
-                        clauses.push("m.invite_json IS NOT NULL".into());
-                    }
-                    _ => free_terms.push(tok),
-                },
-                "is" | "ist" => match v.to_ascii_lowercase().as_str() {
-                    "unread" | "ungelesen" => clauses.push("m.unread = 1".into()),
-                    "read" | "gelesen" => clauses.push("m.unread = 0".into()),
-                    "flagged" | "starred" | "stern" | "markiert" => {
-                        clauses.push("m.flagged = 1".into())
-                    }
-                    _ => free_terms.push(tok),
-                },
-                "before" | "vor" => {
-                    if let Some(iso) = parse_search_date_bound(v, false) {
-                        clauses.push("m.received_at < ?".into());
-                        binds.push(iso);
-                    }
-                }
-                "after" | "nach" => {
-                    if let Some(iso) = parse_search_date_bound(v, true) {
-                        clauses.push("m.received_at >= ?".into());
-                        binds.push(iso);
-                    }
-                }
-                "in" | "folder" | "ordner" => {
-                    clauses.push("(LOWER(f.name) LIKE ? OR LOWER(f.role) = ?)".into());
-                    let low = v.to_lowercase();
-                    binds.push(format!("%{low}%"));
-                    binds.push(low);
+            "to" => {
+                clauses.push("vx_fold(m.recipients_json) LIKE ? ESCAPE '\\'".into());
+                binds.push(like_pattern(v));
+            }
+            "subject" => {
+                clauses.push("vx_fold(m.subject) LIKE ? ESCAPE '\\'".into());
+                binds.push(like_pattern(v));
+            }
+            "has" => match v.to_lowercase().as_str() {
+                "attachment" | "attachments" | "anhang" | "file" => clauses.push(
+                    "EXISTS (SELECT 1 FROM attachments att WHERE att.message_id = m.id)".into(),
+                ),
+                "invite" | "termin" => clauses.push("m.invite_json IS NOT NULL".into()),
+                _ => free_terms.push(tok),
+            },
+            "is" => match v.to_lowercase().as_str() {
+                "unread" | "ungelesen" => clauses.push("m.unread = 1".into()),
+                "read" | "gelesen" => clauses.push("m.unread = 0".into()),
+                "flagged" | "starred" | "stern" | "markiert" => {
+                    clauses.push("m.flagged = 1".into())
                 }
                 _ => free_terms.push(tok),
+            },
+            "before" | "after" => match parse_search_date(v).and_then(local_day_start) {
+                Some(iso) => {
+                    clauses.push(if key == "before" {
+                        "m.received_at < ?".into()
+                    } else {
+                        "m.received_at >= ?".into()
+                    });
+                    binds.push(iso);
+                }
+                None => clauses.push("0".into()),
+            },
+            _ => {
+                clauses.push("(vx_fold(f.name) LIKE ? ESCAPE '\\' OR f.role = ?)".into());
+                binds.push(like_pattern(v));
+                binds.push(v.to_lowercase());
             }
-        } else {
-            free_terms.push(tok);
         }
     }
     if let Some(q) = build_fts_query(&free_terms.join(" ")) {
@@ -2267,6 +2312,41 @@ fn apply_search_query(raw: &str, clauses: &mut Vec<String>, binds: &mut Vec<Stri
             "m.id IN (SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?)".into(),
         );
         binds.push(q);
+    }
+}
+
+/// What a server-side search can use of a search: its free text and the sender, recipient
+/// and subject operators (the others only narrow the local list).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ServerSearchTerms {
+    pub text: String,
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    pub subject: Vec<String>,
+}
+
+impl ServerSearchTerms {
+    pub fn parse(raw: &str) -> Self {
+        let mut out = Self::default();
+        let mut text = Vec::new();
+        for tok in split_search_tokens(raw.trim()) {
+            match search_operator(&tok) {
+                Some(("from", v)) => out.from.push(v.to_string()),
+                Some(("to", v)) => out.to.push(v.to_string()),
+                Some(("subject", v)) => out.subject.push(v.to_string()),
+                Some(_) => {}
+                None => text.push(tok.trim_matches('"').to_string()),
+            }
+        }
+        out.text = text.join(" ");
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().chars().count() < 2
+            && self.from.is_empty()
+            && self.to.is_empty()
+            && self.subject.is_empty()
     }
 }
 
@@ -2295,18 +2375,19 @@ fn split_search_tokens(raw: &str) -> Vec<String> {
     out
 }
 
-fn parse_search_date_bound(raw: &str, inclusive_start: bool) -> Option<String> {
-    let date = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        .or_else(|_| chrono::NaiveDate::parse_from_str(raw, "%d.%m.%Y"))
-        .ok()?;
-    let dt = if inclusive_start {
-        date.and_hms_opt(0, 0, 0)?.and_utc()
-    } else {
-        (date + chrono::Duration::days(1))
-            .and_hms_opt(0, 0, 0)?
-            .and_utc()
-    };
-    Some(dt.to_rfc3339())
+fn parse_search_date(raw: &str) -> Option<chrono::NaiveDate> {
+    ["%Y-%m-%d", "%d.%m.%Y", "%Y/%m/%d", "%d.%m.%y"]
+        .iter()
+        .find_map(|f| chrono::NaiveDate::parse_from_str(raw, f).ok())
+}
+
+/// The UTC instant (as stored) at which `date` starts in local time.
+fn local_day_start(date: chrono::NaiveDate) -> Option<String> {
+    use chrono::TimeZone;
+    let local = chrono::Local
+        .from_local_datetime(&date.and_hms_opt(0, 0, 0)?)
+        .earliest()?;
+    Some(local.with_timezone(&Utc).to_rfc3339())
 }
 
 /// Converts user search text into a safe FTS5 prefix query (e.g. `anna roadmap` -> `"anna"* AND "roadmap"*`).
@@ -2538,6 +2619,61 @@ mod tests {
             .find(|i| i.id == "sched")
             .unwrap();
         assert!(again.should_send(Utc::now(), false));
+    }
+
+    #[test]
+    fn search_folds_umlauts_escapes_like_and_reads_operators() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+        let mut msg = store.get_message("msg-1").unwrap().unwrap();
+        msg.id = "m-umlaut".into();
+        msg.remote_uid = "u-umlaut".into();
+        msg.sender_name = "JÖRG MÜLLER".into();
+        msg.subject = "Rabatt 100% sicher".into();
+        msg.attachments.clear();
+        store.upsert_message(&msg).unwrap();
+        let q = |query: &str| {
+            store
+                .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, query)
+                .unwrap()
+                .into_iter()
+                .map(|(m, _)| m.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(q("from:müller"), vec!["m-umlaut"]);
+        assert_eq!(q("subject:100%"), vec!["m-umlaut"]);
+        assert!(
+            q("subject:1_0").is_empty(),
+            "_ is a character, not a wildcard"
+        );
+        assert!(
+            q("before:gestern").is_empty(),
+            "an unreadable date matches nothing"
+        );
+        // "Re:" alone is text, not an empty operator that is dropped.
+        assert_eq!(
+            ServerSearchTerms::parse("Re: von:anna betreff:Q1 is:unread"),
+            ServerSearchTerms {
+                text: "Re:".into(),
+                from: vec!["anna".into()],
+                to: Vec::new(),
+                subject: vec!["Q1".into()],
+            }
+        );
+        // in: searches the named folder even while another one is open.
+        let in_sent = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "in:sent")
+            .unwrap();
+        assert!(in_sent
+            .iter()
+            .all(|(m, _)| m.folder_role == FolderRole::Sent));
+        // before: is exclusive, after: inclusive, both in local days.
+        let day = msg.received_at.with_timezone(&chrono::Local).date_naive();
+        let fmt = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
+        assert!(q(&format!("from:müller after:{}", fmt(day))).contains(&"m-umlaut".to_string()));
+        assert!(q(&format!("from:müller before:{}", fmt(day))).is_empty());
+        let next = day + chrono::Duration::days(1);
+        assert!(q(&format!("from:müller before:{}", fmt(next))).contains(&"m-umlaut".to_string()));
     }
 
     #[test]

@@ -595,10 +595,28 @@ impl ImapBackend {
         query: &str,
         per_folder: usize,
     ) -> Result<SyncSummary> {
-        if query.trim().chars().count() < 2 {
+        // Operators become IMAP criteria (ANDed); is:/before:/in: only narrow the local list.
+        let terms = crate::store::ServerSearchTerms::parse(query);
+        if terms.is_empty() {
             return Ok(SyncSummary::default());
         }
-        let needle = imap_quote(query.trim());
+        let mut parts = Vec::new();
+        if terms.text.trim().chars().count() >= 2 {
+            let needle = imap_quote(terms.text.trim());
+            parts.push(format!(
+                "OR OR SUBJECT {needle} FROM {needle} BODY {needle}"
+            ));
+        }
+        for (key, values) in [
+            ("FROM", &terms.from),
+            ("TO", &terms.to),
+            ("SUBJECT", &terms.subject),
+        ] {
+            for v in values {
+                parts.push(format!("{key} {}", imap_quote(v)));
+            }
+        }
+        let criteria = parts.join(" ");
         let folders: Vec<Folder> = store
             .list_folders()?
             .into_iter()
@@ -612,7 +630,6 @@ impl ImapBackend {
                 session.examine(&folder.remote_name).map_err(|e| {
                     CoreError::Backend(format!("IMAP EXAMINE {}: {e}", folder.remote_name))
                 })?;
-                let criteria = format!("OR OR SUBJECT {needle} FROM {needle} BODY {needle}");
                 // Servers that reject 8-bit search strings without CHARSET get a second try.
                 let hits = session
                     .uid_search(format!("CHARSET UTF-8 {criteria}"))
