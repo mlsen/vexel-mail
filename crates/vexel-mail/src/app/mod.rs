@@ -9,7 +9,6 @@ pub(crate) use input::keysym_to_input_key;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
@@ -45,6 +44,7 @@ use wayland_client::{
 };
 
 use crate::images::RemoteImageCache;
+use crate::picker;
 use crate::settings::{
     account_color_slot, SettingsChange, SettingsPage, SettingsState, SettingsView,
 };
@@ -1276,44 +1276,19 @@ pub(super) enum PickerResult {
     Unavailable,
 }
 
-/// Runs zenity or kdialog (whichever exists) and returns the chosen files. Blocks: call it off
-/// the UI thread.
+/// Shows the desktop's file dialog (see [`crate::picker`]) and returns the chosen files.
+/// Blocks: call it off the UI thread.
 pub(super) fn run_native_file_picker(title: &str, multiple: bool) -> PickerResult {
-    let zenity_title = format!("--title={title}");
-    let mut zenity = vec!["--file-selection", "--separator=\n", zenity_title.as_str()];
-    let mut kdialog = vec!["--getopenfilename", ".", "--title", title];
-    if multiple {
-        zenity.push("--multiple");
-        kdialog.extend(["--multiple", "--separate-output"]);
+    match picker::pick(&picker::Request::Open { title, multiple }) {
+        picker::Picked::Chosen(paths) => PickerResult::Picked(
+            paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        ),
+        picker::Picked::Cancelled => PickerResult::Cancelled,
+        picker::Picked::Unavailable => PickerResult::Unavailable,
     }
-    let attempts: [(&str, &[&str]); 2] = [("zenity", &zenity), ("kdialog", &kdialog)];
-    for (program, args) in attempts {
-        let out = match Command::new(program)
-            .args(args)
-            .current_dir(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
-            .stdin(std::process::Stdio::null())
-            .output()
-        {
-            Ok(out) => out,
-            // Not installed: try the next one.
-            Err(_) => continue,
-        };
-        if !out.status.success() {
-            return PickerResult::Cancelled;
-        }
-        let paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
-        return if paths.is_empty() {
-            PickerResult::Cancelled
-        } else {
-            PickerResult::Picked(paths)
-        };
-    }
-    PickerResult::Unavailable
 }
 
 /// Whether a connection error is one the wizard explains with "check the server addresses"

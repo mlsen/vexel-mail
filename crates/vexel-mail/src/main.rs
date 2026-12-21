@@ -3,6 +3,7 @@ mod cli;
 mod daemon;
 mod images;
 mod instance;
+mod picker;
 mod print;
 mod save;
 mod settings;

@@ -1,10 +1,12 @@
-//! "Anhang speichern unter": native save dialog (zenity/kdialog) and copying, off the UI thread.
-//! Without a dialog program the files go straight to the Downloads folder.
+//! "Anhang speichern unter": the desktop's save dialog (see [`crate::picker`]) and copying, off
+//! the UI thread. Without a dialog program the files go straight to the Downloads folder.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use vexel_mail_core::i18n::{t, tf, tnf};
+
+use crate::picker::{self, Picked, Request};
 
 /// One attachment to save: the cached file and the name it should get.
 #[derive(Debug, Clone)]
@@ -21,23 +23,39 @@ pub fn run_save_job(items: Vec<SaveItem>) -> String {
         [] => t("mail.app.save.none_local"),
         [one] => {
             let suggested = downloads.join(safe_name(&one.filename));
-            match ask_save_path(&suggested) {
-                Dialog::Chosen(target) => match copy_to(&one.source, &target) {
-                    Ok(()) => tf(
-                        "mail.app.save.saved",
-                        &[("path", &target.display().to_string())],
-                    ),
-                    Err(err) => tf("mail.app.save.failed_err", &[("err", &err.to_string())]),
+            let asked = picker::pick(&Request::Save {
+                title: &t("mail.app.save.title_one"),
+                suggested: &suggested,
+            });
+            match asked {
+                Picked::Chosen(paths) => match paths.first() {
+                    Some(target) => match copy_to(&one.source, target) {
+                        Ok(()) => tf(
+                            "mail.app.save.saved",
+                            &[("path", &target.display().to_string())],
+                        ),
+                        Err(err) => tf("mail.app.save.failed_err", &[("err", &err.to_string())]),
+                    },
+                    None => t("mail.app.save.cancelled"),
                 },
-                Dialog::Cancelled => t("mail.app.save.cancelled"),
-                Dialog::Unavailable => save_into_dir(&items, &downloads),
+                Picked::Cancelled => t("mail.app.save.cancelled"),
+                Picked::Unavailable => save_into_dir(&items, &downloads),
             }
         }
-        _ => match ask_directory(&downloads) {
-            Dialog::Chosen(dir) => save_into_dir(&items, &dir),
-            Dialog::Cancelled => t("mail.app.save.cancelled"),
-            Dialog::Unavailable => save_into_dir(&items, &downloads),
-        },
+        _ => {
+            let asked = picker::pick(&Request::Directory {
+                title: &t("mail.app.save.title_many"),
+                start: &downloads,
+            });
+            match asked {
+                Picked::Chosen(dirs) => match dirs.first() {
+                    Some(dir) => save_into_dir(&items, dir),
+                    None => t("mail.app.save.cancelled"),
+                },
+                Picked::Cancelled => t("mail.app.save.cancelled"),
+                Picked::Unavailable => save_into_dir(&items, &downloads),
+            }
+        }
     }
 }
 
@@ -144,86 +162,6 @@ pub fn downloads_dir() -> PathBuf {
     } else {
         home
     }
-}
-
-enum Dialog {
-    Chosen(PathBuf),
-    Cancelled,
-    Unavailable,
-}
-
-fn ask_save_path(suggested: &Path) -> Dialog {
-    let s = suggested.to_string_lossy().into_owned();
-    let title = t("mail.app.save.title_one");
-    run_dialog(&[
-        (
-            "zenity",
-            vec![
-                "--file-selection".into(),
-                "--save".into(),
-                "--confirm-overwrite".into(),
-                format!("--filename={s}"),
-                format!("--title={title}"),
-            ],
-        ),
-        (
-            "kdialog",
-            vec![
-                "--getsavefilename".into(),
-                s.clone(),
-                "--title".into(),
-                title.clone(),
-            ],
-        ),
-    ])
-}
-
-fn ask_directory(start: &Path) -> Dialog {
-    let s = format!("{}/", start.to_string_lossy());
-    let title = t("mail.app.save.title_many");
-    run_dialog(&[
-        (
-            "zenity",
-            vec![
-                "--file-selection".into(),
-                "--directory".into(),
-                format!("--filename={s}"),
-                format!("--title={title}"),
-            ],
-        ),
-        (
-            "kdialog",
-            vec![
-                "--getexistingdirectory".into(),
-                s.clone(),
-                "--title".into(),
-                title.clone(),
-            ],
-        ),
-    ])
-}
-
-fn run_dialog(attempts: &[(&str, Vec<String>)]) -> Dialog {
-    for (program, args) in attempts {
-        let Ok(out) = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-        else {
-            // Not installed: try the next one.
-            continue;
-        };
-        if !out.status.success() {
-            return Dialog::Cancelled;
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return if path.is_empty() {
-            Dialog::Cancelled
-        } else {
-            Dialog::Chosen(PathBuf::from(path))
-        };
-    }
-    Dialog::Unavailable
 }
 
 #[cfg(test)]

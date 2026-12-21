@@ -1286,8 +1286,8 @@ impl MailApp {
             self.set_status(t("mail.app.picker.already_open"));
             return;
         }
-        // The native picker (zenity/kdialog) runs on its own thread: `.output()` on the UI thread
-        // froze the window (no redraws, compositor "not responding") while the dialog was open.
+        // The file dialog runs on its own thread: waiting for it on the UI thread froze the
+        // window (no redraws, compositor "not responding") while the dialog was open.
         let (tx, rx) = std::sync::mpsc::channel();
         let waker = self.waker.clone();
         std::thread::spawn(move || {

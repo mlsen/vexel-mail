@@ -73,13 +73,13 @@ enter_path = "Pfad zur Datei eingeben (kein Dateidialog installiert)"
 file_not_found = "Datei nicht gefunden: {path}"
 attachment_added = "Anhang hinzugefügt: {path}"
 
-# Native file choosers (zenity/kdialog).
+# Native file choosers (vexel-files, zenity, kdialog).
 [mail.app.picker]
 attachment_title = "Anhang auswählen"
 signature_title = "HTML-Signatur wählen"
 already_open = "Dateiauswahl ist bereits geöffnet"
 opened = "Dateiauswahl geöffnet…"
-none_found = "Keine Dateiauswahl gefunden (zenity oder kdialog)"
+none_found = "Keine Dateiauswahl gefunden (vexel-files, zenity oder kdialog)"
 
 # Moving, flagging and marking mails.
 [mail.app.move]
