@@ -745,41 +745,7 @@ impl ImapBackend {
             session
                 .select(from_folder)
                 .map_err(|e| CoreError::Backend(format!("IMAP SELECT {from_folder}: {e}")))?;
-
-            let (has_move, has_uidplus) = session
-                .capabilities()
-                .map(|c| (c.has_str("MOVE"), c.has_str("UIDPLUS")))
-                .unwrap_or((false, false));
-
-            if has_move {
-                session
-                    .uid_mv(remote_uid, to_folder)
-                    .map_err(|e| CoreError::Backend(format!("IMAP UID MOVE failed: {e}")))
-            } else {
-                // Fallback without MOVE: COPY + \Deleted. Only expunge this one UID (UIDPLUS);
-                // a plain EXPUNGE would also purge mails other clients flagged \Deleted on purpose.
-                // Without UIDPLUS the original stays flagged and is hidden by our sync.
-                session
-                    .uid_copy(remote_uid, to_folder)
-                    .map_err(|e| CoreError::Backend(format!("IMAP UID COPY failed: {e}")))
-                    .and_then(|_| {
-                        session
-                            .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
-                            .map(|_| ())
-                            .map_err(|e| {
-                                CoreError::Backend(format!("IMAP UID STORE Deleted failed: {e}"))
-                            })
-                    })
-                    .and_then(|_| {
-                        if has_uidplus {
-                            session.uid_expunge(remote_uid).map(|_| ()).map_err(|e| {
-                                CoreError::Backend(format!("IMAP UID EXPUNGE failed: {e}"))
-                            })
-                        } else {
-                            Ok(())
-                        }
-                    })
-            }
+            move_selected_uid(session, to_folder, remote_uid)
         })
     }
 
@@ -1098,6 +1064,42 @@ impl ImapBackend {
             }
         }
     }
+}
+
+/// Moves one mail of the selected folder to `to_folder`: `UID MOVE`, or without that
+/// extension COPY + `\\Deleted`.
+fn move_selected_uid<T: Read + Write>(
+    session: &mut imap::Session<T>,
+    to_folder: &str,
+    remote_uid: &str,
+) -> Result<()> {
+    let (has_move, has_uidplus) = session
+        .capabilities()
+        .map(|c| (c.has_str("MOVE"), c.has_str("UIDPLUS")))
+        .unwrap_or((false, false));
+
+    if has_move {
+        return session
+            .uid_mv(remote_uid, to_folder)
+            .map_err(|e| CoreError::Backend(format!("IMAP UID MOVE failed: {e}")));
+    }
+    // Only expunge this one UID (UIDPLUS): a plain EXPUNGE would also purge mails other
+    // clients flagged \Deleted on purpose. Without UIDPLUS the original stays flagged and is
+    // hidden by our sync.
+    // The crate sends the mailbox of COPY as given (unlike MOVE and SELECT), so it is quoted
+    // here: "Gesendete Elemente" would otherwise be two arguments.
+    session
+        .uid_copy(remote_uid, imap_quote(to_folder))
+        .map_err(|e| CoreError::Backend(format!("IMAP UID COPY failed: {e}")))?;
+    session
+        .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
+        .map_err(|e| CoreError::Backend(format!("IMAP UID STORE Deleted failed: {e}")))?;
+    if has_uidplus {
+        session
+            .uid_expunge(remote_uid)
+            .map_err(|e| CoreError::Backend(format!("IMAP UID EXPUNGE failed: {e}")))?;
+    }
+    Ok(())
 }
 
 /// What `STATUS` says about a folder, as a key that changes when mail arrives, leaves or is
@@ -1882,6 +1884,31 @@ mod tests {
         assert_eq!(
             seen[1],
             "STATUS \"Rechnungen 2026\" (MESSAGES UIDNEXT UNSEEN)"
+        );
+    }
+
+    #[test]
+    fn moving_without_the_move_extension_quotes_the_target_folder() {
+        let (mut session, server) =
+            scripted_session(vec!["* CAPABILITY IMAP4rev1 UIDPLUS\r\n", "", "", ""]);
+        move_selected_uid(&mut session, "Gel&APY-schte Elemente", "7").unwrap();
+        drop(session);
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "CAPABILITY",
+                "UID COPY 7 \"Gel&APY-schte Elemente\"",
+                "UID STORE 7 +FLAGS.SILENT (\\Deleted)",
+                "UID EXPUNGE 7",
+            ]
+        );
+
+        let (mut session, server) = scripted_session(vec!["* CAPABILITY IMAP4rev1 MOVE\r\n", ""]);
+        move_selected_uid(&mut session, "Sent Items", "7").unwrap();
+        drop(session);
+        assert_eq!(
+            server.join().unwrap(),
+            ["CAPABILITY", "UID MOVE 7 \"Sent Items\""]
         );
     }
 
