@@ -4,6 +4,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use smithay_client_toolkit::shell::WaylandSurface;
 use tracing::warn;
 use vexel_mail_core::i18n::{t, tf, tn, tnf};
 use vexel_mail_core::store::DEFAULT_LIST_LIMIT;
@@ -353,6 +354,51 @@ impl MailApp {
         };
         self.compose.mark_pristine();
         self.dirty = true;
+    }
+
+    /// Later starts of the program end up here (see [`crate::instance`]): the window comes to
+    /// the front if the start brought an activation token, and a `mailto:` link opens compose.
+    pub(crate) fn poll_instance_requests(&mut self) {
+        let Some(rx) = self.instance_rx.as_ref() else {
+            return;
+        };
+        let requests: Vec<_> = rx.try_iter().collect();
+        for request in requests {
+            if let (Some(token), Some(activation)) =
+                (request.activation_token, self.activation.as_ref())
+            {
+                activation.activate::<Self>(self.window.wl_surface(), token);
+            }
+            let Some(uri) = request.mailto else {
+                continue;
+            };
+            if self.context_menu.open {
+                self.context_menu.close();
+            }
+            match parse_mailto_uri(&uri) {
+                Some(_) if self.compose.open => {
+                    self.set_status(t("mail.app.status.mailto_close_first"))
+                }
+                Some(_) if self.any_modal_open() => {
+                    self.set_status(t("mail.app.status.mailto_dialog_open"))
+                }
+                Some(intent) => {
+                    self.show_mail_mode();
+                    self.open_mailto_intent(&intent);
+                }
+                None => self.set_status(tf("mail.app.status.mailto_invalid", &[("url", &uri)])),
+            }
+        }
+    }
+
+    /// Switches to the mail view for an action that belongs there (compose): like a click on
+    /// "Mail", so the shared search field shows the mail search again.
+    pub(super) fn show_mail_mode(&mut self) {
+        if self.mode != AppMode::Mail {
+            self.swap_search_for_mode(AppMode::Mail);
+            self.mode = AppMode::Mail;
+            self.reload_from_store();
+        }
     }
 
     pub(crate) fn restore_failed_draft(&mut self) {
@@ -984,7 +1030,7 @@ impl MailApp {
     pub(super) fn open_compose_new(&mut self) {
         let acc = self.default_compose_account();
         let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
-        self.mode = AppMode::Mail;
+        self.show_mail_mode();
         self.compose.open_new(acc.as_ref(), sig.as_deref());
         self.focus = FocusTarget::ComposeTo;
         self.compose.mark_pristine();
@@ -1069,7 +1115,7 @@ impl MailApp {
             .cloned()
             .or_else(|| self.default_compose_account());
         let sig = acc.as_ref().and_then(|a| self.signature_for(&a.id));
-        self.mode = AppMode::Mail;
+        self.show_mail_mode();
         self.compose.open_new(acc.as_ref(), sig.as_deref());
         self.compose.to.set_text(email);
         self.focus = FocusTarget::ComposeSubject;

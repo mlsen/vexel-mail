@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
+    activation::{ActivationHandler, RequestData},
     compositor::CompositorHandler,
     delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
@@ -69,6 +70,14 @@ impl CompositorHandler for MailApp {
         _: &wl_output::WlOutput,
     ) {
     }
+}
+
+impl ActivationHandler for MailApp {
+    type RequestUdata = ();
+
+    /// The window never asks for tokens of its own: it only uses the one a later start of the
+    /// program hands over (see `poll_instance_requests`).
+    fn new_token(&mut self, _token: String, _data: &RequestData<()>) {}
 }
 
 impl FractionalScaleHandler for MailApp {

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local};
 use smithay_client_toolkit::{
+    activation::ActivationState,
     compositor::CompositorState,
     output::OutputState,
     registry::RegistryState,
@@ -16,7 +17,7 @@ use smithay_client_toolkit::{
     },
     shm::{slot::SlotPool, Shm},
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use vexel_mail_core::i18n::t;
 use vexel_mail_core::store::DEFAULT_LIST_LIMIT;
 use vexel_mail_core::{
@@ -58,9 +59,30 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         error!(error = %e, path = %db_path.display(), "failed to open SQLite cache");
         std::process::exit(1);
     });
-    // Tells a running `vexel-mail daemon` that the window handles notifications, reminders and
-    // the outbox now; released when this process ends.
-    let _gui_lock = instance::acquire_gui_lock(&db_path);
+    // One window per cache: a later start (launcher, a mailto link, a notification's "Open")
+    // hands its request to the running window instead of working on the same database. The
+    // lock also tells a running `vexel-mail daemon` that the window handles notifications,
+    // reminders and the outbox now.
+    let waker = Waker::new();
+    let request = instance::Handoff::from_start(
+        cli.mailto_uri
+            .as_deref()
+            .filter(|_| mailto_intent.is_some()),
+    );
+    let mut gui_lock = match instance::start(&db_path, &request) {
+        instance::Start::Window(lock) => Some(lock),
+        instance::Start::HandedOff => {
+            info!("a window is already open for this cache; handed the request to it");
+            return;
+        }
+        instance::Start::Unreachable => {
+            warn!("another window holds this cache but does not answer; opening a second one");
+            None
+        }
+    };
+    let instance_rx = gui_lock
+        .as_mut()
+        .and_then(|lock| lock.listen(&db_path, waker.clone()));
 
     let active_accounts = if cli.demo {
         Vec::new()
@@ -110,7 +132,6 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
     let pool = SlotPool::new((init_w * init_h * 4 * 2) as usize, &shm)
         .expect("failed to allocate initial wl_shm pool");
 
-    let waker = Waker::new();
     let worker = SyncWorker::spawn(
         db_path.clone(),
         attachments_dir,
@@ -151,6 +172,8 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         store,
         worker,
         waker,
+        instance_rx,
+        activation: ActivationState::bind(&globals, &qh).ok(),
         syncing: !active_accounts.is_empty(),
         last_sync: None,
         accounts: Vec::new(),
@@ -304,6 +327,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
             w.drain();
         }
         app.drain_worker_events();
+        app.poll_instance_requests();
         app.restore_failed_draft();
         app.tick_undo();
         app.tick_pending_send();
@@ -387,6 +411,10 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
             }
         }
     }
+
+    // The window is gone: a start from now on opens a new one instead of handing its request
+    // to this process, which only finishes its queued work.
+    drop(gui_lock);
 
     // A delete/archive still inside its undo window is carried out now; give the worker a
     // moment to reach the server.

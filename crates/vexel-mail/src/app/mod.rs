@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use smithay_client_toolkit::{
+    activation::ActivationState,
     compositor::{CompositorState, FrameCallbackData},
     output::OutputState,
     registry::RegistryState,
@@ -133,6 +134,10 @@ pub(crate) struct MailApp {
     store: MailStore,
     worker: SyncWorker,
     waker: Option<Waker>,
+    /// Requests of later starts of the program (a mailto link, "come to the front").
+    instance_rx: Option<std::sync::mpsc::Receiver<crate::instance::Handoff>>,
+    /// xdg-activation, to come to the front with the token such a start brings along.
+    activation: Option<ActivationState>,
     syncing: bool,
     /// "10:14" of the last finished sync, for the sync button.
     last_sync: Option<String>,
