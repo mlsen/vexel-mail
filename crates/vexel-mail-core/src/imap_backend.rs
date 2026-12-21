@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use imap::extensions::idle::WaitOutcome;
-use imap::types::{Flag, NameAttribute};
+use imap::types::{Flag, NameAttribute, StatusAttribute, UnsolicitedResponse};
 use lettre::message::header::{ContentDisposition, ContentTransferEncoding, ContentType};
 use lettre::message::{Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
@@ -298,17 +299,12 @@ impl ImapBackend {
             let limit = sync_limit_for_role(folder.role, max_per_folder);
             let mut new_status_key = None;
             if matches!(folder.role, FolderRole::Spam | FolderRole::Custom) {
-                match session.status(&folder.remote_name, "(MESSAGES UIDNEXT)") {
-                    Ok(mb) => {
-                        let key = format!("{}:{}", mb.exists, mb.uid_next.unwrap_or(0));
-                        if store.folder_status_key(&folder.id)?.as_deref() == Some(key.as_str()) {
-                            continue;
-                        }
-                        new_status_key = Some(key);
+                // No key (STATUS failed or was not understood): sync the folder to be safe.
+                if let Some(key) = folder_status_key(&mut session, &folder.remote_name) {
+                    if store.folder_status_key(&folder.id)?.as_deref() == Some(key.as_str()) {
+                        continue;
                     }
-                    Err(err) => {
-                        debug!(folder = %folder.remote_name, error = %err, "IMAP STATUS failed");
-                    }
+                    new_status_key = Some(key);
                 }
             }
             match self.sync_folder_with_session(&mut session, store, attachments_dir, folder, limit)
@@ -1104,6 +1100,46 @@ impl ImapBackend {
     }
 }
 
+/// What `STATUS` says about a folder, as a key that changes when mail arrives, leaves or is
+/// read elsewhere; `None` if the server gave no usable answer.
+///
+/// The `imap` crate does not return the answer of `STATUS`: it parses `* STATUS …` as an
+/// unsolicited response and hands back an empty `Mailbox`, so the values are taken from the
+/// session's unsolicited queue.
+fn folder_status_key<T: Read + Write>(
+    session: &mut imap::Session<T>,
+    remote_name: &str,
+) -> Option<String> {
+    // Whatever queued up before (EXISTS/RECENT of earlier commands) is not this answer.
+    while session.unsolicited_responses.try_recv().is_ok() {}
+    if let Err(err) = session.status(remote_name, "(MESSAGES UIDNEXT UNSEEN)") {
+        debug!(folder = %remote_name, error = %err, "IMAP STATUS failed");
+        return None;
+    }
+    let mut key = None;
+    while let Ok(resp) = session.unsolicited_responses.try_recv() {
+        if let UnsolicitedResponse::Status { attributes, .. } = resp {
+            key = status_key_from(&attributes).or(key);
+        }
+    }
+    key
+}
+
+/// `messages:uidnext:unseen` from the attributes of a `STATUS` answer; `None` unless it at
+/// least counts the messages.
+fn status_key_from(attributes: &[StatusAttribute]) -> Option<String> {
+    let (mut messages, mut uid_next, mut unseen) = (None, 0, 0);
+    for attr in attributes {
+        match attr {
+            StatusAttribute::Messages(n) => messages = Some(*n),
+            StatusAttribute::UidNext(n) => uid_next = *n,
+            StatusAttribute::Unseen(n) => unseen = *n,
+            _ => {}
+        }
+    }
+    Some(format!("{}:{uid_next}:{unseen}", messages?))
+}
+
 /// IMAP quoted string (RFC 3501): backslash and double quote escaped, line breaks dropped.
 fn imap_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -1771,6 +1807,103 @@ mod tests {
             classify_imap_folder("CustomOutbox", &[NameAttribute::Custom("\\Sent".into())]),
             FolderRole::Sent
         );
+    }
+
+    /// A scripted IMAP server on localhost. After the greeting and the login, each further
+    /// command gets the next entry of `answers` (untagged lines, may be empty) and a tagged
+    /// `OK`. The handle yields the commands it saw, without their tags.
+    fn scripted_session(
+        answers: Vec<&'static str>,
+    ) -> (
+        imap::Session<TcpStream>,
+        std::thread::JoinHandle<Vec<String>>,
+    ) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            stream.write_all(b"* OK ready\r\n").unwrap();
+            let mut answers = answers.into_iter();
+            let mut seen = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                let untagged = if cmd.starts_with("LOGIN ") {
+                    ""
+                } else {
+                    seen.push(cmd.to_string());
+                    answers.next().unwrap_or("")
+                };
+                let reply = format!("{untagged}{tag} OK done\r\n");
+                if stream.write_all(reply.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            seen
+        });
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut client = imap::Client::new(tcp);
+        client.read_greeting().unwrap();
+        let session = client.login("user", "secret").map_err(|(e, _)| e).unwrap();
+        (session, server)
+    }
+
+    #[test]
+    fn the_status_key_comes_from_the_servers_answer() {
+        let (mut session, server) = scripted_session(vec![
+            "* STATUS \"Rechnungen 2026\" (MESSAGES 10 UIDNEXT 11 UNSEEN 2)\r\n",
+            "* STATUS \"Rechnungen 2026\" (MESSAGES 10 UIDNEXT 11 UNSEEN 2)\r\n",
+            "* STATUS \"Rechnungen 2026\" (MESSAGES 11 UIDNEXT 12 UNSEEN 3)\r\n",
+            "",
+        ]);
+        // The crate's own return value is empty, whatever the server said.
+        let mb = session
+            .status("Rechnungen 2026", "(MESSAGES UIDNEXT UNSEEN)")
+            .unwrap();
+        assert_eq!((mb.exists, mb.uid_next), (0, None));
+        assert_eq!(
+            folder_status_key(&mut session, "Rechnungen 2026").as_deref(),
+            Some("10:11:2")
+        );
+        assert_eq!(
+            folder_status_key(&mut session, "Rechnungen 2026").as_deref(),
+            Some("11:12:3"),
+            "new mail changes the key"
+        );
+        assert_eq!(folder_status_key(&mut session, "Rechnungen 2026"), None);
+        drop(session);
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen[1],
+            "STATUS \"Rechnungen 2026\" (MESSAGES UIDNEXT UNSEEN)"
+        );
+    }
+
+    #[test]
+    fn status_answers_become_a_change_key() {
+        let attrs = [
+            StatusAttribute::Messages(10),
+            StatusAttribute::UidNext(11),
+            StatusAttribute::UidValidity(1408806928),
+            StatusAttribute::Unseen(2),
+        ];
+        assert_eq!(status_key_from(&attrs).as_deref(), Some("10:11:2"));
+        // Read elsewhere: same mails, other key.
+        let read = [
+            StatusAttribute::Messages(10),
+            StatusAttribute::UidNext(11),
+            StatusAttribute::Unseen(1),
+        ];
+        assert_eq!(status_key_from(&read).as_deref(), Some("10:11:1"));
+        // An answer without a message count says nothing: the folder is synced.
+        assert_eq!(status_key_from(&[StatusAttribute::UidNext(11)]), None);
+        assert_eq!(status_key_from(&[]), None);
     }
 
     #[test]
