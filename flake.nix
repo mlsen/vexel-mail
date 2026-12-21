@@ -15,6 +15,15 @@
       #   vexel-mail.lib.mkPackage { inherit pkgs; }
       lib.mkPackage = { pkgs }: import ./nix/package.nix { inherit pkgs; };
 
+      # `pkgs.vexel-mail` for system flakes: nixpkgs.overlays = [ vexel-mail.overlays.default ];
+      overlays.default = final: _prev: {
+        vexel-mail = import ./nix/package.nix { pkgs = final; };
+      };
+
+      # `programs.vexel-mail.enable = true;`: package, mailto: handler and the background
+      # daemon as a user service (see nix/module.nix).
+      nixosModules.default = import ./nix/module.nix { inherit (self.lib) mkPackage; };
+
       packages = forAllSystems (pkgs: {
         default = import ./nix/package.nix { inherit pkgs; };
 

@@ -64,11 +64,20 @@ pkgs.rustPlatform.buildRustPackage {
       $out/share/applications/vexel-mail.desktop
     install -Dm644 assets/vexel-mail.svg \
       $out/share/icons/hicolor/scalable/apps/vexel-mail.svg
-    # Spell checking: hunspell with German/English dictionaries as a fallback (suffix: a
-    # checker and dictionaries installed on the system win).
+    # Helpers the client runs, as a fallback (suffix: what is installed on the system wins):
+    # hunspell with German/English dictionaries for spell checking, secret-tool so passwords
+    # and tokens go to the Secret Service (GNOME Keyring on VEXEL OS, KWallet, KeePassXC)
+    # instead of the 0600 file, notify-send and xdg-open/xdg-mime.
     wrapProgram $out/bin/vexel-mail \
       --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}" \
-      --suffix PATH : "${lib.makeBinPath [ pkgs.hunspell ]}" \
+      --suffix PATH : "${
+        lib.makeBinPath [
+          pkgs.hunspell
+          pkgs.libsecret
+          pkgs.libnotify
+          pkgs.xdg-utils
+        ]
+      }" \
       --suffix DICPATH : "${pkgs.hunspellDicts.de_DE}/share/hunspell:${pkgs.hunspellDicts.en_US}/share/hunspell"
   '';
 
