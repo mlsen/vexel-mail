@@ -18,6 +18,47 @@ pub const DEFAULT_LIST_LIMIT: usize = 250;
 
 pub const DEMO_ACCOUNT_IDS: &[&str] = &["acc-m365", "acc-imap", "acc-ews"];
 
+/// Indexes for the queries behind every refresh of the window (see `init_schema`). The partial
+/// ones only apply to queries that spell their condition out (`unread = 1`, not a parameter).
+const PERF_INDEXES: &[&str] = &[
+    // Unified lists: newest first across folders, filtered without touching the rows.
+    "CREATE INDEX IF NOT EXISTS idx_messages_time
+        ON messages(received_at DESC, folder_id, account_id, unread, flagged)",
+    // Unread counters per folder and account, and the "unread" filter.
+    "CREATE INDEX IF NOT EXISTS idx_messages_unread
+        ON messages(folder_id, received_at DESC, account_id) WHERE unread = 1",
+    "CREATE INDEX IF NOT EXISTS idx_messages_flagged
+        ON messages(received_at DESC, folder_id) WHERE flagged = 1",
+    // The mails rules have not seen yet: normally none, found without a table scan.
+    "CREATE INDEX IF NOT EXISTS idx_messages_rules_unchecked
+        ON messages(id) WHERE rules_checked = 0",
+];
+
+const SQL_LIST_FOLDERS: &str = r#"
+    SELECT f.id, f.account_id, f.name, f.remote_name, f.role,
+           (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id AND m.unread = 1)
+    FROM folders f
+    ORDER BY f.account_id, f.name
+"#;
+
+// CROSS JOIN fixes the join order: the few inbox folders first, then their unread mails from
+// the partial index (left to itself the planner walked every message).
+const SQL_ACCOUNT_UNREAD_COUNTS: &str = r#"
+    SELECT m.account_id, COUNT(*)
+    FROM folders f
+    CROSS JOIN messages m ON m.folder_id = f.id
+    WHERE f.role = 'inbox' AND m.unread = 1
+    GROUP BY m.account_id
+"#;
+
+const SQL_COUNT_UNREAD_INBOX: &str = "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'inbox' AND m.unread = 1";
+const SQL_COUNT_FLAGGED: &str = "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.flagged = 1 AND f.role != 'trash'";
+const SQL_COUNT_DRAFTS: &str =
+    "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'drafts'";
+const SQL_COUNT_SENT: &str =
+    "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'sent'";
+const SQL_RULES_UNCHECKED: &str = "SELECT id FROM messages WHERE rules_checked = 0";
+
 pub struct MailStore {
     conn: Connection,
 }
@@ -285,6 +326,16 @@ impl MailStore {
                 "#,
             )?;
             tx.commit()?;
+        }
+        // The window reads the list, the folder tree and the counters again after every change.
+        // Without these, each of those queries walked the whole messages table (bodies
+        // included) or sorted all of it: most of a second per refresh on a large cache.
+        // Best effort: another process may be creating them right now, and `open` must not
+        // fail over a missing optimisation (the next start tries again).
+        for sql in PERF_INDEXES {
+            if let Err(err) = self.conn.execute(sql, []) {
+                tracing::warn!(error = %err, "could not create a cache index");
+            }
         }
         let version: i64 = self
             .conn
@@ -565,14 +616,7 @@ impl MailStore {
     }
 
     pub fn list_folders(&self) -> Result<Vec<Folder>> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT f.id, f.account_id, f.name, f.remote_name, f.role,
-                   (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id AND m.unread = 1)
-            FROM folders f
-            ORDER BY f.account_id, f.name
-            "#,
-        )?;
+        let mut stmt = self.conn.prepare(SQL_LIST_FOLDERS)?;
         let rows = stmt.query_map([], |row| {
             let role_s: String = row.get(4)?;
             let unread: i64 = row.get(5)?;
@@ -1113,73 +1157,7 @@ impl MailStore {
         search_query: &str,
         limit: usize,
     ) -> Result<Vec<(Message, usize)>> {
-        let mut clauses: Vec<String> = Vec::new();
-        let mut binds: Vec<String> = Vec::new();
-
-        // `in:` names the folder to search: search that one, not the one that is open.
-        let folder_named = search_names_folder(search_query);
-        match selection {
-            _ if folder_named => {}
-            FolderSelection::UnifiedInbox => {
-                clauses.push("f.role = 'inbox'".into());
-            }
-            FolderSelection::UnifiedFlagged => {
-                clauses.push("m.flagged = 1".into());
-                clauses.push("f.role != 'trash'".into());
-            }
-            FolderSelection::UnifiedSent => {
-                clauses.push("f.role = 'sent'".into());
-            }
-            FolderSelection::UnifiedDrafts => {
-                clauses.push("f.role = 'drafts'".into());
-            }
-            FolderSelection::UnifiedArchive => {
-                clauses.push("f.role = 'archive'".into());
-            }
-            FolderSelection::UnifiedTrash => {
-                clauses.push("f.role = 'trash'".into());
-            }
-            FolderSelection::AccountInbox(acc_id) => {
-                clauses.push("m.account_id = ?".into());
-                binds.push(acc_id.clone());
-                clauses.push("f.role = 'inbox'".into());
-            }
-            FolderSelection::CustomFolder { folder_id, .. } => {
-                clauses.push("m.folder_id = ?".into());
-                binds.push(folder_id.clone());
-            }
-        }
-
-        match filter {
-            ListFilter::All => {}
-            ListFilter::Unread => clauses.push("m.unread = 1".into()),
-            ListFilter::Flagged => clauses.push("m.flagged = 1".into()),
-        }
-
-        apply_search_query(search_query, &mut clauses, &mut binds);
-
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
-
-        let sql = format!(
-            r#"
-            SELECT
-                m.id, m.account_id, a.protocol, m.folder_id, f.role, m.remote_uid,
-                m.sender_name, m.sender_email, m.subject, m.snippet,
-                m.received_at, m.unread, m.flagged,
-                (SELECT COUNT(*) FROM attachments att WHERE att.message_id = m.id),
-                CASE WHEN f.role IN ('sent', 'drafts') THEN m.recipients_json ELSE '[]' END
-            FROM messages m
-            JOIN accounts a ON a.id = m.account_id
-            JOIN folders f ON f.id = m.folder_id
-            {where_sql}
-            ORDER BY m.received_at DESC
-            LIMIT {limit}
-            "#
-        );
+        let (sql, binds) = header_list_sql(selection, filter, search_query, limit);
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
@@ -1485,9 +1463,7 @@ impl MailStore {
 
     /// Ids of the mails mail rules have not looked at yet (arrived since the last pass).
     pub fn rules_unchecked_ids(&self) -> Result<std::collections::HashSet<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM messages WHERE rules_checked = 0")?;
+        let mut stmt = self.conn.prepare(SQL_RULES_UNCHECKED)?;
         let ids = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<_, _>>()?;
@@ -1518,15 +1494,7 @@ impl MailStore {
     }
 
     pub fn account_unread_counts(&self) -> Result<HashMap<String, usize>> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT m.account_id, COUNT(*)
-            FROM messages m
-            JOIN folders f ON f.id = m.folder_id
-            WHERE f.role = 'inbox' AND m.unread = 1
-            GROUP BY m.account_id
-            "#,
-        )?;
+        let mut stmt = self.conn.prepare(SQL_ACCOUNT_UNREAD_COUNTS)?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -2179,26 +2147,11 @@ impl MailStore {
     }
 
     pub fn counts(&self) -> Result<MailboxCounts> {
-        let unread_inbox: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'inbox' AND m.unread = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        let flagged_total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.flagged = 1 AND f.role != 'trash'",
-            [],
-            |r| r.get(0),
-        )?;
-        let drafts_total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'drafts'",
-            [],
-            |r| r.get(0),
-        )?;
-        let sent_total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'sent'",
-            [],
-            |r| r.get(0),
-        )?;
+        let count = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+        let unread_inbox = count(SQL_COUNT_UNREAD_INBOX)?;
+        let flagged_total = count(SQL_COUNT_FLAGGED)?;
+        let drafts_total = count(SQL_COUNT_DRAFTS)?;
+        let sent_total = count(SQL_COUNT_SENT)?;
 
         Ok(MailboxCounts {
             unread_inbox: unread_inbox.max(0) as usize,
@@ -2207,6 +2160,83 @@ impl MailStore {
             sent_total: sent_total.max(0) as usize,
         })
     }
+}
+
+/// The mail list query of [`MailStore::query_message_headers_limited`] and its parameters.
+fn header_list_sql(
+    selection: &FolderSelection,
+    filter: ListFilter,
+    search_query: &str,
+    limit: usize,
+) -> (String, Vec<String>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut binds: Vec<String> = Vec::new();
+
+    // `in:` names the folder to search: search that one, not the one that is open.
+    let folder_named = search_names_folder(search_query);
+    match selection {
+        _ if folder_named => {}
+        FolderSelection::UnifiedInbox => {
+            clauses.push("f.role = 'inbox'".into());
+        }
+        FolderSelection::UnifiedFlagged => {
+            clauses.push("m.flagged = 1".into());
+            clauses.push("f.role != 'trash'".into());
+        }
+        FolderSelection::UnifiedSent => {
+            clauses.push("f.role = 'sent'".into());
+        }
+        FolderSelection::UnifiedDrafts => {
+            clauses.push("f.role = 'drafts'".into());
+        }
+        FolderSelection::UnifiedArchive => {
+            clauses.push("f.role = 'archive'".into());
+        }
+        FolderSelection::UnifiedTrash => {
+            clauses.push("f.role = 'trash'".into());
+        }
+        FolderSelection::AccountInbox(acc_id) => {
+            clauses.push("m.account_id = ?".into());
+            binds.push(acc_id.clone());
+            clauses.push("f.role = 'inbox'".into());
+        }
+        FolderSelection::CustomFolder { folder_id, .. } => {
+            clauses.push("m.folder_id = ?".into());
+            binds.push(folder_id.clone());
+        }
+    }
+
+    match filter {
+        ListFilter::All => {}
+        ListFilter::Unread => clauses.push("m.unread = 1".into()),
+        ListFilter::Flagged => clauses.push("m.flagged = 1".into()),
+    }
+
+    apply_search_query(search_query, &mut clauses, &mut binds);
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+
+    let sql = format!(
+        r#"
+        SELECT
+            m.id, m.account_id, a.protocol, m.folder_id, f.role, m.remote_uid,
+            m.sender_name, m.sender_email, m.subject, m.snippet,
+            m.received_at, m.unread, m.flagged,
+            (SELECT COUNT(*) FROM attachments att WHERE att.message_id = m.id),
+            CASE WHEN f.role IN ('sent', 'drafts') THEN m.recipients_json ELSE '[]' END
+        FROM messages m
+        JOIN accounts a ON a.id = m.account_id
+        JOIN folders f ON f.id = m.folder_id
+        {where_sql}
+        ORDER BY m.received_at DESC
+        LIMIT {limit}
+        "#
+    );
+    (sql, binds)
 }
 
 /// A search operator: the lower-cased key (German aliases mapped) and its value.
@@ -2462,6 +2492,92 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fts_rows, msg_rows);
+    }
+
+    /// The steps of `EXPLAIN QUERY PLAN` for `sql`, one per line.
+    fn query_plan(store: &MailStore, sql: &str, binds: &[String]) -> String {
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let steps: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(binds.iter()), |r| r.get(3))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        steps.join("\n")
+    }
+
+    /// A step that reads every row of the messages table itself (not one of its indexes).
+    fn scans_messages_table(plan: &str) -> bool {
+        plan.lines()
+            .any(|l| matches!(l.trim(), "SCAN m" | "SCAN messages"))
+    }
+
+    #[test]
+    fn refresh_queries_use_indexes_instead_of_walking_the_cache() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+        for (selection, filter) in [
+            (FolderSelection::UnifiedInbox, ListFilter::All),
+            (FolderSelection::UnifiedInbox, ListFilter::Unread),
+            (FolderSelection::UnifiedSent, ListFilter::All),
+            (FolderSelection::UnifiedDrafts, ListFilter::All),
+            (FolderSelection::UnifiedFlagged, ListFilter::All),
+            (
+                FolderSelection::AccountInbox("acc-imap".into()),
+                ListFilter::All,
+            ),
+        ] {
+            let (sql, binds) = header_list_sql(&selection, filter, "", DEFAULT_LIST_LIMIT);
+            let plan = query_plan(&store, &sql, &binds);
+            assert!(
+                !plan.contains("TEMP B-TREE FOR ORDER BY") && !scans_messages_table(&plan),
+                "{selection:?}/{filter:?} sorts or scans all mails:\n{plan}"
+            );
+        }
+        for sql in [
+            SQL_LIST_FOLDERS,
+            SQL_ACCOUNT_UNREAD_COUNTS,
+            SQL_COUNT_UNREAD_INBOX,
+            SQL_COUNT_FLAGGED,
+            SQL_COUNT_DRAFTS,
+            SQL_COUNT_SENT,
+            SQL_RULES_UNCHECKED,
+        ] {
+            let plan = query_plan(&store, sql, &[]);
+            assert!(
+                !scans_messages_table(&plan),
+                "{sql}\nscans all mails:\n{plan}"
+            );
+            // Counting must not have to open the rows (they hold the bodies).
+            assert!(
+                plan.lines()
+                    .filter(|l| l.contains(" m ") || l.contains(" messages "))
+                    .all(|l| l.contains("COVERING INDEX")),
+                "{sql}\nreads mail rows:\n{plan}"
+            );
+        }
+
+        // The counters still say what the mails say.
+        let inbox = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::Unread, "")
+            .unwrap();
+        let mut expected: HashMap<String, usize> = HashMap::new();
+        for (m, _) in &inbox {
+            *expected.entry(m.account_id.clone()).or_default() += 1;
+        }
+        assert!(!expected.is_empty());
+        assert_eq!(store.account_unread_counts().unwrap(), expected);
+        assert_eq!(store.counts().unwrap().unread_inbox, inbox.len());
+        let unread_by_folder: usize = store
+            .list_folders()
+            .unwrap()
+            .iter()
+            .filter(|f| f.role == FolderRole::Inbox)
+            .map(|f| f.unread_count)
+            .sum();
+        assert_eq!(unread_by_folder, inbox.len());
     }
 
     #[test]
