@@ -221,7 +221,9 @@ impl RemoteImageCache {
                         guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                let decoded = fetch_and_decode(&url);
+                // A decoder panicking on a hostile image must not take the worker with it:
+                // four such images would end remote images for the session.
+                let decoded = std::panic::catch_unwind(|| fetch_and_decode(&url)).unwrap_or(None);
                 if tx.send((url, decoded)).is_err() {
                     return;
                 }
@@ -491,6 +493,10 @@ fn decode_gif(bytes: &[u8]) -> Option<DecodedImage> {
             break;
         }
         let cols = fw.min((w as usize).saturating_sub(left));
+        if cols == 0 {
+            // The frame lies beside the logical screen: nothing of it is visible.
+            break;
+        }
         let src = frame.buffer.get(y * fw * 4..(y * fw + cols) * 4)?;
         let dst = (ty * w as usize + left) * 4;
         rgba[dst..dst + cols * 4].copy_from_slice(src);
@@ -564,6 +570,33 @@ mod tests {
         let img = decode_image_bytes(&buf).expect("valid gif");
         assert_eq!((img.width, img.height), (2, 1));
         assert_eq!(&img.rgba[..8], &[255, 0, 0, 255, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_gif_frame_outside_the_screen_does_not_panic() {
+        let gif_with_frame_at = |left: u16, top: u16| {
+            let mut buf = Vec::new();
+            {
+                let mut enc = gif::Encoder::new(&mut buf, 2, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
+                let frame = gif::Frame {
+                    left,
+                    top,
+                    width: 2,
+                    height: 1,
+                    buffer: std::borrow::Cow::Borrowed(&[0, 1]),
+                    ..gif::Frame::default()
+                };
+                enc.write_frame(&frame).unwrap();
+            }
+            buf
+        };
+        // Right of the screen (this used to index past the pixel buffer), below it, and
+        // half on it.
+        for (left, top) in [(5, 0), (0, 3), (1, 0)] {
+            let img = decode_image_bytes(&gif_with_frame_at(left, top)).expect("first frame");
+            assert_eq!((img.width, img.height), (2, 1));
+            assert_eq!(img.rgba.len(), 8);
+        }
     }
 
     #[test]
