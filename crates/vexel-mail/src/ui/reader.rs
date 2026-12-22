@@ -2,15 +2,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use vexel_mail_core::i18n::{t, tf, tn, tnf};
-use vexel_mail_core::{
-    count_external_images, parse_message_blocks, EventResponseStatus, FolderRole, Message,
-    RichBlock,
-};
+use vexel_mail_core::rich_html::parse_message_blocks_quoted;
+use vexel_mail_core::{count_external_images, EventResponseStatus, FolderRole, Message, RichBlock};
 use vexel_protocol::Theme;
 use vexel_ui::{
     Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle, UiRect,
 };
 
+use super::quote_fold::{is_forward_subject, quoted_tail_start, signature_blocks};
 use super::{
     account_color, clip_hits_to, clip_label, draw_subtle_button, wrap_line_segments, CachedText,
     FocusTarget, MailRenderInput, MailRenderer, RenderCtx, UiHit,
@@ -72,7 +71,7 @@ pub(super) struct CachedReaderBlock {
     join_top: bool,
     join_bottom: bool,
     block: RichBlock,
-    plain_text: String,
+    pub(super) plain_text: String,
     pub(super) lines: Vec<(usize, usize)>,
     x_off: f32,
     y_text_off: f32,
@@ -80,7 +79,25 @@ pub(super) struct CachedReaderBlock {
     font_size: f32,
     bold: bool,
     monospace: bool,
+    /// Part of the sender's signature: drawn in a quieter colour.
+    pub(super) dim: bool,
 }
+
+/// The quoted tail of a mail (the earlier mails cited at its end), folded away behind a
+/// toggle until asked for. The blocks are laid out as if shown; folding leaves them out and
+/// moves up what follows.
+pub(super) struct QuoteFold {
+    /// First block of the tail.
+    pub(super) first_block: usize,
+    /// Top of the toggle row, which stands in front of the tail.
+    y: f32,
+    /// Height the tail takes below the toggle row.
+    hidden_h: f32,
+}
+
+/// Height of the "show quoted text" toggle and the gap below it (unscaled).
+const QUOTE_TOGGLE_H: f32 = 22.0;
+const QUOTE_TOGGLE_GAP: f32 = 10.0;
 
 /// A chip of the reader's attachment list, positioned relative to the list's top left.
 pub(super) struct AttachmentChip {
@@ -107,6 +124,7 @@ pub(super) struct ReaderLayoutCache {
     body_max_w: i32,
     scale_tenths: u32,
     pub(super) blocks: Vec<CachedReaderBlock>,
+    pub(super) fold: Option<QuoteFold>,
     /// Find-bar matches for the last query: searched once per query and layout, not on
     /// every frame. Replaced together with the layout.
     find: RefCell<Option<(String, Rc<[ReaderFindMatch]>)>>,
@@ -119,6 +137,19 @@ pub(super) struct ReaderLayoutCache {
 impl MailRenderer {
     pub fn reader_content_rect(&self) -> UiRect {
         self.reader_content_rect
+    }
+
+    /// Whether one of `matches` lies in the quoted text that is folded away right now.
+    pub fn reader_fold_hides(&self, matches: &[ReaderFindMatch]) -> bool {
+        self.reader_hidden_from
+            .is_some_and(|first| matches.iter().any(|m| m.block >= first))
+    }
+
+    /// The folded quote of the open mail is about to be shown (before the next frame is
+    /// drawn): scrolling and clicks reckon with the unfolded text from now on.
+    pub fn reader_unfold_quote(&mut self) {
+        self.reader_hidden_from = None;
+        self.reader_max_scroll = self.reader_max_scroll_unfolded;
     }
 
     pub fn reader_image_urls(&self) -> Vec<String> {
@@ -151,7 +182,9 @@ impl MailRenderer {
         // Find the block containing `content_y`, or nearest text-bearing block.
         let mut best_idx: Option<usize> = None;
         let mut best_dist = f32::MAX;
-        for (idx, entry) in layout.blocks.iter().enumerate() {
+        // Blocks of a folded quote are not on screen.
+        let shown = self.reader_hidden_from.unwrap_or(layout.blocks.len());
+        for (idx, entry) in layout.blocks.iter().enumerate().take(shown) {
             if entry.plain_text.is_empty() || entry.lines.is_empty() {
                 continue;
             }
@@ -535,7 +568,12 @@ impl MailRenderer {
             });
 
             if !cache_hit {
-                let parsed_blocks = parse_message_blocks(msg.body_html.as_deref(), &msg.body_text);
+                let (parsed_blocks, quoted) =
+                    parse_message_blocks_quoted(msg.body_html.as_deref(), &msg.body_text);
+                let tail_start =
+                    quoted_tail_start(&parsed_blocks, &quoted, is_forward_subject(&msg.subject));
+                let signature = signature_blocks(&parsed_blocks, &quoted, tail_start);
+                let mut fold_y = None;
                 let mut blocks = Vec::with_capacity(parsed_blocks.len());
                 let mut cur_y = 14.0 * s;
                 if msg.invite.is_some() {
@@ -562,6 +600,10 @@ impl MailRenderer {
                     });
                 }
                 for (idx, block) in parsed_blocks.into_iter().enumerate() {
+                    if tail_start == Some(idx) {
+                        fold_y = Some(cur_y);
+                        cur_y += (QUOTE_TOGGLE_H + QUOTE_TOGGLE_GAP) * s;
+                    }
                     let cur_qd = quote_depths[idx];
                     let join_top = cur_qd.is_some() && idx > 0 && quote_depths[idx - 1] == cur_qd;
                     let join_bottom = cur_qd.is_some()
@@ -599,9 +641,15 @@ impl MailRenderer {
                         font_size: layout_meta.font_size,
                         bold: layout_meta.bold,
                         monospace: layout_meta.monospace,
+                        dim: signature.as_ref().is_some_and(|sig| sig.contains(&idx)),
                     });
                     cur_y += block_h + gap_after;
                 }
+                let fold = tail_start.zip(fold_y).map(|(first_block, y)| QuoteFold {
+                    first_block,
+                    y,
+                    hidden_h: cur_y - y - (QUOTE_TOGGLE_H + QUOTE_TOGGLE_GAP) * s,
+                });
                 let attachments_y = cur_y;
                 let chips =
                     layout_attachment_chips(text, &msg.attachments, body_max_w as f32, ui_font, s);
@@ -619,6 +667,7 @@ impl MailRenderer {
                     body_max_w,
                     scale_tenths,
                     blocks,
+                    fold,
                     find: RefCell::new(None),
                     attachments_y,
                     chips,
@@ -636,15 +685,20 @@ impl MailRenderer {
             }
 
             let layout = self.reader_cache.as_ref().expect("reader_cache populated");
+            // The quoted tail stays folded until asked for; what follows it moves up.
+            let folded = layout.fold.as_ref().filter(|_| !input.quotes_expanded);
+            let fold_shift = folded.map_or(0.0, |f| f.hidden_h);
+            self.reader_hidden_from = folded.map(|f| f.first_block);
             let conv_row_h = 38.0 * s;
-            let conv_y = layout.total_h;
+            let conv_y = layout.total_h - fold_shift;
             let conv_h = if input.conversation.is_empty() {
                 0.0
             } else {
                 34.0 * s + input.conversation.len() as f32 * conv_row_h + 10.0 * s
             };
-            let total_h = layout.total_h + conv_h;
+            let total_h = layout.total_h - fold_shift + conv_h;
             self.reader_max_scroll = (total_h - content_h_avail).max(0.0);
+            self.reader_max_scroll_unfolded = (layout.total_h + conv_h - content_h_avail).max(0.0);
             let r_scroll = input.reader_scroll.clamp(0.0, self.reader_max_scroll);
 
             let rx = reader_x + pad;
@@ -1003,6 +1057,9 @@ impl MailRenderer {
                 None
             };
             for (b_idx, entry) in layout.blocks.iter().enumerate() {
+                if folded.is_some_and(|f| b_idx >= f.first_block) {
+                    break;
+                }
                 let ry = content_y0 + entry.y_off - r_scroll;
                 if ry + entry.height <= content_y0 {
                     continue;
@@ -1054,7 +1111,7 @@ impl MailRenderer {
                     c_accent,
                     c_info,
                     c_warn,
-                    c_text,
+                    if entry.dim { c_text_muted } else { c_text },
                     c_text_sec,
                     s,
                 ) {
@@ -1062,8 +1119,65 @@ impl MailRenderer {
                 }
             }
 
+            // Toggle in front of the quoted tail: "···  Zitierten Text anzeigen / ausblenden".
+            if let Some(fold) = &layout.fold {
+                let ty = content_y0 + fold.y - r_scroll;
+                let th = QUOTE_TOGGLE_H * s;
+                if ty + th > content_y0 && ty < clip_bottom {
+                    let label = if folded.is_some() {
+                        t("mail.ui.reader.show_quoted")
+                    } else {
+                        t("mail.ui.reader.hide_quoted")
+                    };
+                    let style = TextStyle {
+                        font_family: ui_font,
+                        size: 10.8 * s,
+                        color: c_text_sec,
+                        ..TextStyle::default()
+                    };
+                    let dots_w = 30.0 * s;
+                    let tw = (text.measure_width(&label, style) + dots_w + 12.0 * s)
+                        .min(body_max_w as f32);
+                    let r = UiRect::new(rx, ty, tw, th);
+                    let hovered = r.contains(mx, my);
+                    canvas.fill_rounded_rect(
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        th * 0.5,
+                        if hovered { c_hover } else { c_surface },
+                    );
+                    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, th * 0.5, 1.0, c_border_soft);
+                    let dot = (3.0 * s).round();
+                    for i in 0..3 {
+                        canvas.fill_rounded_rect(
+                            r.x + 10.0 * s + i as f32 * 5.5 * s,
+                            (r.y + (th - dot) * 0.5).round(),
+                            dot,
+                            dot,
+                            dot * 0.5,
+                            if hovered { c_text } else { c_text_sec },
+                        );
+                    }
+                    text.draw_ellipsized(
+                        canvas,
+                        &label,
+                        (r.x + dots_w) as i32,
+                        r.y as i32,
+                        (r.w - dots_w - 8.0 * s).max(1.0) as i32,
+                        r.h as i32,
+                        TextStyle {
+                            color: if hovered { c_text } else { c_text_sec },
+                            ..style
+                        },
+                    );
+                    self.hits.push((r, UiHit::ToggleQuotedText));
+                }
+            }
+
             // Attachments chips
-            let chips_y = content_y0 + layout.attachments_y - r_scroll;
+            let chips_y = content_y0 + layout.attachments_y - fold_shift - r_scroll;
             if !layout.chips.is_empty() && chips_y < clip_bottom {
                 canvas.fill_rect(rx, chips_y, body_max_w as f32, 1.0, c_border_soft);
                 let chip_h = 25.0 * s;

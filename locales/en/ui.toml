@@ -90,6 +90,8 @@ nothing_selected = "No message selected"
 find_placeholder = "Find in message…"
 find_no_matches = "No matches"
 find_count = "{current} / {total}"
+show_quoted = "Show quoted text"
+hide_quoted = "Hide quoted text"
 
 # Top toolbar: primary button, mode switcher, sync button, search placeholders.
 [mail.ui.toolbar]

@@ -147,6 +147,7 @@ fn renders_three_pane_layout_and_populates_hit_targets() {
         list_scroll: 0.0,
         reader_scroll: 0.0,
         reader_selection: None,
+        quotes_expanded: false,
         remote_images_allowed: false,
         remote_images: &remote_images,
         remote_images_rev: 0,
@@ -711,6 +712,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
         list_scroll: 0.0,
         reader_scroll: 0.0,
         reader_selection: None,
+        quotes_expanded: false,
         remote_images_allowed: false,
         remote_images: &remote_images,
         remote_images_rev: 0,
@@ -1019,6 +1021,7 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
         list_scroll: 0.0,
         reader_scroll: 0.0,
         reader_selection: None,
+        quotes_expanded: false,
         remote_images_allowed: false,
         remote_images: &remote_images,
         remote_images_rev: 0,
@@ -1546,6 +1549,7 @@ impl Fixture {
             list_scroll: 0.0,
             reader_scroll: 0.0,
             reader_selection: None,
+            quotes_expanded: false,
             remote_images_allowed: false,
             remote_images: &self.remote_images,
             remote_images_rev: 0,
@@ -2203,4 +2207,183 @@ fn long_wrapped_text_is_drawn_in_paragraphs_of_the_same_height() {
         text.draw_wrapped(&mut canvas, &body, 10, 10, 500, 100, 1.48, style),
         100
     );
+}
+
+/// A reply on top of the mail it answers, which in turn quotes an older one.
+fn reply_chain_text() -> String {
+    let mut text = String::from(
+        "Hallo Erika,\n\ndas passt mir gut, bis Donnerstag.\n\nViele Grüße\nMax\n\n\
+         -- \nMax Mustermann\nBeispiel GmbH\n\n\
+         Am 12.03.2026 um 14:07 schrieb Erika Mustermann:\n",
+    );
+    for i in 0..30 {
+        text.push_str(&format!(
+            "> Absatz {i} der zitierten Nachricht mit dem Stichwort Zitatwort{i}.\n>\n"
+        ));
+    }
+    text.push_str(">> Am 11.03.2026 um 09:00 schrieb Max Mustermann:\n>> Lass uns telefonieren.\n");
+    text
+}
+
+#[test]
+fn quoted_tail_is_folded_behind_a_toggle_until_asked_for() {
+    let mut fx = Fixture::demo();
+    let mut msg = fx.selected.clone().unwrap();
+    msg.subject = "Re: Termin".into();
+    msg.body_html = None;
+    msg.body_text = reply_chain_text();
+    msg.invite = None;
+    msg.attachments = vec![vexel_mail_core::model::Attachment {
+        id: "att0".into(),
+        filename: "Agenda.pdf".into(),
+        mime_type: "application/pdf".into(),
+        size_bytes: 120_000,
+        local_path: Some("/tmp/agenda.pdf".into()),
+    }];
+    fx.selected = Some(msg);
+    let mut stage = Stage::new(1100, 700);
+    let mut input = fx.input();
+    stage.render(&input);
+
+    let toggle = |stage: &Stage| {
+        stage
+            .renderer
+            .hits
+            .iter()
+            .find(|(_, h)| *h == UiHit::ToggleQuotedText)
+            .map(|(r, _)| *r)
+    };
+    let attachment = UiHit::OpenAttachment("/tmp/agenda.pdf".into());
+    let view = stage.renderer.reader_content_rect();
+    // Folded: the mail fits the pane, the toggle and the attachment are right there.
+    let folded_toggle = toggle(&stage).expect("a toggle in front of the quoted tail");
+    assert_eq!(stage.renderer.reader_max_scroll, 0.0);
+    assert!(stage.renderer.reader_max_scroll_unfolded > 0.0);
+    assert!(stage
+        .renderer
+        .hits
+        .iter()
+        .any(|(r, h)| *h == attachment && r.y > folded_toggle.y && r.y + r.h <= view.y + view.h));
+    let first_hidden = stage.renderer.reader_hidden_from.unwrap();
+    {
+        let layout = stage.renderer.reader_cache.as_ref().unwrap();
+        assert!(layout.blocks[first_hidden]
+            .plain_text
+            .starts_with("Am 12.03.2026 um 14:07 schrieb"));
+        // The signature in front of it is drawn in the quiet colour, the text is not.
+        assert!(layout.blocks[first_hidden - 1].dim);
+        assert!(!layout.blocks[0].dim);
+    }
+    // A click below the toggle lands in visible text, never in the folded blocks.
+    let pos = stage
+        .renderer
+        .reader_point_to_pos(
+            folded_toggle.x + 4.0,
+            folded_toggle.y + folded_toggle.h + 60.0,
+            &mut stage.text,
+            &fx.theme,
+        )
+        .unwrap();
+    assert!(pos.block < first_hidden);
+
+    // The find bar still searches the whole mail and says when a match is folded away …
+    let in_quote = stage.renderer.reader_find_matches("Zitatwort17");
+    assert_eq!(in_quote.len(), 1);
+    assert!(stage.renderer.reader_fold_hides(&in_quote));
+    let in_text = stage.renderer.reader_find_matches("Donnerstag");
+    assert!(!stage.renderer.reader_fold_hides(&in_text));
+    // … which unfolds the quote: the match can be scrolled to at once.
+    stage.renderer.reader_unfold_quote();
+    assert!(stage.renderer.reader_max_scroll >= in_quote[0].y_off - view.h);
+
+    // Unfolded: the toggle in the same place; the quote follows and the attachment moves down.
+    input.quotes_expanded = true;
+    stage.render(&input);
+    let shown_toggle = toggle(&stage).unwrap();
+    assert_eq!(
+        (shown_toggle.x, shown_toggle.y),
+        (folded_toggle.x, folded_toggle.y)
+    );
+    assert_eq!(stage.renderer.reader_hidden_from, None);
+    assert!(stage.renderer.reader_max_scroll > 0.0);
+    assert!(!stage.renderer.reader_fold_hides(&in_quote));
+    assert!(!stage
+        .renderer
+        .hits
+        .iter()
+        .any(|(r, h)| *h == attachment && r.y + r.h <= view.y + view.h));
+    input.reader_scroll = stage.renderer.reader_max_scroll;
+    stage.render(&input);
+    assert!(stage.renderer.hits.iter().any(|(_, h)| *h == attachment));
+
+    // A mail without a quoted tail has no toggle.
+    let mut plain = fx.selected.clone().unwrap();
+    plain.body_text = "Hallo,\n\nbis morgen.\n".into();
+    fx.selected = Some(plain);
+    let mut stage = Stage::new(1100, 700);
+    stage.render(&fx.input());
+    assert_eq!(toggle(&stage), None);
+}
+
+/// Writes `canvas` as a PNG file.
+fn write_png(canvas: &Canvas, path: &std::path::Path) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(
+        std::io::BufWriter::new(file),
+        canvas.width(),
+        canvas.height(),
+    );
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(canvas.as_rgba_bytes()).unwrap();
+}
+
+/// Frames of the demo data as PNG files, to look at a layout without a Wayland session:
+/// `VEXEL_MAIL_SHOTS=/some/dir cargo test -p vexel-mail shots_ -- --ignored`.
+#[test]
+#[ignore = "writes PNG files, asserts nothing"]
+fn shots_of_the_demo_views() {
+    let Some(dir) = std::env::var_os("VEXEL_MAIL_SHOTS").map(std::path::PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let fx = Fixture::demo();
+    for (w, h) in [(1220, 740), (900, 600), (760, 560), (680, 420)] {
+        for mode in [AppMode::Mail, AppMode::Calendar, AppMode::Contacts] {
+            let mut stage = Stage::new(w, h);
+            let mut input = fx.input();
+            input.mode = mode;
+            stage.render(&input);
+            write_png(&stage.canvas, &dir.join(format!("{mode:?}-{w}x{h}.png")));
+        }
+        // A reply chain, its quoted tail folded and shown.
+        let mut reply = Fixture::demo();
+        let mut msg = reply.selected.clone().unwrap();
+        msg.subject = "Re: Termin".into();
+        msg.body_html = None;
+        msg.body_text = reply_chain_text();
+        msg.invite = None;
+        reply.selected = Some(msg);
+        for expanded in [false, true] {
+            let mut stage = Stage::new(w, h);
+            let mut input = reply.input();
+            input.quotes_expanded = expanded;
+            stage.render(&input);
+            let name = if expanded {
+                "Quote-shown"
+            } else {
+                "Quote-folded"
+            };
+            write_png(&stage.canvas, &dir.join(format!("{name}-{w}x{h}.png")));
+        }
+        let mut stage = Stage::new(w, h);
+        stage.compose.open_new(fx.accounts.first(), None);
+        stage.render(&fx.input());
+        write_png(&stage.canvas, &dir.join(format!("Compose-{w}x{h}.png")));
+        let mut stage = Stage::new(w, h);
+        stage.settings.open_at(SettingsPage::General, None);
+        stage.render(&fx.input());
+        write_png(&stage.canvas, &dir.join(format!("Settings-{w}x{h}.png")));
+    }
 }

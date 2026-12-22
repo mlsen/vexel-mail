@@ -1,6 +1,7 @@
 mod chrome;
 mod compose;
 mod list;
+mod quote_fold;
 mod reader;
 mod sidebar;
 #[cfg(test)]
@@ -378,6 +379,8 @@ pub enum UiHit {
     ReaderFindNext,
     ReaderFindClose,
     LoadRemoteImages,
+    /// Reader: show / fold the earlier mails quoted at the end of the open one.
+    ToggleQuotedText,
     TrustImageSender,
     Unsubscribe,
     ViewSource,
@@ -544,6 +547,8 @@ pub struct MailRenderInput<'a> {
     pub list_scroll: f32,
     pub reader_scroll: f32,
     pub reader_selection: Option<ReaderSelection>,
+    /// The open mail's quoted tail is shown in full (it is folded behind a toggle otherwise).
+    pub quotes_expanded: bool,
     pub remote_images_allowed: bool,
     pub remote_images: &'a crate::images::RemoteImageCache,
     pub remote_images_rev: u64,
@@ -562,6 +567,10 @@ pub struct MailRenderer {
     pub list_splitter: UiRect,
     pub list_max_scroll: f32,
     pub reader_max_scroll: f32,
+    /// `reader_max_scroll` with the quoted tail of the open mail unfolded.
+    pub reader_max_scroll_unfolded: f32,
+    /// First block of the quoted tail while it is folded away (see `reader::QuoteFold`).
+    pub(super) reader_hidden_from: Option<usize>,
     pub(super) reader_content_rect: UiRect,
     pub(super) reader_text_x: f32,
     pub(super) reader_last_scroll: f32,
@@ -590,6 +599,8 @@ impl MailRenderer {
             list_splitter: UiRect::default(),
             list_max_scroll: 0.0,
             reader_max_scroll: 0.0,
+            reader_max_scroll_unfolded: 0.0,
+            reader_hidden_from: None,
             reader_content_rect: UiRect::default(),
             reader_text_x: 0.0,
             reader_last_scroll: 0.0,

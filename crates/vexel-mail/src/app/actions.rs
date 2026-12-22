@@ -3407,6 +3407,17 @@ impl MailApp {
             UiHit::ReaderFindPrev => self.step_reader_find(-1),
             UiHit::ReaderFindNext => self.step_reader_find(1),
             UiHit::ReaderFindClose => self.close_reader_find(),
+            UiHit::ToggleQuotedText => {
+                let open = self.selected_id.clone();
+                self.quotes_expanded_for = if self.quotes_expanded_for == open {
+                    None
+                } else {
+                    open
+                };
+                // A selection may reach into the text that is folded away now.
+                self.reader_selection = None;
+                self.dirty = true;
+            }
             UiHit::LoadRemoteImages => {
                 if let Some(id) = self.selected_id.clone() {
                     self.allowed_image_messages.insert(id);
@@ -3578,6 +3589,11 @@ impl MailApp {
         }
         if self.reader_find.current >= matches.len() {
             self.reader_find.current = 0;
+        }
+        // The find bar searches the whole mail: a match in the folded quote unfolds it.
+        if self.renderer.reader_fold_hides(&matches) {
+            self.quotes_expanded_for = self.selected_id.clone();
+            self.renderer.reader_unfold_quote();
         }
         let target_y = matches[self.reader_find.current].y_off;
         let view_h = self.renderer.reader_content_rect().h.max(1.0);

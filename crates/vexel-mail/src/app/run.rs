@@ -271,6 +271,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         reader_dragging: false,
         reader_last_click: None,
         reader_find: ReaderFindState::new(),
+        quotes_expanded_for: None,
         remote_images: RemoteImageCache::new(),
         remote_images_rev: 0,
         allowed_image_messages: HashSet::new(),

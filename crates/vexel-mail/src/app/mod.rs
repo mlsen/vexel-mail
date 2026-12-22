@@ -275,6 +275,8 @@ pub(crate) struct MailApp {
     reader_dragging: bool,
     reader_last_click: Option<(Instant, (f32, f32), u8)>,
     reader_find: ReaderFindState,
+    /// Mail whose quoted tail is unfolded in the reader; a mail opened later starts folded.
+    quotes_expanded_for: Option<String>,
     remote_images: RemoteImageCache,
     remote_images_rev: u64,
     allowed_image_messages: HashSet<String>,
@@ -1169,6 +1171,8 @@ impl MailApp {
                 list_scroll: self.list_scroll,
                 reader_scroll: self.reader_scroll,
                 reader_selection: self.reader_selection,
+                quotes_expanded: self.quotes_expanded_for.is_some()
+                    && self.quotes_expanded_for == self.selected_id,
                 remote_images_allowed: images_allowed_now,
                 remote_images: &self.remote_images,
                 remote_images_rev: self.remote_images_rev,
