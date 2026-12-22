@@ -3,8 +3,8 @@ use smithay_client_toolkit::seat::keyboard::Keysym;
 use vexel_ui::InputKey;
 
 use super::{
-    keysym_to_input_key, parse_local_date, parse_local_datetime, points_at_server_addresses,
-    reminder_text,
+    due_reminders, keysym_to_input_key, parse_local_date, parse_local_datetime,
+    points_at_server_addresses, reminder_text,
 };
 
 #[test]
@@ -101,4 +101,48 @@ fn keysym_maps_ctrl_chords_despite_control_utf8() {
         keysym_to_input_key(Keysym::ISO_Left_Tab, None),
         InputKey::Tab
     );
+}
+
+#[test]
+fn due_reminders_and_the_next_one() {
+    use chrono::Duration;
+    use vexel_mail_core::{CalendarEvent, EventResponseStatus};
+    let now = chrono::Utc::now();
+    let event = |id: &str, starts_in_min: i64, reminder: Option<i64>| CalendarEvent {
+        id: id.into(),
+        account_id: "a".into(),
+        remote_id: String::new(),
+        title: id.into(),
+        start_at: now + Duration::minutes(starts_in_min),
+        end_at: now + Duration::minutes(starts_in_min + 30),
+        location: String::new(),
+        organizer_name: String::new(),
+        organizer_email: String::new(),
+        is_all_day: false,
+        response_status: EventResponseStatus::Accepted,
+        body_preview: String::new(),
+        meeting_url: None,
+        reminder_minutes: reminder,
+    };
+    let events = [
+        event("soon", 10, None),    // default 15 min: due
+        event("running", -3, None), // started 3 min ago: still due
+        event("missed", -20, None), // started long ago: skipped
+        event("later", 120, None),  // due in 105 min
+        event("tomorrow", 24 * 60, Some(30)),
+        event("silent", 5, Some(-1)), // reminder switched off
+    ];
+    let (due, next) = due_reminders(&events, 15, now);
+    let ids: Vec<&str> = due.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["soon", "running"]);
+    assert_eq!(next, Some(now + Duration::minutes(105)));
+
+    // Nothing ahead: no timer at all.
+    let (due, next) = due_reminders(&events[..3], 15, now);
+    assert_eq!(due.len(), 2);
+    assert_eq!(next, None);
+    // Reminders off by default: only events with their own lead time count.
+    let (due, next) = due_reminders(&events, -1, now);
+    assert!(due.is_empty());
+    assert_eq!(next, Some(now + Duration::minutes(24 * 60 - 30)));
 }

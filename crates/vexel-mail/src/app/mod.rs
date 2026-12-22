@@ -59,17 +59,20 @@ use crate::views::{
     self, AppMode, CalendarViewMode, ContactFilter, ContextMenuState, FolderModalState,
     MoveFolderModalState, NewContactModalState, NewEventModalState, SourceModalState,
 };
-use crate::waker::Waker;
+use crate::waker::{Waker, WallTimer};
 use crate::wizard::{default_label, explain_error, WizardStep};
 use crate::worker::{SyncWorker, WorkerCmd, WorkerEvent};
 
 pub(super) const BTN_LEFT: u32 = 0x110;
 pub(super) const BTN_RIGHT: u32 = 0x111;
+/// How often due reminders are looked for when the wall-clock timer is unavailable.
 pub(crate) const REMINDER_CHECK_INTERVAL: Duration = Duration::from_secs(20);
 pub(crate) const OUTBOX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a delete/archive/move can be undone before it is carried out on the server.
 pub(super) const UNDO_WINDOW: Duration = Duration::from_secs(7);
 pub(super) const COMPOSE_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a redraw waits for the compositor's frame callback before drawing anyway.
+const FRAME_CALLBACK_PATIENCE: Duration = Duration::from_millis(250);
 
 /// Moves staged for the undo window: `(message id, target folder id)`.
 pub(super) struct UndoBatch {
@@ -200,7 +203,11 @@ pub(crate) struct MailApp {
     attach_picker_inline: bool,
     /// Default reminder lead time in minutes (config `reminder_minutes`; negative = off).
     reminder_default: i64,
-    next_reminder_check: Instant,
+    /// When the next reminder comes due; `reminder_timer` wakes the loop then.
+    next_reminder: Option<chrono::DateTime<Utc>>,
+    /// The events or the lead time changed: look for due reminders again.
+    reminders_stale: bool,
+    reminder_timer: Option<WallTimer>,
     /// Status line of a running "Anhang speichern unter" job.
     save_job: Option<std::sync::mpsc::Receiver<String>>,
     /// Running "Drucken / PDF" conversion (status line when done).
@@ -513,6 +520,7 @@ impl MailApp {
             &self.events,
             &self.hidden_calendar_accounts,
         );
+        self.reminders_stale = true;
 
         self.contacts = self
             .store
@@ -927,7 +935,10 @@ impl MailApp {
                     self.spell_error_shown = false;
                 }
             }
-            SettingsChange::ReminderMinutes(m) => self.reminder_default = *m,
+            SettingsChange::ReminderMinutes(m) => {
+                self.reminder_default = *m;
+                self.reminders_stale = true;
+            }
             SettingsChange::NotifyNewMail(on) => self.notify_new_mail = *on,
             SettingsChange::SyncLimit(n) => {
                 self.sync_limit = *n;
@@ -1010,7 +1021,7 @@ impl MailApp {
         }
         match self.frame_pending_since {
             None => true,
-            Some(t) => t.elapsed() > Duration::from_millis(250),
+            Some(t) => t.elapsed() > FRAME_CALLBACK_PATIENCE,
         }
     }
 
@@ -1042,6 +1053,8 @@ impl MailApp {
             Ok(pair) => pair,
             Err(err) => {
                 warn!(error = ?err, "failed to allocate wl_shm buffer");
+                // Still dirty: tried again after the usual wait, not in a tight loop.
+                self.frame_pending_since = Some(Instant::now());
                 return;
             }
         };
@@ -1197,6 +1210,7 @@ impl MailApp {
         surface.frame(qh, FrameCallbackData(surface.clone()));
         if let Err(err) = buffer.attach_to(surface) {
             warn!(error = ?err, "failed to attach buffer");
+            self.frame_pending_since = Some(Instant::now());
             return;
         }
         surface.commit();
@@ -1204,36 +1218,70 @@ impl MailApp {
         self.dirty = false;
     }
 
+    /// How long the event loop may sleep: until the next thing that is due on its own, and
+    /// without limit (`-1`) when nothing is — an idle window does not wake up at all.
     pub(crate) fn poll_timeout_ms(&self) -> i32 {
-        let mut timeout = self
-            .appearance
-            .max_sleep_ms()
-            .unwrap_or(5_000)
-            .min(REMINDER_CHECK_INTERVAL.as_millis() as i32);
+        const NEVER: i32 = i32::MAX;
+        let now = Instant::now();
+        let until = |deadline: Instant| {
+            let ms = deadline.saturating_duration_since(now).as_millis();
+            (ms.min(NEVER as u128 - 1) as i32).max(16)
+        };
+        // Unbounded with inotify, the fallback poll interval without.
+        let mut timeout = self.appearance.max_sleep_ms().unwrap_or(NEVER);
         if self.compose.open {
             timeout = timeout.min(COMPOSE_AUTOSAVE_INTERVAL.as_millis() as i32);
         }
-        if let Some(until) = self.status_until {
-            let rem = until.saturating_duration_since(Instant::now()).as_millis() as i32;
-            timeout = timeout.min(rem.max(16));
+        let deadlines = [
+            self.status_until,
+            self.undo.as_ref().map(|u| u.deadline),
+            self.pending_send.as_ref().map(|p| p.deadline),
+            // Mails waiting in the outbox are retried every minute.
+            (!self.outbox.is_empty()).then_some(self.next_outbox_flush),
+            // A frame callback that never comes (hidden window) must not hold a redraw back
+            // for good: `can_draw_now` gives up on it after a quarter of a second.
+            self.frame_pending_since
+                .filter(|_| self.dirty)
+                .map(|since| since + FRAME_CALLBACK_PATIENCE + Duration::from_millis(10)),
+        ];
+        for deadline in deadlines.into_iter().flatten() {
+            timeout = timeout.min(until(deadline));
         }
-        if let Some(undo) = &self.undo {
-            let rem = undo
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as i32;
-            timeout = timeout.min(rem.max(16));
+        // Reminders have their own wall-clock timer; without one, look regularly.
+        if self.reminder_timer.is_none() && self.next_reminder.is_some() {
+            timeout = timeout.min(REMINDER_CHECK_INTERVAL.as_millis() as i32);
         }
-        if let Some(ps) = &self.pending_send {
-            let rem = ps
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as i32;
-            timeout = timeout.min(rem.max(16));
+        let timeout = self.key_repeater.poll_timeout_ms(timeout);
+        let timeout = self.nav_repeater.poll_timeout_ms(timeout);
+        if timeout == NEVER {
+            -1
+        } else {
+            timeout
         }
-        let t1 = self.key_repeater.poll_timeout_ms(timeout);
-        self.nav_repeater.poll_timeout_ms(t1)
     }
+}
+
+/// The reminders due at `now`, and when the next one comes due. A reminder is due from its
+/// lead time before the event until five minutes after the event started (later, e.g. after
+/// the app was closed, it is skipped).
+pub(crate) fn due_reminders(
+    events: &[CalendarEvent],
+    default_minutes: i64,
+    now: chrono::DateTime<Utc>,
+) -> (Vec<&CalendarEvent>, Option<chrono::DateTime<Utc>>) {
+    let mut due = Vec::new();
+    let mut next: Option<chrono::DateTime<Utc>> = None;
+    for ev in events {
+        let Some(at) = ev.reminder_at(default_minutes) else {
+            continue;
+        };
+        if now < at {
+            next = Some(next.map_or(at, |n| n.min(at)));
+        } else if now <= ev.start_at + chrono::Duration::minutes(5) {
+            due.push(ev);
+        }
+    }
+    (due, next)
 }
 
 /// "24.12.2026", "24.12.26" or "2026-12-24".

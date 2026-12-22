@@ -38,7 +38,7 @@ use crate::views::{
     AppMode, CalendarViewMode, ContactFilter, ContextMenuState, FolderModalState,
     MoveFolderModalState, NewContactModalState, NewEventModalState, SourceModalState,
 };
-use crate::waker::Waker;
+use crate::waker::{Waker, WallTimer};
 use crate::worker::{SyncWorker, WorkerCmd};
 
 pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::MailtoIntent>) {
@@ -220,7 +220,9 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         decrypted: HashMap::new(),
         decrypt_job: None,
         reminder_default: cfg.reminder_minutes,
-        next_reminder_check: Instant::now(),
+        next_reminder: None,
+        reminders_stale: true,
+        reminder_timer: WallTimer::new(),
         settings: SettingsState::default(),
         notify_new_mail: cfg.notify_new_mail,
         sync_limit: cfg.sync_limit,
@@ -391,10 +393,22 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: app.reminder_timer.as_ref().map(|t| t.fd()).unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
             let poll_ms = app.poll_timeout_ms();
             let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
             let wl = pfds[0].revents;
+            if pfds[3].revents != 0 {
+                if let Some(timer) = &app.reminder_timer {
+                    // Fired (or the system clock was set): `check_reminders` looks again.
+                    timer.drain();
+                    app.reminders_stale = true;
+                }
+            }
             if ret > 0 {
                 if (wl & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     drop(guard);

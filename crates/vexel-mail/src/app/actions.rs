@@ -29,10 +29,10 @@ use crate::worker::{
 };
 
 use super::{
-    datetime_field_text, local_to_utc, parse_local_date, parse_local_datetime, reminder_text,
-    remove_compose_autosave, run_native_file_picker, write_compose_autosave, write_private_preview,
-    MailApp, PendingSend, PickerResult, UndoBatch, COMPOSE_AUTOSAVE_INTERVAL,
-    OUTBOX_RETRY_INTERVAL, REMINDER_CHECK_INTERVAL, UNDO_WINDOW,
+    datetime_field_text, due_reminders, local_to_utc, parse_local_date, parse_local_datetime,
+    reminder_text, remove_compose_autosave, run_native_file_picker, write_compose_autosave,
+    write_private_preview, MailApp, PendingSend, PickerResult, UndoBatch,
+    COMPOSE_AUTOSAVE_INTERVAL, OUTBOX_RETRY_INTERVAL, UNDO_WINDOW,
 };
 
 impl MailApp {
@@ -1389,11 +1389,6 @@ impl MailApp {
         self.set_status(t("mail.app.save.dialog_opened"));
     }
 
-    /// Desktop notification when a calendar event's reminder is due. Each occurrence is
-    /// reminded once (remembered in the cache, also across restarts); one that started more than
-    /// 5 minutes ago while the app was closed is skipped.
-    /// Retries the outbox every minute while mails wait in it (the worker skips the ones whose
-    /// back-off hasn't passed yet).
     /// Looks up the open mail's conversation when the mail or the cache changed.
     pub(crate) fn ensure_conversation(&mut self) {
         let key = self
@@ -1411,6 +1406,8 @@ impl MailApp {
         self.dirty = true;
     }
 
+    /// Retries the outbox every minute while mails wait in it (the worker skips the ones whose
+    /// back-off hasn't passed yet).
     pub(crate) fn tick_outbox(&mut self) {
         if self.outbox.is_empty() || Instant::now() < self.next_outbox_flush {
             return;
@@ -1422,23 +1419,29 @@ impl MailApp {
         });
     }
 
+    /// Desktop notification when a calendar event's reminder is due. Each occurrence is
+    /// reminded once (remembered in the cache, also across restarts); one that started more
+    /// than 5 minutes ago while the app was closed is skipped.
+    ///
+    /// Looks only when something changed (events, lead time) or the next reminder has come
+    /// due, and then sets the timer for the one after: no query while nothing is pending.
     pub(crate) fn check_reminders(&mut self) {
-        let now = Instant::now();
-        if now < self.next_reminder_check {
+        let utc_now = Utc::now();
+        if !self.reminders_stale && self.next_reminder.is_none_or(|at| utc_now < at) {
             return;
         }
-        self.next_reminder_check = now + REMINDER_CHECK_INTERVAL;
-        let utc_now = Utc::now();
-        let Ok(events) = self.store.list_events("") else {
-            return;
+        self.reminders_stale = false;
+        // The calendar's own search narrows `events`: then ask the cache for all of them.
+        let all;
+        let events: &[_] = if self.mode == AppMode::Calendar && !self.search_input.is_empty() {
+            all = self.store.list_events("").unwrap_or_default();
+            &all
+        } else {
+            &self.events
         };
-        for ev in events {
-            let Some(at) = ev.reminder_at(self.reminder_default) else {
-                continue;
-            };
-            if utc_now < at || utc_now > ev.start_at + chrono::Duration::minutes(5) {
-                continue;
-            }
+        let (due, next) = due_reminders(events, self.reminder_default, utc_now);
+        let mut shown = None;
+        for ev in due {
             // Claimed before notifying: the daemon may be checking the same reminder.
             if !self
                 .store
@@ -1447,8 +1450,16 @@ impl MailApp {
             {
                 continue;
             }
-            let (summary, body) = reminder_text(&ev, utc_now);
+            let (summary, body) = reminder_text(ev, utc_now);
             send_desktop_notification(&t("mail.common.app_name"), &summary, &body);
+            shown = Some(summary);
+        }
+        self.next_reminder = next;
+        if let Some(timer) = &self.reminder_timer {
+            // Rounded up: a timer firing a moment early would find nothing due yet.
+            timer.set(next.map(|at| at.timestamp() + i64::from(at.timestamp_subsec_nanos() > 0)));
+        }
+        if let Some(summary) = shown {
             self.set_status(format!("🔔 {summary}"));
         }
     }
