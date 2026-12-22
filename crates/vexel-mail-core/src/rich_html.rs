@@ -50,6 +50,7 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
     // Active tag state stacks
     let mut skip_tag: Option<(String, usize)> = None; // (tag_name, nesting)
     let mut next_gt = NextGt::default();
+    let mut comment_end = CommentEnd::default();
     let mut heading_level: Option<u8> = None;
     let mut quote_depth: u8 = 0;
     let mut div_depth: usize = 0;
@@ -198,12 +199,12 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
         if bytes[i] == b'<' {
             // HTML comment
             if html[i..].starts_with("<!--") {
-                if let Some(end) = html[i + 4..].find("-->") {
-                    i += 4 + end + 3;
+                if let Some(len) = comment_end.find(html, i) {
+                    i += len;
                     continue;
                 }
                 // Unterminated comment: skip just this tag instead of dropping the rest.
-                match html[i..].find('>') {
+                match next_gt.find(html, i) {
                     Some(gt) => {
                         i += gt + 1;
                         continue;
@@ -1944,6 +1945,29 @@ impl NextGt {
     }
 }
 
+/// Finds the `-->` ending a comment, remembering when none is left: a body full of comments
+/// that are never closed made every one of them search the whole rest of the input.
+#[derive(Default)]
+pub(crate) struct CommentEnd {
+    none_left: bool,
+}
+
+impl CommentEnd {
+    /// Length of the comment starting at `i` (`<!--` up to and including its `-->`).
+    pub(crate) fn find(&mut self, html: &str, i: usize) -> Option<usize> {
+        if self.none_left {
+            return None;
+        }
+        match html.get(i + 4..).and_then(|rest| rest.find("-->")) {
+            Some(end) => Some(4 + end + 3),
+            None => {
+                self.none_left = true;
+                None
+            }
+        }
+    }
+}
+
 fn push_block(out: &mut Vec<RichBlock>, block: RichBlock) {
     if out.len() >= MAX_BLOCKS {
         return;
@@ -2313,6 +2337,23 @@ mod tests {
 
     fn block_texts(blocks: &[RichBlock]) -> String {
         format!("{blocks:?}")
+    }
+
+    #[test]
+    fn unterminated_comments_do_not_make_parsing_quadratic() {
+        let mut html = "<!-- x >".repeat(MAX_HTML_INPUT_BYTES / 8 - 16);
+        html.push_str("<p>Ende</p>");
+        let started = std::time::Instant::now();
+        let dbg = block_texts(&parse_html_blocks(&html));
+        assert!(dbg.contains("Ende"), "{dbg}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        // A closed comment after unclosed-looking ones is still skipped as a whole.
+        let dbg = block_texts(&parse_html_blocks("<!-- a > b --><p>Sichtbar</p>"));
+        assert!(dbg.contains("Sichtbar") && !dbg.contains(" b "), "{dbg}");
     }
 
     #[test]

@@ -387,17 +387,18 @@ pub fn html_to_reader_text(html: &str) -> String {
     let mut skip_depth: usize = 0;
     let mut skip_tag: Option<&'static str> = None;
     let mut next_gt = crate::rich_html::NextGt::default();
+    let mut comment_end = crate::rich_html::CommentEnd::default();
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
             // HTML comment <!-- ... -->
             if html[i..].starts_with("<!--") {
-                if let Some(end) = html[i + 4..].find("-->") {
-                    i += 4 + end + 3;
+                if let Some(len) = comment_end.find(html, i) {
+                    i += len;
                     continue;
                 }
                 // Unterminated comment: skip just this tag instead of dropping the rest.
-                match html[i..].find('>') {
+                match next_gt.find(html, i) {
                     Some(gt) => {
                         i += gt + 1;
                         continue;
@@ -630,6 +631,22 @@ mod review_tests {
             .as_deref()
             .is_some_and(|h| h.contains("<table>")));
         assert!(!looks_like_html("<https://example.com>\nHallo"));
+    }
+
+    #[test]
+    fn unterminated_comments_do_not_make_conversion_quadratic() {
+        // Every `<!-- x >` used to search the whole rest of the body for `-->`: minutes for
+        // one 1 MiB mail, during sync.
+        let mut html = "<!-- x >".repeat((1 << 20) / 8 - 16);
+        html.push_str("<p>Ende</p>");
+        let started = std::time::Instant::now();
+        let text = html_to_reader_text(&html);
+        assert_eq!(text.trim(), "Ende");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
