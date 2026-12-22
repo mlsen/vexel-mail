@@ -78,6 +78,7 @@ event = "Termin"
 # Reader.
 [mail.core.reader]
 truncated = "— Nachricht gekürzt · Klicke oben auf „Browser“ für die vollständige HTML-Ansicht —"
+truncated_plain = "— Nachricht gekürzt · Alt+U zeigt den vollständigen Text —"
 
 # OpenPGP / S/MIME: the reader's summary line and GnuPG errors.
 [mail.core.crypto]

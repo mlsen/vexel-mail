@@ -22,6 +22,7 @@ pub enum RichBlock {
 }
 
 const MAX_HTML_INPUT_BYTES: usize = 196_608;
+const MAX_PLAIN_INPUT_BYTES: usize = 48_000;
 const MAX_BLOCKS: usize = 220;
 /// Remote images per mail shown as blocks (each one is a download).
 const MAX_IMAGE_BLOCKS: usize = 60;
@@ -777,7 +778,7 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
 /// Parses plain-text emails into rich blocks (detecting `>` quotes, Outlook/Exchange reply threads,
 /// indented code blocks, bullets, and URLs).
 pub fn parse_plain_blocks(raw_text: &str) -> Vec<RichBlock> {
-    let text = truncate_utf8(raw_text, 48_000);
+    let text = truncate_utf8(raw_text, MAX_PLAIN_INPUT_BYTES);
     let mut out: Vec<RichBlock> = Vec::new();
     let mut tail_quote_depth: u8 = 0;
 
@@ -948,6 +949,14 @@ pub fn parse_plain_blocks(raw_text: &str) -> Vec<RichBlock> {
 
     flush_quote_buf(&mut out, &mut quote_buf, &mut quote_buf_depth);
     flush_plain_buf(&mut out, &mut plain_buf, &mut tail_quote_depth);
+    // Say that text is missing, as the HTML path does: a long mail that just stops reads as
+    // if the sender had written no more.
+    if raw_text.len() > MAX_PLAIN_INPUT_BYTES || out.len() >= MAX_BLOCKS {
+        out.push(RichBlock::Paragraph {
+            text: t("mail.core.reader.truncated_plain"),
+            bold: false,
+        });
+    }
     out
 }
 
@@ -2354,6 +2363,21 @@ mod tests {
         // A closed comment after unclosed-looking ones is still skipped as a whole.
         let dbg = block_texts(&parse_html_blocks("<!-- a > b --><p>Sichtbar</p>"));
         assert!(dbg.contains("Sichtbar") && !dbg.contains(" b "), "{dbg}");
+    }
+
+    #[test]
+    fn a_shortened_plain_text_mail_says_so() {
+        let short = parse_plain_blocks("Hallo\n\nWelt");
+        assert!(!block_texts(&short).contains("gekürzt"));
+        let last_is_note = |blocks: &[RichBlock]| matches!(blocks.last(), Some(RichBlock::Paragraph { text, .. }) if text.contains("gekürzt"));
+        // More text than the reader takes in.
+        let long = "Ein Satz mit etwas Text.\n".repeat(MAX_PLAIN_INPUT_BYTES / 20);
+        assert!(last_is_note(&parse_plain_blocks(&long)));
+        // More paragraphs than the reader shows.
+        let many = "Absatz\n\n".repeat(MAX_BLOCKS + 50);
+        let blocks = parse_plain_blocks(&many);
+        assert_eq!(blocks.len(), MAX_BLOCKS + 1);
+        assert!(last_is_note(&blocks));
     }
 
     #[test]
