@@ -5,8 +5,8 @@ use vexel_ui::{
 };
 
 use super::{
-    account_color, clip_hits_to, draw_subtle_button, MailRenderInput, MailRenderer, RenderCtx,
-    UiHit,
+    account_color, clip_hits_to, draw_subtle_button, CachedText, MailRenderInput, MailRenderer,
+    RenderCtx, UiHit,
 };
 
 impl MailRenderer {
@@ -159,7 +159,7 @@ impl MailRenderer {
 
                     let time_s = msg.formatted_time();
                     let time_w = 56.0 * s;
-                    text.draw_text_ellipsized(
+                    text.draw_ellipsized(
                         canvas,
                         &msg.list_party(),
                         (cx + pad + 11.0 * s) as i32,
@@ -254,7 +254,7 @@ impl MailRenderer {
                             },
                         );
                     }
-                    text.draw_text_ellipsized(
+                    text.draw_ellipsized(
                         canvas,
                         &msg.subject,
                         (cx + pad) as i32,
@@ -272,7 +272,7 @@ impl MailRenderer {
 
                     // Line 3: snippet
                     let line3_y = line2_y + line_h + 1.0 * s;
-                    text.draw_text_ellipsized(
+                    text.draw_ellipsized(
                         canvas,
                         &msg.snippet,
                         (cx + pad) as i32,
@@ -319,7 +319,7 @@ impl MailRenderer {
                                 ..TextStyle::default()
                             };
                             let name_w = text.measure_width(acc_name, name_style).min(cw * 0.45);
-                            text.draw_text_ellipsized(
+                            text.draw_ellipsized(
                                 canvas,
                                 acc_name,
                                 (bx + dot + 5.0 * s) as i32,

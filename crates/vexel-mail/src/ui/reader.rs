@@ -12,8 +12,8 @@ use vexel_ui::{
 };
 
 use super::{
-    account_color, clip_hits_to, draw_subtle_button, wrap_line_segments, FocusTarget,
-    MailRenderInput, MailRenderer, RenderCtx, UiHit,
+    account_color, clip_hits_to, clip_label, draw_subtle_button, wrap_line_segments, CachedText,
+    FocusTarget, MailRenderInput, MailRenderer, RenderCtx, UiHit,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,7 +73,7 @@ pub(super) struct CachedReaderBlock {
     join_bottom: bool,
     block: RichBlock,
     plain_text: String,
-    lines: Vec<(usize, usize)>,
+    pub(super) lines: Vec<(usize, usize)>,
     x_off: f32,
     y_text_off: f32,
     line_h: f32,
@@ -93,7 +93,7 @@ pub(super) struct ReaderLayoutCache {
     has_html: bool,
     body_max_w: i32,
     scale_tenths: u32,
-    blocks: Vec<CachedReaderBlock>,
+    pub(super) blocks: Vec<CachedReaderBlock>,
     /// Find-bar matches for the last query: searched once per query and layout, not on
     /// every frame. Replaced together with the layout.
     find: RefCell<Option<(String, Rc<[ReaderFindMatch]>)>>,
@@ -653,7 +653,7 @@ impl MailRenderer {
                         1.0,
                         c_accent_border,
                     );
-                    text.draw_text_ellipsized(
+                    text.draw_ellipsized(
                         canvas,
                         &tf("mail.ui.reader.invite_title", &[("title", &inv.title)]),
                         (rx + 12.0 * s) as i32,
@@ -668,7 +668,7 @@ impl MailRenderer {
                             ..TextStyle::default()
                         },
                     );
-                    text.draw_text_ellipsized(
+                    text.draw_ellipsized(
                         canvas,
                         &format!("{}  ·  {}", inv.when_label, inv.location),
                         (rx + 12.0 * s) as i32,
@@ -815,7 +815,7 @@ impl MailRenderer {
                     } else {
                         crypto.summary(&msg.sender_email)
                     };
-                    text.draw_text_ellipsized(
+                    text.draw_ellipsized(
                         canvas,
                         &label,
                         (rx + 10.0 * s) as i32,
@@ -947,7 +947,7 @@ impl MailRenderer {
                     right_x = lr.x - 8.0 * s;
 
                     let label = tn("mail.ui.reader.blocked_images", blocked_imgs);
-                    text.draw_text_ellipsized(
+                    text.draw_ellipsized(
                         canvas,
                         &label,
                         (rx + 10.0 * s) as i32,
@@ -1097,7 +1097,7 @@ impl MailRenderer {
                             1.0,
                             if hovered { c_accent } else { c_border_soft },
                         );
-                        text.draw_text_ellipsized(
+                        text.draw_ellipsized(
                             canvas,
                             &lbl,
                             (ax + 9.0 * s) as i32,
@@ -1212,7 +1212,7 @@ impl MailRenderer {
                         };
                         let when = other.formatted_time();
                         let when_w = 70.0 * s;
-                        text.draw_text_ellipsized(
+                        text.draw_ellipsized(
                             canvas,
                             &who,
                             (r.x + 10.0 * s) as i32,
@@ -1242,7 +1242,7 @@ impl MailRenderer {
                                 ..TextStyle::default()
                             },
                         );
-                        text.draw_text_ellipsized(
+                        text.draw_ellipsized(
                             canvas,
                             &other.snippet,
                             (r.x + 10.0 * s) as i32,
@@ -1400,7 +1400,7 @@ impl MailRenderer {
 
             // Row 1: Full-width Subject
             let subj_max_w = (reader_w - pad * 2.0).max(80.0 * s);
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 &msg.subject,
                 (reader_x + pad) as i32,
@@ -1663,7 +1663,7 @@ impl MailRenderer {
 
             let sender_x = reader_x + pad + av_sz + 10.0 * s;
             let sender_w = (reader_w - pad * 2.0 - av_sz - 100.0 * s).max(80.0 * s);
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 &msg.sender_name,
                 sender_x as i32,
@@ -1690,7 +1690,7 @@ impl MailRenderer {
                 msg.recipients.join(", ")
             };
             let addr_line = format!("{}  →  {}", msg.sender_email, to_str);
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 &addr_line,
                 sender_x as i32,
@@ -1724,7 +1724,7 @@ impl MailRenderer {
                     .measure_width(acc.display_name(), acc_style)
                     .min(104.0 * s);
                 let right = reader_x + reader_w - pad;
-                text.draw_text_ellipsized(
+                text.draw_ellipsized(
                     canvas,
                     acc.display_name(),
                     (right - name_w - 1.0 * s) as i32,
@@ -2250,8 +2250,8 @@ fn draw_highlighted_lines(
             let hs = ms.max(ls);
             let he = me.min(le);
             if he > hs {
-                let x0 = text.measure_width(&entry.plain_text[ls..hs], style);
-                let x1 = text.measure_width(&entry.plain_text[ls..he], style);
+                let x0 = text.measure_line(&entry.plain_text[ls..hs], style);
+                let x1 = text.measure_line(&entry.plain_text[ls..he], style);
                 let col = if is_active {
                     c_warn.with_alpha(155)
                 } else {
@@ -2265,8 +2265,8 @@ fn draw_highlighted_lines(
             let hs = ss.max(ls);
             let he = se.min(le);
             if he > hs {
-                let x0 = text.measure_width(&entry.plain_text[ls..hs], style);
-                let x1 = text.measure_width(&entry.plain_text[ls..he], style);
+                let x0 = text.measure_line(&entry.plain_text[ls..hs], style);
+                let x1 = text.measure_line(&entry.plain_text[ls..he], style);
                 canvas.fill_rounded_rect(
                     x + x0,
                     ly + 1.0,
@@ -2278,7 +2278,8 @@ fn draw_highlighted_lines(
             }
         }
         if !seg.is_empty() {
-            text.draw_text(
+            // In pieces the text engine caches: a row of a wide reader is longer than that.
+            text.draw_line(
                 canvas,
                 seg,
                 x as i32,
@@ -2521,6 +2522,8 @@ fn draw_rich_block(
                 Some(real) => format!("⚠  {label}  →  {real}"),
                 None => format!("↗  {label}"),
             };
+            // A bare URL as label can be very long; it is cut off by the pill anyway.
+            let display = clip_label(&display);
             let link_col = if mismatch.is_some() { c_warn } else { c_info };
             let measured = text.measure_width(
                 &display,
@@ -2555,7 +2558,7 @@ fn draw_rich_block(
                 1.0,
                 link_col.with_alpha(if hovered { 150 } else { 65 }),
             );
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 &display,
                 (rect.x + 9.0 * s) as i32,
@@ -2654,7 +2657,7 @@ fn draw_rich_block(
                             }
                             _ => t("mail.ui.reader.image_loading"),
                         };
-                        text.draw_text_ellipsized(
+                        text.draw_ellipsized(
                             canvas,
                             &lbl,
                             (rx + 10.0 * s) as i32,
@@ -2693,7 +2696,7 @@ fn draw_rich_block(
                 if idx > 0 {
                     canvas.fill_rect(cx, ry + 5.0 * s, 1.0, block_h - 10.0 * s, c_border_soft);
                 }
-                text.draw_text_ellipsized(
+                text.draw_ellipsized(
                     canvas,
                     cell,
                     (cx + 8.0 * s) as i32,

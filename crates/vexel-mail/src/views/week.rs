@@ -6,7 +6,7 @@ use vexel_mail_core::i18n::{first_day_of_week, weekday_short};
 use vexel_mail_core::CalendarEvent;
 use vexel_ui::{Canvas, TextAlign, TextEngine, TextStyle, UiRect};
 
-use crate::ui::UiHit;
+use crate::ui::{CachedText, UiHit};
 
 use super::{status_color, ViewPalette};
 
@@ -450,7 +450,7 @@ fn draw_event_block(
         color: pal.text,
         ..TextStyle::default()
     };
-    text.draw_text_ellipsized(
+    text.draw_ellipsized(
         canvas,
         &ev.title,
         (r.x + 5.0 * s) as i32,
@@ -460,7 +460,7 @@ fn draw_event_block(
         style,
     );
     if timed && r.h >= line_h * 2.0 + 2.0 * s {
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &ev.formatted_time_range(),
             (r.x + 5.0 * s) as i32,

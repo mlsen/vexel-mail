@@ -5,7 +5,7 @@ use vexel_mail_core::{
 };
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect};
 
-use crate::ui::{draw_subtle_button, FocusTarget, UiHit};
+use crate::ui::{draw_subtle_button, CachedText, FocusTarget, UiHit};
 
 use super::{audience_label, draw_modal_row_input, ViewPalette};
 
@@ -195,7 +195,7 @@ pub fn render_move_folder_modal(
         } else {
             canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0 * s, pal.bg);
         }
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &f.display_name(),
             (r.x + 10.0 * s) as i32,
@@ -355,7 +355,7 @@ pub fn render_folder_modal(
             r.h - 6.0 * s,
         );
         let ren_r = UiRect::new(del_r.x - ren_w - 6.0 * s, del_r.y, ren_w, del_r.h);
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &f.display_name(),
             (r.x + 10.0 * s) as i32,
@@ -483,7 +483,7 @@ pub fn render_folder_modal(
         Some(err) => (err.clone(), pal.err),
         None => (t("mail.views.folders.delete_note"), pal.text_muted),
     };
-    text.draw_text_ellipsized(
+    text.draw_ellipsized(
         canvas,
         &note.0,
         (mx0 + 14.0 * s) as i32,
@@ -542,7 +542,7 @@ pub fn render_auto_reply_modal(
         0.0,
         pal.surface,
     );
-    text.draw_text_ellipsized(
+    text.draw_ellipsized(
         canvas,
         &tf("mail.views.auto_reply.title", &[("account", account_name)]),
         (mx0 + 12.0 * s) as i32,
@@ -747,7 +747,7 @@ pub fn render_auto_reply_modal(
     );
     hits.push((save_r, UiHit::AutoReplySave));
     if let Some(err) = &modal.error_msg {
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             err,
             (mx0 + 14.0 * s) as i32,
@@ -874,7 +874,7 @@ pub fn render_outbox_modal(
         } else {
             item.draft.subject.trim().to_string()
         };
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &tf(
                 "mail.views.outbox.subject_to",
@@ -917,7 +917,7 @@ pub fn render_outbox_modal(
                 ],
             )
         };
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &detail,
             (r.x + 10.0 * s) as i32,
@@ -1027,7 +1027,7 @@ pub fn render_outbox_modal(
     } else {
         String::new()
     };
-    text.draw_text_ellipsized(
+    text.draw_ellipsized(
         canvas,
         &note,
         (mx0 + 14.0 * s) as i32,
@@ -1136,7 +1136,7 @@ pub fn render_source_modal(
     canvas.fill_rect(mx0, my0 + hdr_h - 1.0, mw, 1.0, pal.border_soft);
 
     let title = format!("{} — {}", t("mail.views.source.title"), modal.subject);
-    text.draw_text_ellipsized(
+    text.draw_ellipsized(
         canvas,
         &title,
         (mx0 + 14.0 * s) as i32,
@@ -1221,7 +1221,7 @@ pub fn render_source_modal(
             continue;
         }
         let is_hdr = idx < header_end && line.contains(':') && !line.starts_with(' ');
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             line,
             (body_x + pad) as i32,
@@ -1245,7 +1245,7 @@ pub fn render_source_modal(
     let close_btn_r = UiRect::new(mx0 + mw - 12.0 * s - close_btn_w, fy, close_btn_w, fh);
     let copy_r = UiRect::new(close_btn_r.x - 8.0 * s - copy_w, fy, copy_w, fh);
     if !modal.note.is_empty() {
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &modal.note,
             (mx0 + 14.0 * s) as i32,
@@ -1411,7 +1411,7 @@ pub fn render_context_menu(
             .map(|(l, k)| (l.trim_end(), Some(k.trim())))
             .unwrap_or((label.as_str(), None));
         let key_w = if shortcut.is_some() { 22.0 * s } else { 0.0 };
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             label,
             (r.x + 10.0 * s) as i32,

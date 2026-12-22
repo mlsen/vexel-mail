@@ -15,6 +15,7 @@ pub use reader::ReaderPos;
 pub use reader::{ReaderFindState, ReaderSelection};
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use vexel_mail_core::discover::Discovery;
 use vexel_mail_core::{
@@ -572,7 +573,11 @@ pub struct MailRenderer {
     compose_pad: f32,
     /// Soft-wrapped visual rows of the compose body: `(logical row, byte start, byte end)`.
     compose_vrows: Vec<(usize, usize, usize)>,
-    compose_wrap_key: Option<(u64, i32)>,
+    /// What `compose_vrows` was computed for: hash of the text, hash of width, scale and font.
+    compose_wrap_key: Option<(u64, u64)>,
+    /// Wrapped rows per line text (for the layout in `compose_wrap_key`), so a keystroke
+    /// re-wraps the line it changed instead of the whole body.
+    compose_line_wraps: HashMap<String, Rc<[(usize, usize)]>>,
 }
 
 impl MailRenderer {
@@ -595,6 +600,7 @@ impl MailRenderer {
             compose_pad: 10.0,
             compose_vrows: Vec::new(),
             compose_wrap_key: None,
+            compose_line_wraps: HashMap::new(),
         }
     }
 
@@ -998,8 +1004,139 @@ impl MailRenderer {
     }
 }
 
+/// The text engine keeps shaped and rasterised labels only up to this many bytes
+/// (`MAX_CACHED_TEXT_BYTES` in vexel-ui). Longer text is shaped from scratch on every call,
+/// which costs milliseconds: a list of mails with 255-character previews took ~75 ms per frame.
+pub(crate) const LABEL_CACHE_BYTES: usize = 180;
+
+/// `label`, or its start followed by "…" when it is too long for the text engine's cache.
+/// For one-line labels only: their box cuts them off long before this many bytes.
+pub(crate) fn clip_label(label: &str) -> std::borrow::Cow<'_, str> {
+    if label.len() <= LABEL_CACHE_BYTES {
+        return std::borrow::Cow::Borrowed(label);
+    }
+    let mut cut = LABEL_CACHE_BYTES - '…'.len_utf8();
+    while !label.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}…", label[..cut].trim_end()))
+}
+
+/// Pieces of `line` of at most [`LABEL_CACHE_BYTES`] bytes each, cut after a space where
+/// there is one (the widths of such pieces add up exactly), else at a char boundary.
+pub(crate) fn label_chunks(mut rest: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut cut = rest.len().min(LABEL_CACHE_BYTES);
+        if cut < rest.len() {
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if let Some(space) = rest[..cut].rfind(' ') {
+                cut = space + 1;
+            }
+        }
+        let (head, tail) = rest.split_at(cut);
+        rest = tail;
+        Some(head)
+    })
+}
+
+/// Text drawing that always goes through the text engine's label cache.
+pub(crate) trait CachedText {
+    /// `draw_text_ellipsized` for labels of any length (see [`clip_label`]).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ellipsized(
+        &mut self,
+        canvas: &mut Canvas,
+        label: &str,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        style: TextStyle<'_>,
+    );
+
+    /// Width of one line of any length, measured in cacheable pieces.
+    fn measure_line(&mut self, line: &str, style: TextStyle<'_>) -> f32;
+
+    /// Draws one left-aligned line of any length in cacheable pieces, clipped to `max_w`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line(
+        &mut self,
+        canvas: &mut Canvas,
+        line: &str,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        style: TextStyle<'_>,
+    );
+}
+
+impl CachedText for TextEngine {
+    fn draw_ellipsized(
+        &mut self,
+        canvas: &mut Canvas,
+        label: &str,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        style: TextStyle<'_>,
+    ) {
+        self.draw_text_ellipsized(canvas, &clip_label(label), x, y, max_w, max_h, style);
+    }
+
+    fn measure_line(&mut self, line: &str, style: TextStyle<'_>) -> f32 {
+        if line.len() <= LABEL_CACHE_BYTES {
+            return self.measure_width(line, style);
+        }
+        label_chunks(line)
+            .map(|piece| self.measure_width(piece, style))
+            .sum()
+    }
+
+    fn draw_line(
+        &mut self,
+        canvas: &mut Canvas,
+        line: &str,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        style: TextStyle<'_>,
+    ) {
+        let style = TextStyle {
+            align: TextAlign::Left,
+            ..style
+        };
+        if line.len() <= LABEL_CACHE_BYTES {
+            self.draw_text(canvas, line, x, y, max_w, max_h, style);
+            return;
+        }
+        let right = x + max_w;
+        let mut px = x as f32;
+        for piece in label_chunks(line) {
+            let at = px.round() as i32;
+            if at >= right {
+                break;
+            }
+            self.draw_text(canvas, piece, at, y, right - at, max_h, style);
+            px += self.measure_width(piece, style);
+        }
+    }
+}
+
 /// Splits `line` into byte ranges that each fit `max_w`, breaking after the last space where
 /// possible (else mid-word). An empty line yields one empty range.
+///
+/// Shaping costs time in proportion to the text handed over, so a row is found in a window
+/// of about two rows of text instead of the whole rest of the line (which made a paragraph
+/// of n characters cost n² and froze the reader on mails without line breaks), and a line
+/// that fits is only measured, which the text engine remembers across re-layouts.
 pub(crate) fn wrap_line_segments(
     text: &mut TextEngine,
     line: &str,
@@ -1009,20 +1146,45 @@ pub(crate) fn wrap_line_segments(
     if line.is_empty() {
         return vec![(0, 0)];
     }
+    // Bytes a row holds at an average glyph width of half the font size; twice that is the
+    // window (doubled again if it all fits after all).
+    let row_bytes = ((max_w / (style.size.max(8.0) * 0.5)) as usize).clamp(24, 2048);
+    let window = row_bytes * 2;
     let mut out = Vec::new();
     let mut start = 0;
     while start < line.len() {
         let rest = &line[start..];
-        let mut fit = text.byte_offset_for_x(rest, max_w, style).min(rest.len());
-        while fit > 0 && !rest.is_char_boundary(fit) {
-            fit -= 1;
+        if rest.len() <= row_bytes.min(LABEL_CACHE_BYTES)
+            && text.measure_width(rest, style) <= max_w
+        {
+            out.push((start, line.len()));
+            break;
         }
+        let mut probe_len = window;
+        let fit = loop {
+            let mut end = probe_len.min(rest.len());
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut fit = text.byte_offset_for_x(&rest[..end], max_w, style).min(end);
+            while fit > 0 && !rest.is_char_boundary(fit) {
+                fit -= 1;
+            }
+            // Everything in the window fits: the row may go on behind it.
+            if fit < end || end == rest.len() {
+                break fit;
+            }
+            probe_len = probe_len.saturating_mul(2);
+        };
         if fit >= rest.len() {
             out.push((start, line.len()));
             break;
         }
         let cut = if fit == 0 {
             rest.chars().next().map_or(rest.len(), char::len_utf8)
+        } else if rest.as_bytes()[fit] == b' ' {
+            // The word fits exactly; only its space does not, and that may hang over.
+            fit + 1
         } else {
             match rest[..fit].rfind(' ') {
                 Some(sp) if sp > 0 => sp + 1,

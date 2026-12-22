@@ -4,7 +4,7 @@ use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRec
 use crate::settings::SettingsPage;
 use crate::views::AppMode;
 
-use super::{FocusTarget, MailRenderInput, MailRenderer, RenderCtx, UiHit};
+use super::{CachedText, FocusTarget, MailRenderInput, MailRenderer, RenderCtx, UiHit};
 
 impl MailRenderer {
     pub(super) fn render_toolbar(
@@ -337,7 +337,7 @@ impl MailRenderer {
         } else {
             w - 32.0 * s
         };
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             left_status,
             (22.0 * s) as i32,
@@ -398,7 +398,7 @@ impl MailRenderer {
             let ty = st_y - th - 12.0 * s;
             canvas.fill_rounded_rect(tx, ty, tw, th, 8.0 * s, c_titlebar);
             canvas.stroke_rounded_rect(tx, ty, tw, th, 8.0 * s, 1.0, c_accent_border);
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 label,
                 (tx + 16.0 * s) as i32,

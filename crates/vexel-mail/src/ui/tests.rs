@@ -1451,3 +1451,463 @@ fn source_lines_wrap_without_losing_text() {
     assert!(modal.lines.iter().all(|l| l.chars().count() <= 96));
     assert_eq!(modal.lines[2..].concat(), long);
 }
+
+/// Demo data and empty state for a frame; [`Fixture::input`] borrows it.
+struct Fixture {
+    theme: Theme,
+    accounts: Vec<Account>,
+    account_colors: HashMap<String, usize>,
+    account_unread: HashMap<String, usize>,
+    folders: Vec<Folder>,
+    counts: MailboxCounts,
+    selection: FolderSelection,
+    thread_counts: HashMap<String, usize>,
+    messages: Vec<(Message, usize)>,
+    selected: Option<Message>,
+    none_selected: HashSet<String>,
+    events: Vec<CalendarEvent>,
+    contacts: Vec<Contact>,
+    remote_images: crate::images::RemoteImageCache,
+    context_menu: ContextMenuState,
+}
+
+impl Fixture {
+    fn demo() -> Self {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_demo_data_if_empty(&store).unwrap();
+        let selection = FolderSelection::UnifiedInbox;
+        let messages = store
+            .query_message_headers(&selection, ListFilter::All, "")
+            .unwrap();
+        let selected = store.get_message(&messages[0].0.id).unwrap();
+        Self {
+            theme: default_fallback_theme(),
+            accounts: store.list_accounts().unwrap(),
+            account_colors: HashMap::new(),
+            account_unread: store.account_unread_counts().unwrap(),
+            folders: store.list_folders().unwrap(),
+            counts: store.counts().unwrap(),
+            selection,
+            thread_counts: HashMap::new(),
+            messages,
+            selected,
+            none_selected: HashSet::new(),
+            events: store.list_events("").unwrap(),
+            contacts: store.list_contacts("").unwrap(),
+            remote_images: crate::images::RemoteImageCache::new(),
+            context_menu: ContextMenuState::new(),
+        }
+    }
+
+    /// The mail view with the first mail open, nothing hovered or focused.
+    fn input(&self) -> MailRenderInput<'_> {
+        MailRenderInput {
+            mode: AppMode::Mail,
+            theme: &self.theme,
+            accounts: &self.accounts,
+            account_colors: &self.account_colors,
+            account_unread: &self.account_unread,
+            folders: &self.folders,
+            counts: &self.counts,
+            selection: &self.selection,
+            can_load_older: false,
+            filter: ListFilter::All,
+            group_threads: false,
+            thread_counts: &self.thread_counts,
+            messages: &self.messages,
+            selected_id: self.selected.as_ref().map(|m| m.id.as_str()),
+            selected_message: self.selected.as_ref(),
+            multi_selected: &self.none_selected,
+            undo_label: None,
+            outbox: &[],
+            outbox_open: false,
+            spell: None,
+            spell_label: "ABC",
+            compose_crypto: None,
+            conversation: &[],
+            events: &self.events,
+            selected_event_id: None,
+            cal_view_mode: CalendarViewMode::Agenda,
+            cal_anchor_day: chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(),
+            hidden_calendar_accounts: &self.none_selected,
+            cal_year: 2026,
+            cal_month: 12,
+            cal_scroll: 0.0,
+            contacts: &self.contacts,
+            contact_filter: ContactFilter::All,
+            selected_contact_id: None,
+            armed_delete: None,
+            contacts_scroll: 0.0,
+            compact: false,
+            last_sync: None,
+            syncing: false,
+            status_msg: "",
+            hovered_url: None,
+            list_scroll: 0.0,
+            reader_scroll: 0.0,
+            reader_selection: None,
+            remote_images_allowed: false,
+            remote_images: &self.remote_images,
+            remote_images_rev: 0,
+            sidebar_width: None,
+            list_width: None,
+            context_menu: &self.context_menu,
+            focus: FocusTarget::None,
+            pointer_pos: (-1.0, -1.0),
+        }
+    }
+}
+
+/// The window's widgets and dialogs: renders an input in one call.
+struct Stage {
+    canvas: Canvas,
+    text: TextEngine,
+    renderer: MailRenderer,
+    search: TextInput,
+    quick_reply: TextInput,
+    reader_find: ReaderFindState,
+    compose: ComposeState,
+    account_modal: AccountModalState,
+    move_modal: MoveFolderModalState,
+    folder_modal: FolderModalState,
+    event_modal: NewEventModalState,
+    contact_modal: NewContactModalState,
+    source_modal: SourceModalState,
+    settings: SettingsState,
+}
+
+impl Stage {
+    fn new(w: u32, h: u32) -> Self {
+        Self {
+            canvas: Canvas::new(w, h).unwrap(),
+            text: TextEngine::new(),
+            renderer: MailRenderer::new(),
+            search: TextInput::new(),
+            quick_reply: TextInput::new(),
+            reader_find: ReaderFindState::new(),
+            compose: ComposeState::new(),
+            account_modal: AccountModalState::new(),
+            move_modal: MoveFolderModalState::new(),
+            folder_modal: FolderModalState::new(),
+            event_modal: NewEventModalState::new(),
+            contact_modal: NewContactModalState::new(),
+            source_modal: SourceModalState::new(),
+            settings: SettingsState::default(),
+        }
+    }
+
+    fn render(&mut self, input: &MailRenderInput<'_>) {
+        let settings_view = SettingsView {
+            accounts: input.accounts,
+            account_colors: input.account_colors,
+            focus: input.focus,
+            theme_id: None,
+            compact: input.compact,
+            spell_lang: "de_DE",
+            reminder_minutes: 15,
+            notify_new_mail: true,
+            sync_limit: 50,
+        };
+        self.renderer.render(
+            &mut self.canvas,
+            &mut self.text,
+            input,
+            &mut self.search,
+            &mut self.quick_reply,
+            &mut self.reader_find,
+            &mut self.compose,
+            &mut self.account_modal,
+            &self.move_modal,
+            &mut self.folder_modal,
+            &mut self.event_modal,
+            &mut self.contact_modal,
+            &mut self.source_modal,
+            &mut self.settings,
+            &settings_view,
+            1.0,
+        );
+    }
+}
+
+/// Frame times for the heavy cases; run with
+/// `cargo test -p vexel-mail bench_ -- --ignored --nocapture`.
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn bench_frames() {
+    use std::time::Instant;
+    let mut fx = Fixture::demo();
+    let mut stage = Stage::new(1600, 900);
+    let time = |stage: &mut Stage, input: &MailRenderInput<'_>, label: &str| {
+        stage.render(input);
+        let t = Instant::now();
+        for _ in 0..20 {
+            stage.render(input);
+        }
+        eprintln!(
+            "{label}: {:.2} ms/frame",
+            t.elapsed().as_secs_f64() * 1000.0 / 20.0
+        );
+    };
+    time(&mut stage, &fx.input(), "mail demo");
+    // long snippets (Graph bodyPreview: 255 chars)
+    let long = "Sehr geehrte Damen und Herren, anbei erhalten Sie die gewünschten Unterlagen für das nächste Quartal. ".repeat(3);
+    let base = fx.messages[0].clone();
+    fx.messages = (0..400)
+        .map(|i| {
+            let mut m = base.clone();
+            m.0.id = format!("m{i}");
+            m.0.snippet = long.chars().take(255).collect();
+            m
+        })
+        .collect();
+    time(&mut stage, &fx.input(), "mail 400 long snippets");
+    for m in &mut fx.messages {
+        m.0.snippet.truncate(120);
+    }
+    time(&mut stage, &fx.input(), "mail 400 short snippets");
+    // long mail body wide
+    let mut sel = fx.selected.clone().unwrap();
+    sel.body_html = None;
+    sel.body_text = (0..200)
+        .map(|i| format!("Absatz {i}: {}", long))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    fx.selected = Some(sel);
+    let mut wide = Stage::new(2560, 1300);
+    time(&mut wide, &fx.input(), "reader long mail 2560 wide");
+    time(&mut stage, &fx.input(), "reader long mail 1600 wide");
+    // calendar with many events
+    let ev0 = fx.events[0].clone();
+    fx.events = (0..1500)
+        .map(|i| {
+            let mut e = ev0.clone();
+            e.id = format!("e{i}");
+            e.start_at = ev0.start_at + chrono::Duration::hours(6 * i as i64 - 1500);
+            e.end_at = e.start_at + chrono::Duration::hours(1);
+            e
+        })
+        .collect();
+    let mut input = fx.input();
+    input.mode = AppMode::Calendar;
+    time(&mut stage, &input, "calendar agenda 1500 events");
+    input.cal_view_mode = CalendarViewMode::Week;
+    time(&mut stage, &input, "calendar week 1500 events");
+    input.cal_year = 2030;
+    input.cal_view_mode = CalendarViewMode::Agenda;
+    time(
+        &mut stage,
+        &input,
+        "calendar agenda 1500 events, empty month",
+    );
+}
+
+/// Cost of a keystroke in a long compose body and of opening a mail with a huge paragraph.
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn bench_layouts() {
+    use std::time::Instant;
+    let mut fx = Fixture::demo();
+    let mut stage = Stage::new(1600, 900);
+    let long = "Sehr geehrte Damen und Herren, anbei erhalten Sie die gewünschten Unterlagen für das nächste Quartal. ".repeat(3);
+    // compose: reply with 500 quoted lines, one keystroke
+    stage.compose.open_new(Some(&fx.accounts[0]), None);
+    let quote = (0..500)
+        .map(|i| format!("> Zeile {i}: {}", &long[..90]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    stage.compose.body.insert_str(&quote);
+    stage.compose.body.row = 0;
+    stage.compose.body.col = 0;
+    let mut input = fx.input();
+    input.focus = FocusTarget::ComposeBody;
+    stage.render(&input);
+    let t = Instant::now();
+    for _ in 0..5 {
+        stage.compose.body.insert_str("x");
+        stage.render(&input);
+    }
+    eprintln!(
+        "compose keystroke, 500 quoted lines: {:.1} ms",
+        t.elapsed().as_secs_f64() * 200.0
+    );
+    stage.compose.body.clear();
+    stage.compose.body.insert_str(&long.repeat(10));
+    stage.render(&input);
+    let t = Instant::now();
+    for _ in 0..5 {
+        stage.compose.body.insert_str("x");
+        stage.render(&input);
+    }
+    eprintln!(
+        "compose keystroke, one 3000-char paragraph: {:.1} ms",
+        t.elapsed().as_secs_f64() * 200.0
+    );
+    stage.compose.open = false;
+    for n in [10usize, 60] {
+        let mut sel = fx.selected.clone().unwrap();
+        sel.id = format!("long{n}");
+        sel.body_html = None;
+        sel.body_text = long.repeat(n);
+        fx.selected = Some(sel);
+        let t = Instant::now();
+        stage.render(&fx.input());
+        eprintln!(
+            "reader open, one {}-char paragraph: {:.1} ms",
+            long.len() * n,
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
+#[test]
+fn long_labels_are_clipped_and_chunked_on_char_boundaries() {
+    let short = "Grüße aus Köln";
+    assert_eq!(clip_label(short), short);
+    assert!(label_chunks(short).eq([short]));
+
+    // Two-byte characters all the way: no cut may land inside one.
+    let long = "äöü ß€".repeat(60);
+    let clipped = clip_label(&long);
+    assert!(clipped.len() <= LABEL_CACHE_BYTES && clipped.ends_with('…'));
+    assert!(long.starts_with(clipped.trim_end_matches('…')));
+    let pieces: Vec<&str> = label_chunks(&long).collect();
+    assert!(pieces.len() > 1 && pieces.iter().all(|p| p.len() <= LABEL_CACHE_BYTES));
+    assert_eq!(pieces.concat(), long);
+    assert!(
+        pieces[..pieces.len() - 1].iter().all(|p| p.ends_with(' ')),
+        "pieces end after a space where there is one"
+    );
+    // No spaces at all (a long URL): still split, still nothing lost.
+    let url = "é".repeat(500);
+    assert_eq!(label_chunks(&url).collect::<String>(), url);
+}
+
+#[test]
+fn chunked_lines_measure_like_whole_ones() {
+    let mut text = TextEngine::new();
+    let theme = default_fallback_theme();
+    let style = TextStyle {
+        font_family: Some(theme.typography.ui_font.as_str()),
+        size: 12.8,
+        ..TextStyle::default()
+    };
+    let line =
+        "Die Prüfung der Unterlagen für das dritte Quartal ergab keine Auffälligkeiten. ".repeat(5);
+    assert!(line.len() > 2 * LABEL_CACHE_BYTES);
+    let whole = text.measure_width(&line, style);
+    let pieces = text.measure_line(&line, style);
+    assert!(
+        (whole - pieces).abs() < 1.0,
+        "chunked {pieces} vs whole {whole}"
+    );
+}
+
+#[test]
+fn wrapping_a_huge_paragraph_keeps_every_byte_and_fits_the_width() {
+    let mut text = TextEngine::new();
+    let theme = default_fallback_theme();
+    let style = TextStyle {
+        font_family: Some(theme.typography.ui_font.as_str()),
+        size: 12.8,
+        ..TextStyle::default()
+    };
+    // Words, a long unbreakable run and narrow glyphs (more of them fit than the window
+    // guesses), without a single line break.
+    let para = format!(
+        "{}{}{}",
+        "Größere Anhänge überträgt der Server nur zögerlich. ".repeat(40),
+        "x".repeat(700),
+        " il.,;:".repeat(120)
+    );
+    for max_w in [90.0f32, 420.0, 1900.0] {
+        let segs = wrap_line_segments(&mut text, &para, max_w, style);
+        let joined: String = segs.iter().map(|&(a, b)| &para[a..b]).collect();
+        assert_eq!(joined, para, "width {max_w}");
+        for &(a, b) in &segs {
+            let w = text.measure_line(para[a..b].trim_end(), style);
+            assert!(
+                w <= max_w + 1.0,
+                "row {a}..{b} is {w} px wide, limit {max_w}"
+            );
+        }
+        // Rows are filled: a row that ends in the middle of the text is followed by a word
+        // that would not have fitted behind it.
+        for pair in segs.windows(2) {
+            let (a, b) = pair[0];
+            let next_word = para[pair[1].0..pair[1].1]
+                .split_inclusive(' ')
+                .next()
+                .unwrap_or("");
+            let with_next = format!("{}{}", &para[a..b], next_word.trim_end());
+            assert!(
+                text.measure_line(&with_next, style) > max_w,
+                "row {a}..{b} was broken early at width {max_w}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compose_rewraps_only_changed_lines() {
+    let fx = Fixture::demo();
+    let mut stage = Stage::new(1280, 800);
+    stage.compose.open_new(Some(&fx.accounts[0]), None);
+    stage
+        .compose
+        .body
+        .insert_str("Erste Zeile\n> Zitat\n> Zitat\nLetzte Zeile");
+    let mut input = fx.input();
+    input.focus = FocusTarget::ComposeBody;
+    stage.render(&input);
+    // Three different lines, one of them twice.
+    assert_eq!(stage.renderer.compose_line_wraps.len(), 3);
+    assert_eq!(stage.renderer.compose_vrows.len(), 4);
+    let kept = stage.renderer.compose_line_wraps["> Zitat"].clone();
+
+    stage.compose.body.insert_str("!");
+    stage.render(&input);
+    let wraps = &stage.renderer.compose_line_wraps;
+    assert!(wraps.contains_key("Letzte Zeile!") && !wraps.contains_key("Letzte Zeile"));
+    assert!(
+        Rc::ptr_eq(&kept, &wraps["> Zitat"]),
+        "an untouched line is not wrapped again"
+    );
+}
+
+#[test]
+fn reader_draws_rows_longer_than_the_label_cache() {
+    let mut fx = Fixture::demo();
+    let mut msg = fx.selected.clone().unwrap();
+    msg.body_html = None;
+    msg.body_text =
+        "Ein Absatz ohne Umbruch, der in einem sehr breiten Fenster lange Zeilen ergibt. "
+            .repeat(30);
+    fx.selected = Some(msg);
+    let mut stage = Stage::new(3200, 900);
+    stage.reader_find.open = true;
+    stage.reader_find.input.set_text("fenster");
+    let mut input = fx.input();
+    stage.render(&input);
+    let layout = stage.renderer.reader_cache.as_ref().unwrap();
+    let longest = layout
+        .blocks
+        .iter()
+        .flat_map(|b| b.lines.iter().map(|&(a, e)| e - a))
+        .max()
+        .unwrap();
+    assert!(
+        longest > LABEL_CACHE_BYTES,
+        "test needs a long row, got {longest}"
+    );
+    // Find highlights and a selection across such rows are measured the same way.
+    let matches = stage.renderer.reader_find_matches("fenster");
+    assert_eq!(matches.len(), 30);
+    input.reader_selection = Some(ReaderSelection {
+        anchor: ReaderPos { block: 0, byte: 5 },
+        focus: ReaderPos {
+            block: matches[29].block,
+            byte: matches[29].end,
+        },
+    });
+    stage.render(&input);
+}

@@ -3,6 +3,8 @@
 
 use vexel_ui::{Canvas, Color, TextEngine, TextStyle, UiRect};
 
+use crate::ui::CachedText;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AreaKey {
     Left,
@@ -207,7 +209,7 @@ impl TextArea {
         }
         for (i, line) in self.lines.iter().enumerate().skip(self.top).take(visible) {
             let ly = rect.y + pad + (i - self.top) as f32 * line_h;
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 line,
                 (rect.x + pad) as i32,
@@ -217,7 +219,7 @@ impl TextArea {
                 style,
             );
             if self.focused && i == self.row {
-                let cx = (rect.x + pad + text.measure_width(&line[..self.col], style))
+                let cx = (rect.x + pad + text.measure_line(&line[..self.col], style))
                     .min(rect.x + rect.w - pad);
                 canvas.fill_rect(cx, ly + line_h * 0.15, 1.5 * s, line_h * 0.7, focus_border);
             }

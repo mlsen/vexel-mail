@@ -7,7 +7,7 @@ use vexel_mail_core::i18n::{t, tf};
 use vexel_mail_core::{Account, AccountConfig};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect};
 
-use crate::ui::{AccountModalState, AccountModalTab, FocusTarget, UiHit};
+use crate::ui::{AccountModalState, AccountModalTab, CachedText, FocusTarget, UiHit};
 use crate::views::ViewPalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +65,7 @@ impl<'p> W<'_, '_, 'p> {
 
     fn label(&mut self, y: f32, text: &str, size: f32, color: Color, bold: bool) {
         let st = self.style(size, color, bold);
-        self.text.draw_text_ellipsized(
+        self.text.draw_ellipsized(
             self.canvas,
             text,
             self.x as i32,
@@ -423,7 +423,7 @@ pub fn render_account_wizard(
             }
             if !m365 {
                 let ms = c.style(11.6, pal.text_muted, false);
-                c.text.draw_text_ellipsized(
+                c.text.draw_ellipsized(
                     c.canvas,
                     &t("mail.wizard.name.dav_later"),
                     x as i32,
@@ -490,7 +490,7 @@ pub fn render_account_wizard(
         c.canvas
             .fill_rounded_rect(c.x, ey, c.w, 36.0 * s, 7.0 * s, pal.err.with_alpha(30));
         let es = c.style(11.6, pal.err, false);
-        c.text.draw_text_ellipsized(
+        c.text.draw_ellipsized(
             c.canvas,
             &err,
             (c.x + 12.0 * s) as i32,
@@ -685,7 +685,7 @@ fn sign_in_microsoft(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f
             }
             None => {
                 let ts = c.style(12.0, c.pal.text, false);
-                c.text.draw_text_ellipsized(
+                c.text.draw_ellipsized(
                     c.canvas,
                     &t("mail.wizard.sign_in.ms_browser_open"),
                     (c.x + 14.0 * s) as i32,
@@ -766,7 +766,7 @@ fn sign_in_imap(c: &mut W<'_, '_, '_>, st: &mut AccountModalState, mut y: f32) {
     );
     if let Some(hint) = st.discovery.as_ref().and_then(|d| d.app_password_hint) {
         let hs = c.style(11.4, c.pal.warn, false);
-        c.text.draw_text_ellipsized(
+        c.text.draw_ellipsized(
             c.canvas,
             hint,
             c.x as i32,

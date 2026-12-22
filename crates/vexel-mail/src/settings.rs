@@ -14,7 +14,7 @@ use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRec
 
 use crate::textarea::TextArea;
 use crate::theme::{load_builtin_theme, short_theme_id, short_theme_name, BUILTIN_THEME_IDS};
-use crate::ui::{account_color, FocusTarget, UiHit};
+use crate::ui::{account_color, CachedText, FocusTarget, UiHit};
 use crate::views::ViewPalette;
 
 /// Account colours as written to `config.toml`, in palette order (accent, info, warn, ok, err).
@@ -514,7 +514,7 @@ pub fn render_settings(
             ..TextStyle::default()
         },
     );
-    text.draw_text_ellipsized(
+    text.draw_ellipsized(
         canvas,
         &state.page.subtitle(),
         px as i32,
@@ -653,7 +653,7 @@ impl<'p> Ctx<'_, 'p> {
         } else {
             y + 6.0 * s
         };
-        self.text.draw_text_ellipsized(
+        self.text.draw_ellipsized(
             self.canvas,
             label,
             self.x as i32,
@@ -664,7 +664,7 @@ impl<'p> Ctx<'_, 'p> {
         );
         if !desc.is_empty() {
             let st = self.style(11.0, self.pal.text_muted, false);
-            self.text.draw_text_ellipsized(
+            self.text.draw_ellipsized(
                 self.canvas,
                 desc,
                 self.x as i32,
@@ -1005,7 +1005,7 @@ fn general_page(
                 align: TextAlign::Center,
                 ..ctx.style(11.2, if on { ctx.pal.accent } else { ctx.pal.text_sec }, on)
             };
-            ctx.text.draw_text_ellipsized(
+            ctx.text.draw_ellipsized(
                 ctx.canvas,
                 &p.name,
                 r.x as i32,
@@ -1577,7 +1577,7 @@ fn account_footer(ctx: &mut Ctx<'_, '_>, form: &AccountForm, y0: f32, h: f32) {
         align: TextAlign::Right,
         ..ctx.style(11.4, col, false)
     };
-    ctx.text.draw_text_ellipsized(
+    ctx.text.draw_ellipsized(
         ctx.canvas,
         &msg,
         mx0 as i32,
@@ -1618,7 +1618,7 @@ pub fn render_remove_confirm(
         color,
         ..TextStyle::default()
     };
-    text.draw_text_ellipsized(
+    text.draw_ellipsized(
         canvas,
         &tf("mail.settings.remove.title", &[("name", account_name)]),
         (dx + 22.0 * s) as i32,
@@ -1732,7 +1732,7 @@ fn shortcuts_page(ctx: &mut Ctx<'_, '_>, flow: &mut Flow) {
             );
             let st = ctx.style(12.2, ctx.pal.text_sec, false);
             let dx = ctx.x + (150.0 * s).max(kw + 14.0 * s);
-            ctx.text.draw_text_ellipsized(
+            ctx.text.draw_ellipsized(
                 ctx.canvas,
                 what,
                 dx as i32,

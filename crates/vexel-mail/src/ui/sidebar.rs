@@ -3,8 +3,8 @@ use vexel_mail_core::{Folder, FolderRole, FolderSelection, ProtocolKind};
 use vexel_ui::{Canvas, TextAlign, TextEngine, TextStyle, UiRect};
 
 use super::{
-    account_color, badge_label, badge_width, draw_section_label, MailRenderInput, MailRenderer,
-    RenderCtx, UiHit,
+    account_color, badge_label, badge_width, draw_section_label, CachedText, MailRenderInput,
+    MailRenderer, RenderCtx, UiHit,
 };
 
 impl MailRenderer {
@@ -109,7 +109,7 @@ impl MailRenderer {
             let badge_w = badge.map_or(0.0, |n| {
                 badge_width(&badge_label(n as u64), 22.0, s) + 4.0 * s
             });
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 label,
                 (rect.x + 8.0 * s) as i32,
@@ -171,7 +171,7 @@ impl MailRenderer {
             }
             let label = badge_label(input.outbox.len() as u64);
             let bw = badge_width(&label, 22.0, s);
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 &t("mail.ui.sidebar.outbox"),
                 (rect.x + 8.0 * s) as i32,
@@ -254,7 +254,7 @@ impl MailRenderer {
             } else {
                 0.0
             };
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 acc.display_name(),
                 (rect.x + 21.0 * s) as i32,
@@ -378,7 +378,7 @@ impl MailRenderer {
                 } else {
                     0.0
                 };
-                text.draw_text_ellipsized(
+                text.draw_ellipsized(
                     canvas,
                     &folder.display_name(),
                     (rect.x + 10.0 * s) as i32,

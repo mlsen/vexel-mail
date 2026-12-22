@@ -4,7 +4,7 @@ use vexel_ui::{
     Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle, UiRect,
 };
 
-use crate::ui::{draw_section_label, draw_subtle_button, FocusTarget, UiHit};
+use crate::ui::{draw_section_label, draw_subtle_button, CachedText, FocusTarget, UiHit};
 
 use super::{source_badge, ContactFilter, ViewPalette};
 
@@ -158,7 +158,7 @@ pub fn render_contacts_view(
         } else if rect.contains(mx, my) {
             canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.0 * s, pal.hover);
         }
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &lbl,
             (rect.x + 10.0 * s) as i32,
@@ -325,7 +325,7 @@ pub fn render_contacts_view(
         );
 
         let tx = rect.x + 18.0 * s + av_sz;
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &ct.display_name,
             tx as i32,
@@ -340,7 +340,7 @@ pub fn render_contacts_view(
                 ..TextStyle::default()
             },
         );
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &ct.email,
             tx as i32,
@@ -439,7 +439,7 @@ pub fn render_contacts_view(
             },
         );
         let nx = detail_x + dpad + av_sz + 14.0 * s;
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &ct.display_name,
             nx as i32,
@@ -463,7 +463,7 @@ pub fn render_contacts_view(
                 &[("source", &source_badge(ct.source))],
             ),
         };
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &sub,
             nx as i32,
@@ -818,7 +818,7 @@ pub fn render_new_contact_modal(
     );
 
     if let Some(ref err) = modal.error_msg {
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             err,
             (mx0 + 14.0 * s) as i32,

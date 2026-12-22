@@ -9,7 +9,7 @@ use vexel_ui::{
     Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle, UiRect,
 };
 
-use crate::ui::{draw_section_label, draw_subtle_button, FocusTarget, UiHit};
+use crate::ui::{draw_section_label, draw_subtle_button, CachedText, FocusTarget, UiHit};
 
 use super::week::{self, render_week_grid, WeekGrid};
 use super::{days_in_month, draw_modal_row_input, response_label, status_color, ViewPalette};
@@ -509,7 +509,7 @@ pub fn render_calendar_view(
                     pal.text_muted,
                 );
             }
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 acc.display_name(),
                 (r.x + 18.0 * s) as i32,
@@ -596,7 +596,7 @@ pub fn render_calendar_view(
             next_w,
             UiHit::CalendarDay(monday + chrono::Duration::days(7)),
         ));
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             &title,
             (next_w.x + nav_w + 10.0 * s) as i32,
@@ -730,7 +730,7 @@ pub fn render_calendar_view(
                     );
                 }
 
-                text.draw_text_ellipsized(
+                text.draw_ellipsized(
                     canvas,
                     &ev.title,
                     (rect.x + 12.0 * s) as i32,
@@ -745,7 +745,7 @@ pub fn render_calendar_view(
                         ..TextStyle::default()
                     },
                 );
-                text.draw_text_ellipsized(
+                text.draw_ellipsized(
                     canvas,
                     &ev.formatted_time_range(),
                     (rect.x + 12.0 * s) as i32,
@@ -780,7 +780,7 @@ pub fn render_calendar_view(
                 } else {
                     &ev.location
                 };
-                text.draw_text_ellipsized(
+                text.draw_ellipsized(
                     canvas,
                     sub,
                     (rect.x + 12.0 * s) as i32,
@@ -887,7 +887,7 @@ pub fn render_calendar_view(
         dy += 24.0 * s;
 
         if !ev.location.is_empty() {
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 &tf(
                     "mail.views.calendar.location",
@@ -918,7 +918,7 @@ pub fn render_calendar_view(
                     &[("name", &ev.organizer_name), ("email", &ev.organizer_email)],
                 )
             };
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 &org,
                 (detail_x + dpad) as i32,
@@ -1542,7 +1542,7 @@ pub fn render_new_event_modal(
     fy += fh + 7.0 * s;
 
     if let Some(ref err) = modal.error_msg {
-        text.draw_text_ellipsized(
+        text.draw_ellipsized(
             canvas,
             err,
             (mx0 + 14.0 * s) as i32,

@@ -6,7 +6,7 @@ use vexel_ui::{
 };
 
 use super::{
-    account_color, draw_subtle_button, wrap_line_segments, ComposeFormat, FocusTarget,
+    account_color, draw_subtle_button, wrap_line_segments, CachedText, ComposeFormat, FocusTarget,
     MailRenderInput, MailRenderer, RenderCtx, UiHit,
 };
 
@@ -1088,7 +1088,7 @@ impl MailRenderer {
             } else {
                 compose.account_email.clone()
             };
-            text.draw_text_ellipsized(
+            text.draw_ellipsized(
                 canvas,
                 &switch_hint,
                 (field_x + 4.0 * s) as i32,
@@ -1626,19 +1626,36 @@ impl MailRenderer {
             let inner_w = (body_rect.w - pad_in * 2.0).max(20.0);
 
             // Soft wrap: long lines (e.g. quoted paragraphs) used to be cut off with "…" and the
-            // caret ran out of the box. Rows are re-wrapped only when text or width change.
+            // caret ran out of the box. Rows are re-wrapped only when text or width change, and
+            // then only the lines that are new: wrapping means shaping, and re-shaping a
+            // 500-line quote on every keystroke took about a second.
             let wrap_key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 compose.body.lines.hash(&mut h);
-                (h.finish(), inner_w as i32)
+                let mut layout = std::collections::hash_map::DefaultHasher::new();
+                (inner_w as i32, s.to_bits(), ui_font).hash(&mut layout);
+                (h.finish(), layout.finish())
             };
             if self.compose_wrap_key != Some(wrap_key) {
+                let mut known = std::mem::take(&mut self.compose_line_wraps);
+                if self.compose_wrap_key.map(|k| k.1) != Some(wrap_key.1) {
+                    known.clear();
+                }
                 self.compose_vrows.clear();
                 for (row, line) in compose.body.lines.iter().enumerate() {
-                    for (a, b) in wrap_line_segments(text, line, inner_w, text_style) {
-                        self.compose_vrows.push((row, a, b));
-                    }
+                    let segs = match self.compose_line_wraps.get(line.as_str()) {
+                        Some(segs) => segs.clone(),
+                        None => {
+                            let segs = known.remove(line.as_str()).unwrap_or_else(|| {
+                                wrap_line_segments(text, line, inner_w, text_style).into()
+                            });
+                            self.compose_line_wraps.insert(line.clone(), segs.clone());
+                            segs
+                        }
+                    };
+                    self.compose_vrows
+                        .extend(segs.iter().map(|&(a, b)| (row, a, b)));
                 }
                 self.compose_wrap_key = Some(wrap_key);
             }
@@ -1656,7 +1673,7 @@ impl MailRenderer {
             self.compose_pad = pad_in;
 
             if compose.body.is_empty() {
-                text.draw_text_ellipsized(
+                text.draw_ellipsized(
                     canvas,
                     &t("mail.ui.compose.body_placeholder"),
                     (body_rect.x + pad_in) as i32,
@@ -1720,7 +1737,7 @@ impl MailRenderer {
                     }
 
                     if !seg.is_empty() {
-                        text.draw_text_ellipsized(
+                        text.draw_ellipsized(
                             canvas,
                             seg,
                             (body_rect.x + pad_in) as i32,
@@ -1948,7 +1965,7 @@ impl MailRenderer {
                     tx += w + 6.0 * s;
                 }
                 if compose.sign || compose.encrypt {
-                    text.draw_text_ellipsized(
+                    text.draw_ellipsized(
                         canvas,
                         kind,
                         tx as i32,
@@ -2020,7 +2037,7 @@ impl MailRenderer {
                                 );
                             }
                             let display = format!("{}  <{}>", ct.display_name, ct.email);
-                            text.draw_text_ellipsized(
+                            text.draw_ellipsized(
                                 canvas,
                                 &display,
                                 (r.x + 8.0 * s) as i32,
