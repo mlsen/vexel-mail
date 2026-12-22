@@ -1103,7 +1103,7 @@ pub fn render_calendar_view(
         dy += 14.0 * s;
 
         if !ev.body_preview.trim().is_empty() {
-            text.draw_text_wrapped(
+            text.draw_wrapped(
                 canvas,
                 &ev.body_preview,
                 (detail_x + dpad) as i32,

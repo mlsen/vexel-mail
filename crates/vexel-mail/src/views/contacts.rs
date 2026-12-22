@@ -618,7 +618,7 @@ pub fn render_contacts_view(
                     detail_w - dpad * 2.0 - 94.0 * s,
                 )
             };
-            let drawn_h = text.draw_text_wrapped(
+            let drawn_h = text.draw_wrapped(
                 canvas,
                 val,
                 vx as i32,

@@ -2174,3 +2174,33 @@ fn scrolled_cards_are_not_clickable_through_the_list_headers() {
         );
     }
 }
+
+#[test]
+fn long_wrapped_text_is_drawn_in_paragraphs_of_the_same_height() {
+    let mut text = TextEngine::new();
+    let mut canvas = Canvas::new(600, 2000).unwrap();
+    let theme = default_fallback_theme();
+    let style = TextStyle {
+        font_family: Some(theme.typography.ui_font.as_str()),
+        size: 12.6,
+        color: Color::rgba(255, 255, 255, 255),
+        ..TextStyle::default()
+    };
+    // An invitation's description: paragraphs, blank lines, 2000 characters.
+    let para = "Bitte bringt die Unterlagen für die Besprechung der Quartalszahlen mit. ";
+    let body = format!(
+        "{}\n\n{}\n{}\n\nViele Grüße",
+        para.repeat(8),
+        para.repeat(9),
+        para.repeat(10)
+    );
+    assert!(body.len() > 1024);
+    let whole = text.draw_text_wrapped(&mut canvas, &body, 10, 10, 500, 1900, 1.48, style);
+    let pieces = text.draw_wrapped(&mut canvas, &body, 10, 10, 500, 1900, 1.48, style);
+    assert_eq!(pieces, whole);
+    // The height limit holds for the pieces too.
+    assert_eq!(
+        text.draw_wrapped(&mut canvas, &body, 10, 10, 500, 100, 1.48, style),
+        100
+    );
+}

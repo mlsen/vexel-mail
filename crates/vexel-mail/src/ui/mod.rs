@@ -1025,12 +1025,19 @@ pub(crate) fn clip_label(label: &str) -> std::borrow::Cow<'_, str> {
 
 /// Pieces of `line` of at most [`LABEL_CACHE_BYTES`] bytes each, cut after a space where
 /// there is one (the widths of such pieces add up exactly), else at a char boundary.
-pub(crate) fn label_chunks(mut rest: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn label_chunks(rest: &str) -> impl Iterator<Item = &str> {
+    text_chunks(rest, LABEL_CACHE_BYTES)
+}
+
+/// Wrapped text is cached up to this many bytes (`MAX_CACHED_WRAPPED_BYTES` in vexel-ui).
+const WRAPPED_CACHE_BYTES: usize = 1024;
+
+fn text_chunks(mut rest: &str, limit: usize) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
-        let mut cut = rest.len().min(LABEL_CACHE_BYTES);
+        let mut cut = rest.len().min(limit);
         if cut < rest.len() {
             while !rest.is_char_boundary(cut) {
                 cut -= 1;
@@ -1075,6 +1082,22 @@ pub(crate) trait CachedText {
         max_h: i32,
         style: TextStyle<'_>,
     );
+
+    /// `draw_text_wrapped` for text of any length: beyond the engine's cache limit it is
+    /// drawn paragraph by paragraph (a long event description was shaped on every frame).
+    /// Returns the height used, at most `max_h`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wrapped(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        line_spacing: f32,
+        style: TextStyle<'_>,
+    ) -> i32;
 }
 
 impl CachedText for TextEngine {
@@ -1128,6 +1151,50 @@ impl CachedText for TextEngine {
             self.draw_text(canvas, piece, at, y, right - at, max_h, style);
             px += self.measure_width(piece, style);
         }
+    }
+
+    fn draw_wrapped(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        line_spacing: f32,
+        style: TextStyle<'_>,
+    ) -> i32 {
+        if text.len() <= WRAPPED_CACHE_BYTES {
+            return self.draw_text_wrapped(canvas, text, x, y, max_w, max_h, line_spacing, style);
+        }
+        let line_h = (style.size.max(8.0) * line_spacing.max(1.1)).ceil() as i32;
+        let mut used = 0;
+        for para in text.split('\n') {
+            if used >= max_h {
+                break;
+            }
+            if para.trim().is_empty() {
+                used += line_h;
+                continue;
+            }
+            // A paragraph beyond the limit is rare; it gets a line break at a space.
+            for piece in text_chunks(para, WRAPPED_CACHE_BYTES) {
+                if used >= max_h {
+                    break;
+                }
+                used += self.draw_text_wrapped(
+                    canvas,
+                    piece,
+                    x,
+                    y + used,
+                    max_w,
+                    max_h - used,
+                    line_spacing,
+                    style,
+                );
+            }
+        }
+        used.min(max_h)
     }
 }
 
