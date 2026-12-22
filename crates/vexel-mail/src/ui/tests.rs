@@ -52,12 +52,12 @@ fn compose_body_survives_empty_selection_then_backspace() {
     assert_eq!(body.text(), "abxy");
 }
 use crate::theme::default_fallback_theme;
-use vexel_mail_core::{seed_demo_data_if_empty, MailStore};
+use vexel_mail_core::{fixtures::seed_mailbox, MailStore};
 
 #[test]
 fn renders_three_pane_layout_and_populates_hit_targets() {
     let store = MailStore::open_in_memory().unwrap();
-    seed_demo_data_if_empty(&store).unwrap();
+    seed_mailbox(&store).unwrap();
 
     let theme = default_fallback_theme();
     let accounts = store.list_accounts().unwrap();
@@ -549,7 +549,7 @@ fn multiline_body_formats_italic_code_bullet_and_quote() {
 #[test]
 fn compose_state_reply_reply_all_forward_and_pristine() {
     let store = MailStore::open_in_memory().unwrap();
-    seed_demo_data_if_empty(&store).unwrap();
+    seed_mailbox(&store).unwrap();
     let accounts = store.list_accounts().unwrap();
     let work = &accounts[0];
     let mut msg = store.get_message("msg-1").unwrap().unwrap();
@@ -619,7 +619,7 @@ fn wrap_line_segments_breaks_at_spaces_and_handles_empty() {
 #[test]
 fn renders_compose_and_all_dialog_modals_with_expected_hits() {
     let store = MailStore::open_in_memory().unwrap();
-    seed_demo_data_if_empty(&store).unwrap();
+    seed_mailbox(&store).unwrap();
     let theme = default_fallback_theme();
     let accounts = store.list_accounts().unwrap();
     let account_unread = store.account_unread_counts().unwrap();
@@ -931,7 +931,7 @@ fn renders_compose_and_all_dialog_modals_with_expected_hits() {
 #[test]
 fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
     let store = MailStore::open_in_memory().unwrap();
-    seed_demo_data_if_empty(&store).unwrap();
+    seed_mailbox(&store).unwrap();
     let theme = default_fallback_theme();
     let accounts = store.list_accounts().unwrap();
     let account_unread = store.account_unread_counts().unwrap();
@@ -1068,7 +1068,7 @@ fn reader_supports_text_selection_word_bounds_and_ctrl_f_find() {
     let matches = renderer.reader_find_matches("microsoft");
     assert!(
         !matches.is_empty(),
-        "expected matches for 'microsoft' in demo mail"
+        "expected matches for 'microsoft' in the fixture mail"
     );
     let first = &matches[0];
 
@@ -1455,7 +1455,7 @@ fn source_lines_wrap_without_losing_text() {
     assert_eq!(modal.lines[2..].concat(), long);
 }
 
-/// Demo data and empty state for a frame; [`Fixture::input`] borrows it.
+/// The fixture mailbox and empty state for a frame; [`Fixture::input`] borrows it.
 struct Fixture {
     theme: Theme,
     accounts: Vec<Account>,
@@ -1475,9 +1475,9 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn demo() -> Self {
+    fn mailbox() -> Self {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
         let selection = FolderSelection::UnifiedInbox;
         let messages = store
             .query_message_headers(&selection, ListFilter::All, "")
@@ -1639,7 +1639,7 @@ impl Stage {
 #[ignore = "prints timings, asserts nothing"]
 fn bench_frames() {
     use std::time::Instant;
-    let mut fx = Fixture::demo();
+    let mut fx = Fixture::mailbox();
     let mut stage = Stage::new(1600, 900);
     let time = |stage: &mut Stage, input: &MailRenderInput<'_>, label: &str| {
         stage.render(input);
@@ -1652,7 +1652,7 @@ fn bench_frames() {
             t.elapsed().as_secs_f64() * 1000.0 / 20.0
         );
     };
-    time(&mut stage, &fx.input(), "mail demo");
+    time(&mut stage, &fx.input(), "mail");
     // long snippets (Graph bodyPreview: 255 chars)
     let long = "Sehr geehrte Damen und Herren, anbei erhalten Sie die gewünschten Unterlagen für das nächste Quartal. ".repeat(3);
     let base = fx.messages[0].clone();
@@ -1710,7 +1710,7 @@ fn bench_frames() {
 #[ignore = "prints timings, asserts nothing"]
 fn bench_layouts() {
     use std::time::Instant;
-    let mut fx = Fixture::demo();
+    let mut fx = Fixture::mailbox();
     let mut stage = Stage::new(1600, 900);
     let long = "Sehr geehrte Damen und Herren, anbei erhalten Sie die gewünschten Unterlagen für das nächste Quartal. ".repeat(3);
     // compose: reply with 500 quoted lines, one keystroke
@@ -1853,7 +1853,7 @@ fn wrapping_a_huge_paragraph_keeps_every_byte_and_fits_the_width() {
 
 #[test]
 fn compose_rewraps_only_changed_lines() {
-    let fx = Fixture::demo();
+    let fx = Fixture::mailbox();
     let mut stage = Stage::new(1280, 800);
     stage.compose.open_new(Some(&fx.accounts[0]), None);
     stage
@@ -1880,7 +1880,7 @@ fn compose_rewraps_only_changed_lines() {
 
 #[test]
 fn reader_draws_rows_longer_than_the_label_cache() {
-    let mut fx = Fixture::demo();
+    let mut fx = Fixture::mailbox();
     let mut msg = fx.selected.clone().unwrap();
     msg.body_html = None;
     msg.body_text =
@@ -1918,7 +1918,7 @@ fn reader_draws_rows_longer_than_the_label_cache() {
 
 #[test]
 fn every_attachment_row_is_within_the_readers_scroll_range() {
-    let mut fx = Fixture::demo();
+    let mut fx = Fixture::mailbox();
     let mut msg = fx.selected.clone().unwrap();
     msg.body_html = None;
     msg.body_text = "Zeile\n\n".repeat(60);
@@ -1957,7 +1957,7 @@ fn every_attachment_row_is_within_the_readers_scroll_range() {
 
 #[test]
 fn find_scrolls_to_the_row_a_match_starts_on() {
-    let mut fx = Fixture::demo();
+    let mut fx = Fixture::mailbox();
     let mut msg = fx.selected.clone().unwrap();
     let body: Vec<String> = (0..80).map(|i| format!("wort{i:02}x")).collect();
     msg.body_html = None;
@@ -2054,7 +2054,7 @@ fn compose_body_pastes_into_the_middle_of_a_line() {
 
 #[test]
 fn compose_shows_all_attachments_in_rows_or_counts_the_rest() {
-    let fx = Fixture::demo();
+    let fx = Fixture::mailbox();
     let mut stage = Stage::new(1280, 800);
     stage.compose.open_new(Some(&fx.accounts[0]), None);
     let removable = |stage: &Stage| {
@@ -2105,7 +2105,7 @@ fn compose_shows_all_attachments_in_rows_or_counts_the_rest() {
 
 #[test]
 fn compose_scrolls_only_to_keep_the_caret_in_view() {
-    let fx = Fixture::demo();
+    let fx = Fixture::mailbox();
     let mut stage = Stage::new(1280, 800);
     stage.compose.open_new(Some(&fx.accounts[0]), None);
     let text: Vec<String> = (0..60).map(|i| format!("Zeile {i}")).collect();
@@ -2137,7 +2137,7 @@ fn compose_scrolls_only_to_keep_the_caret_in_view() {
 
 #[test]
 fn scrolled_cards_are_not_clickable_through_the_list_headers() {
-    let mut fx = Fixture::demo();
+    let mut fx = Fixture::mailbox();
     let base = fx.contacts[0].clone();
     fx.contacts = (0..40)
         .map(|i| {
@@ -2227,7 +2227,7 @@ fn reply_chain_text() -> String {
 
 #[test]
 fn quoted_tail_is_folded_behind_a_toggle_until_asked_for() {
-    let mut fx = Fixture::demo();
+    let mut fx = Fixture::mailbox();
     let mut msg = fx.selected.clone().unwrap();
     msg.subject = "Re: Termin".into();
     msg.body_html = None;
@@ -2346,7 +2346,7 @@ fn narrow_windows_leave_the_reader_room_and_cut_no_buttons() {
     assert_eq!((sb, list), (212.0, 358.0));
 
     // No click target reaches beyond the window in any view, also not at the smallest size.
-    let fx = Fixture::demo();
+    let fx = Fixture::mailbox();
     for (w, h) in [(680u32, 420u32), (760, 560), (900, 600)] {
         for (mode, view) in [
             (AppMode::Mail, CalendarViewMode::Agenda),
@@ -2396,16 +2396,16 @@ fn write_png(canvas: &Canvas, path: &std::path::Path) {
     writer.write_image_data(canvas.as_rgba_bytes()).unwrap();
 }
 
-/// Frames of the demo data as PNG files, to look at a layout without a Wayland session:
+/// Frames of the fixture mailbox as PNG files, to look at a layout without a Wayland session:
 /// `VEXEL_MAIL_SHOTS=/some/dir cargo test -p vexel-mail shots_ -- --ignored`.
 #[test]
 #[ignore = "writes PNG files, asserts nothing"]
-fn shots_of_the_demo_views() {
+fn shots_of_the_views() {
     let Some(dir) = std::env::var_os("VEXEL_MAIL_SHOTS").map(std::path::PathBuf::from) else {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
-    let fx = Fixture::demo();
+    let fx = Fixture::mailbox();
     for (w, h) in [(1220, 740), (900, 600), (760, 560), (680, 420)] {
         for mode in [AppMode::Mail, AppMode::Calendar, AppMode::Contacts] {
             let mut stage = Stage::new(w, h);
@@ -2421,7 +2421,7 @@ fn shots_of_the_demo_views() {
         stage.render(&input);
         write_png(&stage.canvas, &dir.join(format!("Week-{w}x{h}.png")));
         // A reply chain, its quoted tail folded and shown.
-        let mut reply = Fixture::demo();
+        let mut reply = Fixture::mailbox();
         let mut msg = reply.selected.clone().unwrap();
         msg.subject = "Re: Termin".into();
         msg.body_html = None;

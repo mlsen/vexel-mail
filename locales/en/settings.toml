@@ -80,7 +80,7 @@ auto_reply_desc = "Out-of-office message in Microsoft 365"
 auto_reply_setup = "Set up …"
 remove = "Remove account …"
 save = "Save"
-demo = "Demo account  ·  Changes are not saved"
+not_in_config = "Not in config.toml  ·  Changes are not saved"
 unsaved = "Not saved  ·  Ctrl+S"
 saved = "Saved"
 

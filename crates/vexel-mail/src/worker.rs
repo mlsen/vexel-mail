@@ -530,7 +530,7 @@ fn run_worker_loop(
                     .collect();
                 if syncable.is_empty() {
                     emit(WorkerEvent::SyncFinished {
-                        summary: t("mail.worker.sync.demo_mode"),
+                        summary: t("mail.worker.sync.nothing_to_sync"),
                         fetched: 0,
                     });
                     continue;
@@ -859,7 +859,7 @@ fn run_worker_loop(
                     emit(WorkerEvent::StoreChanged);
                     continue;
                 }
-                match send_draft_now(
+                let outcome = send_draft_now(
                     &store,
                     &mut accounts,
                     &secrets,
@@ -867,35 +867,8 @@ fn run_worker_loop(
                     self_cmd_tx,
                     &emit,
                     &draft,
-                ) {
-                    Ok(msg) => {
-                        let _ = store.outbox_remove(&id);
-                        remove_outbox_files(&id);
-                        emit(WorkerEvent::MailSent(msg));
-                    }
-                    Err(error) if is_transient_send_error(&error) => {
-                        // Offline: queue it properly (with copies of the attachments); only
-                        // then the parked entry may go.
-                        match queue_in_outbox(&store, &draft, &error) {
-                            Ok(()) => {
-                                let _ = store.outbox_remove(&id);
-                            }
-                            Err(err) => {
-                                warn!(error = %err, "could not copy attachments for the outbox");
-                                let _ = store.outbox_failed_again(&id, &error);
-                            }
-                        }
-                        emit(WorkerEvent::MailSent(t("mail.worker.outbox.queued")));
-                    }
-                    Err(error) => {
-                        let _ = store.outbox_hold(&id, &error);
-                        emit(WorkerEvent::ParkedSendFailed {
-                            id,
-                            draft: Box::new(draft),
-                            error,
-                        });
-                    }
-                }
+                );
+                settle_parked_send(&store, &emit, id, draft, outcome);
             }
 
             WorkerCmd::FlushOutbox { force, report } => {
@@ -1278,7 +1251,6 @@ fn run_worker_loop(
                             )));
                             continue;
                         }
-                        let _ = store.remove_demo_accounts();
                         let _ = store.upsert_account(&cfg.to_account());
 
                         if let Some(existing) = accounts.iter_mut().find(|a| a.id == cfg.id) {
@@ -2007,7 +1979,6 @@ fn finish_m365_login(
         return;
     }
 
-    let _ = store.remove_demo_accounts();
     let _ = store.upsert_account(&cfg.to_account());
     if let Some(existing) = accounts.iter_mut().find(|a| a.id == cfg.id) {
         *existing = cfg.clone();
@@ -2028,6 +1999,47 @@ fn finish_m365_login(
     let _ = self_cmd_tx.send(WorkerCmd::SyncAccount(cfg.id));
 }
 
+/// What becomes of a mail sent with [`WorkerCmd::SendParked`] once the send has an outcome:
+/// sent, it leaves the outbox; offline, it is queued there for another try; rejected, it is
+/// held and handed back for editing.
+fn settle_parked_send(
+    store: &MailStore,
+    emit: &dyn Fn(WorkerEvent),
+    id: String,
+    draft: OutgoingDraft,
+    outcome: std::result::Result<String, String>,
+) {
+    match outcome {
+        Ok(msg) => {
+            let _ = store.outbox_remove(&id);
+            remove_outbox_files(&id);
+            emit(WorkerEvent::MailSent(msg));
+        }
+        Err(error) if is_transient_send_error(&error) => {
+            // Offline: queue it properly (with copies of the attachments); only then the
+            // parked entry may go.
+            match queue_in_outbox(store, &draft, &error) {
+                Ok(()) => {
+                    let _ = store.outbox_remove(&id);
+                }
+                Err(err) => {
+                    warn!(error = %err, "could not copy attachments for the outbox");
+                    let _ = store.outbox_failed_again(&id, &error);
+                }
+            }
+            emit(WorkerEvent::MailSent(t("mail.worker.outbox.queued")));
+        }
+        Err(error) => {
+            let _ = store.outbox_hold(&id, &error);
+            emit(WorkerEvent::ParkedSendFailed {
+                id,
+                draft: Box::new(draft),
+                error,
+            });
+        }
+    }
+}
+
 /// Sends one mail (SMTP or Graph), files the copy in "Gesendet" and deletes the draft it came
 /// from. `Ok` carries the status line, `Err` the error ([`is_transient_send_error`] tells
 /// whether the outbox should retry it).
@@ -2046,15 +2058,6 @@ fn send_draft_now(
         .ok()
         .flatten();
     let Some(acc) = find_account(accounts, &draft.account_id, watchers, self_cmd_tx) else {
-        if vexel_mail_core::store::DEMO_ACCOUNT_IDS.contains(&draft.account_id.as_str()) {
-            if let Some(prev) = draft.draft_id.as_deref() {
-                let _ = store.delete_message(prev);
-            }
-            return match store.record_sent_draft(draft) {
-                Ok(_) => Ok(t("mail.worker.send.demo_saved")),
-                Err(err) => Err(tf("mail.worker.send.error", &[("err", &err.to_string())])),
-            };
-        }
         return Err(tf(
             "mail.worker.send.account_missing",
             &[("account", &draft.account_id)],
@@ -2515,11 +2518,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("cache.db");
         let store = MailStore::open(&db).unwrap();
-        vexel_mail_core::seed_demo_data_if_empty(&store).unwrap();
-        let worker = SyncWorker::spawn(db.clone(), dir.join("att"), Vec::new(), 50, None);
-        let park = |id: &str, account: &str| {
+        let park = |id: &str| {
             let draft = OutgoingDraft {
-                account_id: account.into(),
+                account_id: "no-such-account".into(),
                 to: vec!["anna@example.org".into()],
                 subject: "Parked".into(),
                 body_text: "Hallo".into(),
@@ -2529,21 +2530,33 @@ mod tests {
                 .outbox_schedule(id, &draft, chrono::Utc::now())
                 .unwrap();
             assert!(store.outbox_claim(id, OUTBOX_CLAIM_LEASE).unwrap());
-            worker.send(WorkerCmd::SendParked {
-                id: id.into(),
-                draft,
-            });
+            draft
         };
 
-        // A demo account "sends" into the local Sent folder.
-        park("undo-ok", vexel_mail_core::store::DEMO_ACCOUNT_IDS[0]);
-        wait_for(&worker, |ev| {
-            matches!(ev, WorkerEvent::MailSent(_)).then_some(())
-        });
+        // Sent (no server here: the outcome is given): gone from the outbox.
+        let draft = park("undo-ok");
+        assert_eq!(store.outbox_list().unwrap().len(), 1);
+        let events = std::cell::RefCell::new(Vec::new());
+        settle_parked_send(
+            &store,
+            &|ev| events.borrow_mut().push(ev),
+            "undo-ok".into(),
+            draft,
+            Ok("sent".into()),
+        );
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [WorkerEvent::MailSent(msg)] if msg == "sent"
+        ));
         assert!(store.outbox_list().unwrap().is_empty());
 
         // An account that does not exist: rejected for good.
-        park("undo-bad", "no-such-account");
+        let worker = SyncWorker::spawn(db.clone(), dir.join("att"), Vec::new(), 50, None);
+        let draft = park("undo-bad");
+        worker.send(WorkerCmd::SendParked {
+            id: "undo-bad".into(),
+            draft,
+        });
         let (id, draft) = wait_for(&worker, |ev| match ev {
             WorkerEvent::ParkedSendFailed { id, draft, .. } => Some((id, draft)),
             _ => None,

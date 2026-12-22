@@ -1146,7 +1146,8 @@ impl MailApp {
         if let Some(cfg) = self.account_configs.iter().find(|a| a.id == acc_id) {
             self.settings.form.load(cfg);
         } else if let Some(acc) = self.accounts.iter().find(|a| a.id == acc_id) {
-            // Not in config.toml (demo accounts): start from the stored account.
+            // Cached, but not in config.toml (taken out by hand, or the file is unreadable):
+            // start from the stored account.
             let mut cfg = vexel_mail_core::AccountConfig::new_imap(
                 acc.id.clone(),
                 acc.name.clone(),

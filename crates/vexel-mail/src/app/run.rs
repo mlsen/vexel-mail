@@ -20,9 +20,7 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use vexel_mail_core::i18n::t;
 use vexel_mail_core::store::DEFAULT_LIST_LIMIT;
-use vexel_mail_core::{
-    seed_demo_data_if_empty, AppConfig, FolderSelection, ListFilter, MailStore, MailboxCounts,
-};
+use vexel_mail_core::{AppConfig, FolderSelection, ListFilter, MailStore, MailboxCounts};
 use vexel_ui::{AppearanceWatcher, FractionalScaling, KeyRepeater, TextEngine, TextInput};
 use wayland_client::{globals::registry_queue_init, Connection};
 
@@ -34,7 +32,9 @@ use crate::instance;
 use crate::settings::SettingsState;
 use crate::spell;
 use crate::theme::resolve_initial_theme;
-use crate::ui::{AccountModalState, ComposeState, FocusTarget, MailRenderer, ReaderFindState};
+use crate::ui::{
+    AccountModalState, ComposeState, FocusTarget, MailRenderer, ReaderFindState, UiHit,
+};
 use crate::views::{
     AppMode, CalendarViewMode, ContactFilter, ContextMenuState, FolderModalState,
     MoveFolderModalState, NewContactModalState, NewEventModalState, SourceModalState,
@@ -49,17 +49,9 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
-    let db_path = if cli.demo {
-        // In the user's own runtime directory rather than under a fixed name in the
-        // world-writable /tmp, where another local user could put a file or link first.
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .map(std::path::PathBuf::from)
-            .filter(|dir| dir.is_dir())
-            .unwrap_or_else(std::env::temp_dir)
-            .join("vexel-mail-demo.db")
-    } else {
-        cli.db.clone().unwrap_or_else(|| cfg.resolved_db_path())
-    };
+    // With an unreadable config.toml an added account could not be saved.
+    let config_readable = config_problem.is_empty();
+    let db_path = cli.db.clone().unwrap_or_else(|| cfg.resolved_db_path());
     let attachments_dir = cfg.attachments_dir();
 
     let store = MailStore::open(&db_path).unwrap_or_else(|e| {
@@ -91,21 +83,9 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         .as_mut()
         .and_then(|lock| lock.listen(&db_path, waker.clone()));
 
-    let active_accounts = if cli.demo {
-        Vec::new()
-    } else {
-        cfg.accounts.clone()
-    };
-
-    if active_accounts.is_empty() {
-        if let Ok(true) = seed_demo_data_if_empty(&store) {
-            info!(path = %db_path.display(), "seeded demo accounts & messages into SQLite cache");
-        }
-    } else {
-        let _ = store.remove_demo_accounts();
-        for acc in &active_accounts {
-            let _ = store.upsert_account(&acc.to_account());
-        }
+    let active_accounts = cfg.accounts.clone();
+    for acc in &active_accounts {
+        let _ = store.upsert_account(&acc.to_account());
     }
 
     let (theme, follow_wm_theme) =
@@ -253,7 +233,6 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         compact,
         search_input,
         parked_searches: Default::default(),
-        demo: cli.demo,
         quick_reply_input,
         compose: ComposeState::new(),
         account_modal: AccountModalState::new(),
@@ -315,6 +294,9 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         app.set_status(t("mail.app.status.autosave_restored"));
     } else if let Some(intent) = mailto_intent {
         app.open_mailto_intent(&intent);
+    } else if app.accounts.is_empty() && config_readable {
+        // Nothing set up yet: start with "Add account" instead of an empty window.
+        app.handle_hit(UiHit::AddAccountBtn);
     }
 
     if let Err(err) = event_queue.roundtrip(&mut app) {

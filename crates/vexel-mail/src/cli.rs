@@ -29,10 +29,6 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) compact: bool,
 
-    /// Force demo data mode (uses an isolated in-memory/temp cache)
-    #[arg(long)]
-    pub(crate) demo: bool,
-
     /// Optional mailto: URI (e.g. `mailto:user@example.com?subject=Hi`)
     pub(crate) mailto_uri: Option<String>,
 
@@ -482,7 +478,6 @@ pub(crate) fn run_account_cli(action: AccountCommand) -> i32 {
                 return 1;
             }
             if let Ok(store) = MailStore::open(&cfg.resolved_db_path()) {
-                let _ = store.remove_demo_accounts();
                 let _ = store.upsert_account(&acc_cfg.to_account());
             }
 
@@ -621,7 +616,6 @@ pub(crate) fn run_account_cli(action: AccountCommand) -> i32 {
                 return 1;
             }
             if let Ok(store) = MailStore::open(&cfg.resolved_db_path()) {
-                let _ = store.remove_demo_accounts();
                 let _ = store.upsert_account(&acc_cfg.to_account());
             }
 

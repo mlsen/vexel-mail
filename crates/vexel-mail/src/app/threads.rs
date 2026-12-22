@@ -49,7 +49,7 @@ mod tests {
 
     fn base() -> Message {
         let store = vexel_mail_core::MailStore::open_in_memory().unwrap();
-        vexel_mail_core::seed_demo_data_if_empty(&store).unwrap();
+        vexel_mail_core::fixtures::seed_mailbox(&store).unwrap();
         store.get_message("msg-1").unwrap().unwrap()
     }
 

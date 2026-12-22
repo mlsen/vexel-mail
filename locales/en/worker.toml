@@ -5,7 +5,7 @@ cache_open_failed = "The worker could not open the SQLite cache"
 
 # Syncing accounts and folders, loading older mail
 [mail.worker.sync]
-demo_mode = "Demo mode · Add your own accounts under Settings › Accounts"
+nothing_to_sync = "Nothing to sync · Add an account under Settings › Accounts"
 accounts.one = "Syncing {count} account..."
 accounts.other = "Syncing {count} accounts..."
 done.one = "Sync OK · {count} new, {updated} updated"
@@ -40,7 +40,6 @@ save_failed = "Could not save the draft: {err}"
 
 # Sending
 [mail.worker.send]
-demo_saved = "Saved locally (demo account / Sent)"
 error = "Error: {err}"
 account_missing = "Account '{account}' is no longer configured"
 smtp = "Sending via SMTP ({email})..."

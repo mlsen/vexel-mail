@@ -262,8 +262,6 @@ pub(crate) struct MailApp {
     /// Each mode's search text while another mode is shown (Mail, Calendar, Contacts): the
     /// field is shared, the searches are not.
     parked_searches: [String; 3],
-    /// Started with `--demo`: own database, settings not saved.
-    demo: bool,
     quick_reply_input: TextInput,
     compose: ComposeState,
     account_modal: AccountModalState,
@@ -994,12 +992,8 @@ impl MailApp {
 
     /// Read-modify-write of `config.toml` for a UI preference. Goes through
     /// [`AppConfig::load_for_update`], so an unreadable file is reported instead of being
-    /// replaced by defaults (which would drop every account in it). A `--demo` window keeps
-    /// its settings in memory: it must not change the real instance's settings.
+    /// replaced by defaults (which would drop every account in it).
     pub(crate) fn update_config(&mut self, change: impl FnOnce(&mut AppConfig)) {
-        if self.demo {
-            return;
-        }
         let saved = AppConfig::load_for_update().and_then(|mut cfg| {
             change(&mut cfg);
             cfg.save_default()

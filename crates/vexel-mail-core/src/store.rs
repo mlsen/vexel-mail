@@ -17,7 +17,8 @@ use crate::threads::ThreadLinks;
 /// Rows the mail list shows before "Ältere laden" is used.
 pub const DEFAULT_LIST_LIMIT: usize = 250;
 
-pub const DEMO_ACCOUNT_IDS: &[&str] = &["acc-m365", "acc-imap", "acc-ews"];
+/// Accounts that versions before cache version 3 wrote into an empty cache as demo data.
+const LEGACY_DEMO_ACCOUNT_IDS: &[&str] = &["acc-m365", "acc-imap", "acc-ews"];
 
 /// Indexes for the queries behind every refresh of the window (see `init_schema`). The partial
 /// ones only apply to queries that spell their condition out (`unread = 1`, not a parameter).
@@ -439,6 +440,15 @@ impl MailStore {
             self.conn
                 .busy_timeout(std::time::Duration::from_millis(5000))?;
         }
+        if version < 3 {
+            // A start without accounts used to fill the cache with made-up demo accounts,
+            // which went away when the first real account was added. Nothing adds or removes
+            // them anymore: drop what an earlier version left.
+            for id in LEGACY_DEMO_ACCOUNT_IDS {
+                self.remove_account(id)?;
+            }
+            self.conn.execute_batch("PRAGMA user_version = 3")?;
+        }
 
         Ok(())
     }
@@ -523,13 +533,6 @@ impl MailStore {
         )?;
         tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
         tx.commit()?;
-        Ok(())
-    }
-
-    pub fn remove_demo_accounts(&self) -> Result<()> {
-        for id in DEMO_ACCOUNT_IDS {
-            self.remove_account(id)?;
-        }
         Ok(())
     }
 
@@ -2256,7 +2259,7 @@ impl MailStore {
         self.record_local_copy(draft, FolderRole::Sent)
     }
 
-    /// Keeps a draft only in the local cache (demo accounts, or the server was unreachable).
+    /// Keeps a draft only in the local cache (the server was unreachable).
     /// Its attachments stay as references to the local files so the draft can be reopened.
     pub fn record_local_draft(&self, draft: &OutgoingDraft) -> Result<Message> {
         self.record_local_copy(draft, FolderRole::Drafts)
@@ -2662,12 +2665,12 @@ fn build_fts_query(raw: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::backend::seed_demo_data_if_empty;
+    use crate::fixtures::seed_mailbox;
 
     #[test]
     fn cached_html_in_plain_bodies_is_repaired_once() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
         let (msg, _) = store
             .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
             .unwrap()
@@ -2729,7 +2732,7 @@ pub(crate) mod tests {
     #[test]
     fn refresh_queries_use_indexes_instead_of_walking_the_cache() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
         for (selection, filter) in [
             (FolderSelection::UnifiedInbox, ListFilter::All),
             (FolderSelection::UnifiedInbox, ListFilter::Unread),
@@ -2737,7 +2740,7 @@ pub(crate) mod tests {
             (FolderSelection::UnifiedDrafts, ListFilter::All),
             (FolderSelection::UnifiedFlagged, ListFilter::All),
             (
-                FolderSelection::AccountInbox("acc-imap".into()),
+                FolderSelection::AccountInbox("fx-imap".into()),
                 ListFilter::All,
             ),
         ] {
@@ -2795,7 +2798,7 @@ pub(crate) mod tests {
     #[test]
     fn folders_for_selection_and_oldest_mail() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
         let inboxes = store
             .folders_for_selection(&FolderSelection::UnifiedInbox)
             .unwrap();
@@ -2835,10 +2838,10 @@ pub(crate) mod tests {
     #[test]
     fn conversation_links_replies_by_subject_and_headers() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
         let inbox = store
             .query_message_headers(
-                &FolderSelection::AccountInbox("acc-imap".into()),
+                &FolderSelection::AccountInbox("fx-imap".into()),
                 ListFilter::All,
                 "",
             )
@@ -2947,7 +2950,7 @@ pub(crate) mod tests {
     #[test]
     fn search_folds_umlauts_escapes_like_and_reads_operators() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
         let mut msg = store.get_message("msg-1").unwrap().unwrap();
         msg.id = "m-umlaut".into();
         msg.remote_uid = "u-umlaut".into();
@@ -3002,7 +3005,7 @@ pub(crate) mod tests {
     #[test]
     fn rules_see_each_mail_once() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
         let fresh = store.rules_unchecked_ids().unwrap();
         assert!(!fresh.is_empty(), "mails cached on a new database are new");
         store.mark_rules_checked(&fresh).unwrap();
@@ -3367,7 +3370,7 @@ pub(crate) mod tests {
     #[test]
     fn folders_can_be_renamed_and_deleted() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
         let inbox = store
             .folders_for_selection(&FolderSelection::UnifiedInbox)
             .unwrap()
@@ -3416,7 +3419,7 @@ pub(crate) mod tests {
     #[test]
     fn fts_rows_follow_upserts_and_deletes() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
         let all = store
             .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
             .unwrap();
@@ -3454,11 +3457,54 @@ pub(crate) mod tests {
         assert_eq!(fts_rows_after, msg_rows - 1);
     }
 
+    /// Earlier versions seeded demo accounts into an empty cache; the first open by this
+    /// version removes them with everything they hold and leaves real accounts alone.
     #[test]
-    fn seeds_demo_and_queries_unified_inbox() {
+    fn demo_accounts_of_earlier_versions_are_removed_once() {
         let store = MailStore::open_in_memory().unwrap();
-        assert!(seed_demo_data_if_empty(&store).unwrap());
-        assert!(!seed_demo_data_if_empty(&store).unwrap());
+        let account = |id: &str| Account {
+            id: id.into(),
+            name: id.into(),
+            email: format!("{id}@example.org"),
+            protocol: ProtocolKind::Imap,
+            host: "imap.example.org:993".into(),
+            enabled: true,
+        };
+        for id in ["acc-m365", "acc-imap", "acc-ews", "real"] {
+            store.upsert_account(&account(id)).unwrap();
+            store
+                .upsert_folder(&Folder {
+                    id: format!("{id}-inbox"),
+                    account_id: id.into(),
+                    name: "Inbox".into(),
+                    remote_name: "INBOX".into(),
+                    role: FolderRole::Inbox,
+                    unread_count: 0,
+                })
+                .unwrap();
+        }
+        store.conn.execute_batch("PRAGMA user_version = 2").unwrap();
+        store.init_schema().unwrap();
+
+        let ids = |store: &MailStore| -> Vec<String> {
+            let accounts = store.list_accounts().unwrap();
+            accounts.into_iter().map(|a| a.id).collect()
+        };
+        assert_eq!(ids(&store), ["real"]);
+        let folders = store.list_folders().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].id, "real-inbox");
+
+        // Only once: an account with such an id added later stays.
+        store.upsert_account(&account("acc-imap")).unwrap();
+        store.init_schema().unwrap();
+        assert_eq!(ids(&store), ["acc-imap", "real"]);
+    }
+
+    #[test]
+    fn the_fixture_mailbox_fills_the_unified_inbox() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_mailbox(&store).unwrap();
 
         let accounts = store.list_accounts().unwrap();
         assert_eq!(accounts.len(), 3);
@@ -3477,7 +3523,7 @@ pub(crate) mod tests {
     #[test]
     fn fts5_search_matches_sender_subject_and_body() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
 
         let hits = store
             .query_messages(&FolderSelection::UnifiedInbox, ListFilter::All, "Hetzner")
@@ -3499,7 +3545,7 @@ pub(crate) mod tests {
     #[test]
     fn mutates_read_flag_archive_and_records_sent() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
 
         store.set_unread("msg-1", false).unwrap();
         assert_eq!(store.counts().unwrap().unread_inbox, 1);
@@ -3518,7 +3564,7 @@ pub(crate) mod tests {
 
         let sent = store
             .record_sent_draft(&OutgoingDraft {
-                account_id: "acc-m365".into(),
+                account_id: "fx-m365".into(),
                 to: vec!["a.weber@acme-corp.example".into()],
                 cc: vec![],
                 subject: "Re: Architektur-Review".into(),
@@ -3533,7 +3579,7 @@ pub(crate) mod tests {
         let drafts_before = store.counts().unwrap().drafts_total;
         let draft = store
             .record_local_draft(&OutgoingDraft {
-                account_id: "acc-m365".into(),
+                account_id: "fx-m365".into(),
                 subject: "Halbfertig".into(),
                 body_text: "Noch nicht fertig".into(),
                 attachments: vec!["/tmp/vexel-test-anhang.pdf".into()],
@@ -3553,7 +3599,7 @@ pub(crate) mod tests {
         let events = store.list_events("").unwrap();
         assert_eq!(events.len(), 3);
         store
-            .update_event_response("evt-demo-1", EventResponseStatus::Tentative)
+            .update_event_response("evt-fx-1", EventResponseStatus::Tentative)
             .unwrap();
         assert_eq!(
             store.list_events("Architektur").unwrap()[0].response_status,
@@ -3569,7 +3615,7 @@ pub(crate) mod tests {
     #[test]
     fn search_operators_filter_sender_attachments_flags_dates_and_scheduled_outbox() {
         let store = MailStore::open_in_memory().unwrap();
-        seed_demo_data_if_empty(&store).unwrap();
+        seed_mailbox(&store).unwrap();
 
         let from_anna = store
             .query_message_headers(
@@ -3612,7 +3658,7 @@ pub(crate) mod tests {
 
         let future = Utc::now() + chrono::Duration::hours(2);
         let draft = OutgoingDraft {
-            account_id: "acc-imap".into(),
+            account_id: "fx-imap".into(),
             to: vec!["a@b.de".into()],
             subject: "Später".into(),
             body_text: "Hallo".into(),

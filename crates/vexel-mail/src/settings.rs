@@ -56,7 +56,7 @@ pub struct AccountForm {
     saved: u64,
     /// "Konto entfernen?" is asked.
     pub confirm_remove: bool,
-    /// Not in `config.toml` (demo data): shown, but nothing is saved.
+    /// Cached, but not in `config.toml`: shown, but nothing is saved.
     pub read_only: bool,
 }
 
@@ -1476,7 +1476,7 @@ fn accounts_page(
                 "https://…",
             );
         }
-        // Demo accounts have no Microsoft login to ask.
+        // An account that is not in config.toml has no Microsoft login to ask.
         Some(ProtocolKind::Exchange365) if !form.read_only => {
             ctx.section(flow, &t("mail.settings.accounts.out_of_office"), false);
             let lbl = t("mail.settings.accounts.auto_reply_setup");
@@ -1569,7 +1569,10 @@ fn account_footer(ctx: &mut Ctx<'_, '_>, form: &AccountForm, y0: f32, h: f32) {
     ctx.hits.push((sr, UiHit::AccountManageSave));
 
     let (msg, col) = if form.read_only {
-        (t("mail.settings.accounts.demo"), ctx.pal.text_muted)
+        (
+            t("mail.settings.accounts.not_in_config"),
+            ctx.pal.text_muted,
+        )
     } else if let Some(err) = &form.error {
         (err.clone(), ctx.pal.err)
     } else if dirty {

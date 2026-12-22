@@ -80,7 +80,7 @@ auto_reply_desc = "Abwesenheitsnotiz in Microsoft 365"
 auto_reply_setup = "Einrichten …"
 remove = "Konto entfernen …"
 save = "Speichern"
-demo = "Demo-Konto  ·  Änderungen werden nicht gespeichert"
+not_in_config = "Nicht in der config.toml  ·  Änderungen werden nicht gespeichert"
 unsaved = "Nicht gespeichert  ·  Strg+S"
 saved = "Gespeichert"
 

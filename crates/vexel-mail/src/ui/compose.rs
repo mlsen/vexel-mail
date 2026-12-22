@@ -702,7 +702,7 @@ impl ComposeState {
         attach_path_input.focused = false;
         Self {
             open: false,
-            // Set from a real account when compose opens; never a made-up demo sender.
+            // Set from an account when compose opens.
             account_id: String::new(),
             account_email: String::new(),
             account_protocol: ProtocolKind::Exchange365,

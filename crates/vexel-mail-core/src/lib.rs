@@ -4,6 +4,8 @@ pub mod crypto;
 pub mod dav;
 pub mod discover;
 pub mod error;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
 pub mod graph_auth;
 pub mod graph_backend;
 pub mod http;
@@ -18,7 +20,7 @@ pub mod secrets;
 pub mod store;
 pub mod threads;
 
-pub use backend::{seed_demo_data_if_empty, SyncSummary};
+pub use backend::SyncSummary;
 pub use config::{
     guess_imap_smtp_hosts, AccountConfig, AppConfig, ImapAuthMode, MailRule, TlsMode,
 };

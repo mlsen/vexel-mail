@@ -24,3 +24,7 @@ ureq.workspace = true
 url.workspace = true
 uuid.workspace = true
 vexel-i18n.workspace = true
+
+[features]
+# The made-up mailbox of `fixtures`, for the tests of the window.
+test-fixtures = []

@@ -23,3 +23,6 @@ vexel-protocol.workspace = true
 vexel-ui.workspace = true
 wayland-client = "=0.31.15"
 zune-jpeg = "=0.5.17"
+
+[dev-dependencies]
+vexel-mail-core = { workspace = true, features = ["test-fixtures"] }
