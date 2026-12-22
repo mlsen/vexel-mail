@@ -311,7 +311,7 @@ impl ImapBackend {
             // classification & display, keep the raw name for SELECT/MOVE.
             let decoded_name = decode_modified_utf7(&remote_name);
             let role = classify_imap_folder(&decoded_name, mb.attributes());
-            let display_name = display_name_for_folder(&decoded_name);
+            let display_name = display_name_for_folder(&decoded_name, mb.delimiter());
             let folder = Folder {
                 id: folder_id_for(&self.cfg.id, &remote_name),
                 account_id: self.cfg.id.clone(),
@@ -420,7 +420,15 @@ impl ImapBackend {
                         validity,
                         "IMAP UIDVALIDITY changed, dropping cached folder"
                     );
-                    store.clear_folder_messages(&folder.id)?;
+                    // Only what came from the server (numeric UIDs): a draft or sent copy
+                    // that is kept just locally has nothing to do with the server's UIDs.
+                    for (uid_s, (msg_id, ..)) in
+                        &store.existing_remote_uids(&self.cfg.id, &folder.id)?
+                    {
+                        if uid_s.parse::<u32>().is_ok() {
+                            store.delete_message(msg_id)?;
+                        }
+                    }
                     store.set_folder_uid_validity(&folder.id, validity)?;
                 }
                 Some(_) => {}
@@ -803,11 +811,8 @@ impl ImapBackend {
             .map(|n| n.name())
             .filter(|n| !n.eq_ignore_ascii_case("INBOX"))
             .collect();
-        let under_inbox = !others.is_empty()
-            && others.iter().all(|n| {
-                n.len() > inbox_prefix.len()
-                    && n[..inbox_prefix.len()].eq_ignore_ascii_case(&inbox_prefix)
-            });
+        let under_inbox =
+            !others.is_empty() && others.iter().all(|n| is_below_prefix(n, &inbox_prefix));
         Ok((
             delim,
             if under_inbox {
@@ -818,12 +823,12 @@ impl ImapBackend {
         ))
     }
 
-    fn folder_for(&self, remote_name: String) -> Folder {
+    fn folder_for(&self, remote_name: String, delim: &str) -> Folder {
         let decoded = decode_modified_utf7(&remote_name);
         Folder {
             id: folder_id_for(&self.cfg.id, &remote_name),
             account_id: self.cfg.id.clone(),
-            name: display_name_for_folder(&decoded),
+            name: display_name_for_folder(&decoded, Some(delim)),
             remote_name,
             role: FolderRole::Custom,
             unread_count: 0,
@@ -841,7 +846,7 @@ impl ImapBackend {
                 .create(&remote)
                 .map_err(|e| CoreError::Backend(format!("IMAP CREATE {name}: {e}")))?;
             let _ = session.subscribe(&remote);
-            Ok(self.folder_for(remote))
+            Ok(self.folder_for(remote, &delim))
         })();
         let _ = session.logout();
         res
@@ -863,7 +868,7 @@ impl ImapBackend {
                 .map_err(|e| CoreError::Backend(format!("IMAP RENAME: {e}")))?;
             let _ = session.unsubscribe(old_remote);
             let _ = session.subscribe(&remote);
-            Ok(self.folder_for(remote))
+            Ok(self.folder_for(remote, &delim))
         })();
         let _ = session.logout();
         res
@@ -1102,6 +1107,15 @@ impl ImapBackend {
             }
         }
     }
+}
+
+/// Whether the mailbox `name` lies below `prefix` (`INBOX.`), ASCII case ignored. Names are
+/// modified UTF-7 by the book, but servers do send raw UTF-8: no slicing at a byte offset.
+fn is_below_prefix(name: &str, prefix: &str) -> bool {
+    name.len() > prefix.len()
+        && name
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// Moves one mail of the selected folder to `to_folder`: `UID MOVE`, or without that
@@ -1783,14 +1797,17 @@ pub fn validate_folder_name(name: &str, delim: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-/// The folder's own name: the last part of its path (`INBOX.Rechnungen` → `Rechnungen`). The
-/// app shows special folders by their role (`Folder::display_name`), not by this.
-fn display_name_for_folder(remote_name: &str) -> String {
-    remote_name
-        .rsplit(['/', '.'])
-        .next()
-        .unwrap_or(remote_name)
-        .to_string()
+/// The folder's own name: the last part of its path (`INBOX.Rechnungen` → `Rechnungen`),
+/// split at the server's hierarchy delimiter and nothing else: on a server with `/`, the
+/// folder `kunde.example.de` is not called `de`. The app shows special folders by their role
+/// (`Folder::display_name`), not by this.
+fn display_name_for_folder(remote_name: &str, delim: Option<&str>) -> String {
+    match delim.filter(|d| !d.is_empty()) {
+        Some(d) => remote_name.rsplit(d).next().unwrap_or(remote_name),
+        // No hierarchy at all: the name is the name.
+        None => remote_name,
+    }
+    .to_string()
 }
 
 #[cfg(test)]
@@ -1811,6 +1828,41 @@ mod folder_name_tests {
         ] {
             assert_eq!(decode_modified_utf7(&encode_modified_utf7(name)), name);
         }
+    }
+
+    #[test]
+    fn display_names_split_at_the_servers_delimiter_only() {
+        assert_eq!(
+            display_name_for_folder("INBOX.Rechnungen", Some(".")),
+            "Rechnungen"
+        );
+        assert_eq!(
+            display_name_for_folder("[Gmail]/Alle Nachrichten", Some("/")),
+            "Alle Nachrichten"
+        );
+        // A dot in a name on a server that separates with "/" (and the other way round).
+        assert_eq!(
+            display_name_for_folder("Kunden/kunde.example.de", Some("/")),
+            "kunde.example.de"
+        );
+        assert_eq!(
+            display_name_for_folder("INBOX.Ein/Aus", Some(".")),
+            "Ein/Aus"
+        );
+        assert_eq!(
+            display_name_for_folder("v1.2 Release", None),
+            "v1.2 Release"
+        );
+    }
+
+    #[test]
+    fn the_inbox_prefix_test_survives_raw_utf8_names() {
+        assert!(is_below_prefix("INBOX.Rechnungen", "INBOX."));
+        assert!(is_below_prefix("inbox.Sent", "INBOX."));
+        assert!(!is_below_prefix("INBOX.", "INBOX."));
+        assert!(!is_below_prefix("Archiv", "INBOX."));
+        // Byte 6 is inside the "ä": slicing there used to panic the worker thread.
+        assert!(!is_below_prefix("Aufträge", "INBOX."));
     }
 
     #[test]
