@@ -1911,3 +1911,71 @@ fn reader_draws_rows_longer_than_the_label_cache() {
     });
     stage.render(&input);
 }
+
+#[test]
+fn every_attachment_row_is_within_the_readers_scroll_range() {
+    let mut fx = Fixture::demo();
+    let mut msg = fx.selected.clone().unwrap();
+    msg.body_html = None;
+    msg.body_text = "Zeile\n\n".repeat(60);
+    // Downloaded attachments: each chip carries a "save as" button, and "save all" is added.
+    msg.attachments = (0..9)
+        .map(|i| vexel_mail_core::model::Attachment {
+            id: format!("att{i}"),
+            filename: format!("Quartalsbericht-Anlage-{i}.pdf"),
+            mime_type: "application/pdf".into(),
+            size_bytes: 120_000,
+            local_path: Some(format!("/tmp/anlage-{i}.pdf")),
+        })
+        .collect();
+    fx.selected = Some(msg);
+    let mut stage = Stage::new(900, 600);
+    let mut input = fx.input();
+    stage.render(&input);
+    assert!(stage.renderer.reader_max_scroll > 0.0);
+    input.reader_scroll = stage.renderer.reader_max_scroll;
+    stage.render(&input);
+    let view = stage.renderer.reader_content_rect();
+    let fully_visible = |hit: &UiHit| {
+        stage.renderer.hits.iter().any(|(r, h)| {
+            h == hit && r.h > 20.0 && r.y >= view.y && r.y + r.h <= view.y + view.h + 0.5
+        })
+    };
+    assert!(
+        fully_visible(&UiHit::SaveAllAttachments),
+        "the last chip cannot be scrolled into view"
+    );
+    assert!(fully_visible(&UiHit::SaveAttachment(8)));
+    assert!(fully_visible(&UiHit::OpenAttachment(
+        "/tmp/anlage-8.pdf".into()
+    )));
+}
+
+#[test]
+fn find_scrolls_to_the_row_a_match_starts_on() {
+    let mut fx = Fixture::demo();
+    let mut msg = fx.selected.clone().unwrap();
+    let body: Vec<String> = (0..80).map(|i| format!("wort{i:02}x")).collect();
+    msg.body_html = None;
+    msg.body_text = body.join(" ");
+    fx.selected = Some(msg.clone());
+    let mut stage = Stage::new(1100, 700);
+    stage.render(&fx.input());
+    let rows = stage.renderer.reader_cache.as_ref().unwrap().blocks[0]
+        .lines
+        .clone();
+    assert!(rows.len() >= 2, "the paragraph must wrap");
+    let word_at = |byte: usize| msg.body_text[byte..].split(' ').next().unwrap().to_string();
+    let y_of = |word: &str| stage.renderer.reader_find_matches(word)[0].y_off;
+    let first = y_of(&word_at(0));
+    // The first word of the second row is on the second row …
+    let second_row = y_of(&word_at(rows[1].0));
+    assert!(second_row > first, "{second_row} vs {first}");
+    // … and the last word of the first row still on the first.
+    let last_of_first = msg.body_text[..rows[0].1]
+        .trim_end()
+        .rsplit(' ')
+        .next()
+        .unwrap();
+    assert_eq!(y_of(last_of_first), first);
+}

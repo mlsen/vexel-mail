@@ -82,11 +82,24 @@ pub(super) struct CachedReaderBlock {
     monospace: bool,
 }
 
+/// A chip of the reader's attachment list, positioned relative to the list's top left.
+pub(super) struct AttachmentChip {
+    label: String,
+    /// Index into the mail's attachments; `None` is "save all".
+    attachment: Option<usize>,
+    /// Downloaded: the chip opens the file and has a "save as" button at its end.
+    local: bool,
+    x: f32,
+    row: usize,
+    w: f32,
+}
+
 pub(super) struct ReaderLayoutCache {
     message_id: String,
     /// Cheap content fingerprint: a sync that fills in the body/invite/attachments of the open
-    /// mail must invalidate the layout, not only a different message id.
-    content_key: (usize, usize, bool, usize),
+    /// mail must invalidate the layout, not only a different message id. Lengths of the
+    /// bodies, invitation and security banner present, attachments and how many are local.
+    content_key: (usize, usize, bool, bool, usize, usize),
     external_images: usize,
     images_allowed: bool,
     images_rev: u64,
@@ -98,6 +111,8 @@ pub(super) struct ReaderLayoutCache {
     /// every frame. Replaced together with the layout.
     find: RefCell<Option<(String, Rc<[ReaderFindMatch]>)>>,
     attachments_y: f32,
+    /// The attachment chips, laid out once: drawing and the scroll range use the same rows.
+    chips: Vec<AttachmentChip>,
     total_h: f32,
 }
 
@@ -290,10 +305,12 @@ impl MailRenderer {
                 continue;
             }
             for (start, end) in find_case_insensitive_ranges(&entry.plain_text, &q) {
+                // The row the match starts on: the last one that begins at or before it (a
+                // match at the start of a wrapped row belongs to that row, not the one above).
                 let line_idx = entry
                     .lines
                     .iter()
-                    .position(|&(ls, le)| start >= ls && start <= le)
+                    .rposition(|&(ls, _)| ls <= start)
                     .unwrap_or(0);
                 let y_off = entry.y_off + entry.y_text_off + line_idx as f32 * entry.line_h;
                 matches.push(ReaderFindMatch {
@@ -363,6 +380,8 @@ impl MailRenderer {
 
         if input.multi_selected.len() >= 2 {
             self.reader_max_scroll = 0.0;
+            // No mail text on screen: a click must not start a selection in the hidden one.
+            self.reader_content_rect = UiRect::default();
             let n = input.multi_selected.len();
             let unread_any = input
                 .messages
@@ -498,7 +517,12 @@ impl MailRenderer {
                 msg.body_text.len(),
                 msg.body_html.as_deref().map_or(0, str::len),
                 msg.invite.is_some(),
+                msg.crypto.is_some(),
                 msg.attachments.len(),
+                msg.attachments
+                    .iter()
+                    .filter(|a| a.local_path.is_some())
+                    .count(),
             );
             let cache_hit = self.reader_cache.as_ref().is_some_and(|c| {
                 c.message_id == msg.id
@@ -579,12 +603,11 @@ impl MailRenderer {
                     cur_y += block_h + gap_after;
                 }
                 let attachments_y = cur_y;
-                if !msg.attachments.is_empty() {
-                    // One 30 px row per line of chips: a fixed 48 px made every row after
-                    // the first unreachable (outside the scroll range).
-                    let rows =
-                        attachment_chip_rows(text, &msg.attachments, body_max_w as f32, ui_font, s);
-                    cur_y += 18.0 * s + rows as f32 * 30.0 * s;
+                let chips =
+                    layout_attachment_chips(text, &msg.attachments, body_max_w as f32, ui_font, s);
+                if let Some(last) = chips.last() {
+                    // One 30 px row per line of chips.
+                    cur_y += 18.0 * s + (last.row + 1) as f32 * 30.0 * s;
                 }
                 self.reader_cache = Some(ReaderLayoutCache {
                     message_id: msg.id.clone(),
@@ -598,6 +621,7 @@ impl MailRenderer {
                     blocks,
                     find: RefCell::new(None),
                     attachments_y,
+                    chips,
                     total_h: cur_y + 12.0 * s,
                 });
             }
@@ -670,7 +694,11 @@ impl MailRenderer {
                     );
                     text.draw_ellipsized(
                         canvas,
-                        &format!("{}  ·  {}", inv.when_label, inv.location),
+                        &if inv.location.trim().is_empty() {
+                            inv.when_label.clone()
+                        } else {
+                            format!("{}  ·  {}", inv.when_label, inv.location)
+                        },
                         (rx + 12.0 * s) as i32,
                         (banner_y + 26.0 * s) as i32,
                         (body_max_w as f32 - 24.0 * s) as i32,
@@ -1034,132 +1062,108 @@ impl MailRenderer {
                 }
             }
 
-            let mut ry = content_y0 + layout.attachments_y - r_scroll;
-
             // Attachments chips
-            if !msg.attachments.is_empty() && ry < clip_bottom {
-                canvas.fill_rect(rx, ry, body_max_w as f32, 1.0, c_border_soft);
-                ry += 10.0 * s;
-                let mut ax = rx;
-                let chip_style = TextStyle {
-                    font_family: ui_font,
-                    size: 11.2 * s,
-                    ..TextStyle::default()
-                };
-                let save_w = 26.0 * s;
-                let local_count = msg
-                    .attachments
-                    .iter()
-                    .filter(|a| a.local_path.is_some())
-                    .count();
-                let mut chips: Vec<(String, Option<usize>)> = msg
-                    .attachments
-                    .iter()
-                    .enumerate()
-                    .map(|(i, att)| {
-                        (
-                            format!("📎 {} ({})", att.filename, att.formatted_size()),
-                            Some(i),
-                        )
-                    })
-                    .collect();
-                if local_count >= 2 {
-                    chips.push((t("mail.ui.reader.save_all"), None));
-                }
-                for (lbl, idx) in chips {
-                    let local = idx
+            let chips_y = content_y0 + layout.attachments_y - r_scroll;
+            if !layout.chips.is_empty() && chips_y < clip_bottom {
+                canvas.fill_rect(rx, chips_y, body_max_w as f32, 1.0, c_border_soft);
+                let chip_h = 25.0 * s;
+                let save_w = ATTACHMENT_SAVE_W * s;
+                for chip in &layout.chips {
+                    let (ax, ry, aw) = (
+                        rx + chip.x,
+                        chips_y + 10.0 * s + chip.row as f32 * 30.0 * s,
+                        chip.w,
+                    );
+                    if ry + chip_h <= content_y0 || ry >= clip_bottom {
+                        continue;
+                    }
+                    let local = chip
+                        .attachment
                         .and_then(|i| msg.attachments.get(i))
-                        .and_then(|a| a.local_path.as_ref());
+                        .and_then(|a| a.local_path.as_ref())
+                        .filter(|_| chip.local);
                     let extra = if local.is_some() { save_w } else { 0.0 };
-                    let aw = (text.measure_width(&lbl, chip_style) + 20.0 * s + extra)
-                        .min(body_max_w as f32);
-                    if ax + aw > rx + body_max_w as f32 {
-                        ax = rx;
-                        ry += 30.0 * s;
-                    }
-                    if ry + 25.0 * s > content_y0 && ry < clip_bottom {
-                        let chip_r = UiRect::new(ax, ry, aw, 25.0 * s);
-                        let hovered = chip_r.contains(mx, my);
-                        canvas.fill_rounded_rect(
-                            ax,
-                            ry,
-                            aw,
-                            25.0 * s,
-                            6.0 * s,
-                            if hovered { c_hover } else { c_surface },
-                        );
-                        canvas.stroke_rounded_rect(
-                            ax,
-                            ry,
-                            aw,
-                            25.0 * s,
-                            6.0 * s,
-                            1.0,
-                            if hovered { c_accent } else { c_border_soft },
-                        );
-                        text.draw_ellipsized(
-                            canvas,
-                            &lbl,
-                            (ax + 9.0 * s) as i32,
-                            ry as i32,
-                            (aw - 18.0 * s - extra) as i32,
-                            (25.0 * s) as i32,
-                            TextStyle {
-                                color: if idx.is_none() { c_accent } else { c_text },
-                                ..chip_style
+                    let chip_r = UiRect::new(ax, ry, aw, chip_h);
+                    // A chip that is not downloaded yet does nothing: no hover either.
+                    let clickable = local.is_some() || chip.attachment.is_none();
+                    let hovered = clickable && chip_r.contains(mx, my);
+                    canvas.fill_rounded_rect(
+                        ax,
+                        ry,
+                        aw,
+                        chip_h,
+                        6.0 * s,
+                        if hovered { c_hover } else { c_surface },
+                    );
+                    canvas.stroke_rounded_rect(
+                        ax,
+                        ry,
+                        aw,
+                        chip_h,
+                        6.0 * s,
+                        1.0,
+                        if hovered { c_accent } else { c_border_soft },
+                    );
+                    text.draw_ellipsized(
+                        canvas,
+                        &chip.label,
+                        (ax + 9.0 * s) as i32,
+                        ry as i32,
+                        (aw - 18.0 * s - extra) as i32,
+                        chip_h as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 11.2 * s,
+                            color: if chip.attachment.is_none() {
+                                c_accent
+                            } else {
+                                c_text
                             },
-                        );
-                        match (idx, local) {
-                            (Some(i), Some(lp)) => {
-                                // Chip body opens, the ↓ at its end saves ("Speichern
-                                // unter").
-                                let save_r = UiRect::new(ax + aw - save_w, ry, save_w, 25.0 * s);
-                                canvas.fill_rect(
-                                    save_r.x,
-                                    ry + 5.0 * s,
-                                    1.0,
-                                    15.0 * s,
-                                    c_border_soft,
+                            ..TextStyle::default()
+                        },
+                    );
+                    match (chip.attachment, local) {
+                        (Some(i), Some(lp)) => {
+                            // Chip body opens, the ↓ at its end saves ("Speichern unter").
+                            let save_r = UiRect::new(ax + aw - save_w, ry, save_w, chip_h);
+                            canvas.fill_rect(save_r.x, ry + 5.0 * s, 1.0, 15.0 * s, c_border_soft);
+                            if save_r.contains(mx, my) {
+                                canvas.fill_rounded_rect(
+                                    save_r.x + 2.0 * s,
+                                    ry + 3.0 * s,
+                                    save_r.w - 5.0 * s,
+                                    19.0 * s,
+                                    4.0 * s,
+                                    c_accent_soft,
                                 );
-                                if save_r.contains(mx, my) {
-                                    canvas.fill_rounded_rect(
-                                        save_r.x + 2.0 * s,
-                                        ry + 3.0 * s,
-                                        save_r.w - 5.0 * s,
-                                        19.0 * s,
-                                        4.0 * s,
-                                        c_accent_soft,
-                                    );
-                                }
-                                text.draw_text(
-                                    canvas,
-                                    "↓",
-                                    save_r.x as i32,
-                                    ry as i32,
-                                    save_r.w as i32,
-                                    (25.0 * s) as i32,
-                                    TextStyle {
-                                        font_family: ui_font,
-                                        size: 12.0 * s,
-                                        bold: true,
-                                        color: c_accent,
-                                        align: TextAlign::Center,
-                                        ..TextStyle::default()
-                                    },
-                                );
-                                self.hits.push((
-                                    UiRect::new(ax, ry, aw - save_w, 25.0 * s),
-                                    UiHit::OpenAttachment(lp.clone()),
-                                ));
-                                self.hits.push((save_r, UiHit::SaveAttachment(i)));
                             }
-                            (None, _) => {
-                                self.hits.push((chip_r, UiHit::SaveAllAttachments));
-                            }
-                            _ => {}
+                            text.draw_text(
+                                canvas,
+                                "↓",
+                                save_r.x as i32,
+                                ry as i32,
+                                save_r.w as i32,
+                                chip_h as i32,
+                                TextStyle {
+                                    font_family: ui_font,
+                                    size: 12.0 * s,
+                                    bold: true,
+                                    color: c_accent,
+                                    align: TextAlign::Center,
+                                    ..TextStyle::default()
+                                },
+                            );
+                            self.hits.push((
+                                UiRect::new(ax, ry, aw - save_w, chip_h),
+                                UiHit::OpenAttachment(lp.clone()),
+                            ));
+                            self.hits.push((save_r, UiHit::SaveAttachment(i)));
                         }
+                        (None, _) => {
+                            self.hits.push((chip_r, UiHit::SaveAllAttachments));
+                        }
+                        _ => {}
                     }
-                    ax += aw + 8.0 * s;
                 }
             }
 
@@ -1661,8 +1665,30 @@ impl MailRenderer {
                 },
             );
 
+            // Which account the mail came in on (only worth saying with several), right of
+            // the sender; the sender's name ends before it.
+            let acc_style = TextStyle {
+                font_family: ui_font,
+                size: 10.8 * s,
+                color: c_text_muted,
+                align: TextAlign::Right,
+                ..TextStyle::default()
+            };
+            let acc_label = input
+                .accounts
+                .iter()
+                .find(|a| a.id == msg.account_id)
+                .filter(|_| input.accounts.len() > 1)
+                .map(|acc| {
+                    let w = text
+                        .measure_width(acc.display_name(), acc_style)
+                        .min(104.0 * s);
+                    (acc, w)
+                });
+            let acc_reserved = acc_label.map_or(0.0, |(_, w)| w + 30.0 * s);
             let sender_x = reader_x + pad + av_sz + 10.0 * s;
-            let sender_w = (reader_w - pad * 2.0 - av_sz - 100.0 * s).max(80.0 * s);
+            let sender_w =
+                (reader_w - pad * 2.0 - av_sz - (100.0 * s).max(acc_reserved)).max(80.0 * s);
             text.draw_ellipsized(
                 canvas,
                 &msg.sender_name,
@@ -1706,23 +1732,7 @@ impl MailRenderer {
             );
 
             let ts = msg.formatted_reader_time();
-            // Which account the mail came in on (only worth saying with several).
-            if let Some(acc) = input
-                .accounts
-                .iter()
-                .find(|a| a.id == msg.account_id)
-                .filter(|_| input.accounts.len() > 1)
-            {
-                let acc_style = TextStyle {
-                    font_family: ui_font,
-                    size: 10.8 * s,
-                    color: c_text_muted,
-                    align: TextAlign::Right,
-                    ..TextStyle::default()
-                };
-                let name_w = text
-                    .measure_width(acc.display_name(), acc_style)
-                    .min(104.0 * s);
+            if let Some((acc, name_w)) = acc_label {
                 let right = reader_x + reader_w - pad;
                 text.draw_ellipsized(
                     canvas,
@@ -1838,34 +1848,63 @@ impl MailRenderer {
     }
 }
 
-/// Number of chip rows the reader's attachment list needs (same wrapping as when drawing).
-fn attachment_chip_rows(
+/// Width of the "save as" button at the end of a downloaded attachment's chip (unscaled).
+const ATTACHMENT_SAVE_W: f32 = 26.0;
+
+/// Lays out the reader's attachment chips, wrapping into rows of `max_w`: one chip per
+/// attachment and, with two or more downloaded ones, "save all".
+fn layout_attachment_chips(
     text: &mut TextEngine,
     attachments: &[vexel_mail_core::model::Attachment],
     max_w: f32,
     ui_font: Option<&str>,
     s: f32,
-) -> usize {
-    let mut rows = 1;
-    let mut ax = 0.0;
-    for att in attachments {
-        let lbl = format!("📎 {} ({})", att.filename, att.formatted_size());
-        let aw = (text.measure_width(
-            &lbl,
-            TextStyle {
-                font_family: ui_font,
-                size: 11.2 * s,
-                ..TextStyle::default()
-            },
-        ) + 20.0 * s)
-            .min(max_w);
-        if ax > 0.0 && ax + aw > max_w {
-            rows += 1;
-            ax = 0.0;
-        }
-        ax += aw + 8.0 * s;
+) -> Vec<AttachmentChip> {
+    let style = TextStyle {
+        font_family: ui_font,
+        size: 11.2 * s,
+        ..TextStyle::default()
+    };
+    let mut chips: Vec<AttachmentChip> = attachments
+        .iter()
+        .enumerate()
+        .map(|(i, att)| AttachmentChip {
+            label: clip_label(&format!("📎 {} ({})", att.filename, att.formatted_size()))
+                .into_owned(),
+            attachment: Some(i),
+            local: att.local_path.is_some(),
+            x: 0.0,
+            row: 0,
+            w: 0.0,
+        })
+        .collect();
+    if chips.iter().filter(|c| c.local).count() >= 2 {
+        chips.push(AttachmentChip {
+            label: t("mail.ui.reader.save_all"),
+            attachment: None,
+            local: false,
+            x: 0.0,
+            row: 0,
+            w: 0.0,
+        });
     }
-    rows
+    let (mut x, mut row) = (0.0f32, 0usize);
+    for chip in &mut chips {
+        let extra = if chip.local {
+            ATTACHMENT_SAVE_W * s
+        } else {
+            0.0
+        };
+        chip.w = (text.measure_width(&chip.label, style) + 20.0 * s + extra).min(max_w);
+        if x > 0.0 && x + chip.w > max_w {
+            x = 0.0;
+            row += 1;
+        }
+        chip.x = x;
+        chip.row = row;
+        x += chip.w + 8.0 * s;
+    }
+    chips
 }
 
 /// Whom the quick reply goes to: the sender, or for an own mail its first recipient (name
