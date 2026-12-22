@@ -151,9 +151,9 @@ pub fn agenda_offset_for_day(events: &[&CalendarEvent], day: NaiveDate, s: f32) 
     let mut y = 8.0 * s;
     let mut prev_day: Option<NaiveDate> = None;
     for ev in events {
-        let d = ev.start_at.with_timezone(&Local).date_naive();
+        let (d, last) = ev.day_span();
         let new_day = prev_day != Some(d);
-        if ev.day_span().1 >= day {
+        if last >= day {
             return (y - 4.0 * s).max(0.0);
         }
         if new_day {
@@ -193,6 +193,10 @@ pub fn render_calendar_view(
         .iter()
         .filter(|e| !hidden_accounts.contains(&e.account_id))
         .collect();
+    // First and last local day of every event, once per frame. Each span costs two
+    // time-zone conversions; the month grid alone used to ask for them once per event and
+    // day (25 ms per frame with 1500 events).
+    let spans: Vec<(NaiveDate, NaiveDate)> = visible_events.iter().map(|e| e.day_span()).collect();
     let list_w = if view_mode == CalendarViewMode::Week {
         ((w - left_w) * 0.66).max(360.0 * s).round()
     } else {
@@ -291,6 +295,15 @@ pub fn render_calendar_view(
         let start_col =
             ((first_day.weekday().num_days_from_monday() + 7 - week_start) % 7) as usize;
         let days_in_month = days_in_month(cal_year, cal_month);
+        let month_end = first_day + chrono::Duration::days(i64::from(days_in_month) - 1);
+        let mut busy = [false; 32];
+        for &(first, last) in &spans {
+            if last < first_day || first > month_end {
+                continue;
+            }
+            let (a, b) = (first.max(first_day).day(), last.min(month_end).day());
+            busy[a as usize..=b as usize].fill(true);
+        }
         for d in 1..=days_in_month {
             let slot = start_col + (d as usize - 1);
             let row = slot / 7;
@@ -311,8 +324,7 @@ pub fn render_calendar_view(
                     canvas.fill_rounded_rect(cell.x, cell.y, cell.w, cell.h, 5.0 * s, pal.hover);
                 }
             }
-            let has_event =
-                this_date.is_some_and(|td| visible_events.iter().any(|e| e.covers_day(td)));
+            let has_event = busy[d as usize];
 
             if is_today {
                 canvas.fill_rounded_rect(
@@ -372,21 +384,15 @@ pub fn render_calendar_view(
         pal.ui_font,
         s,
     );
-    let today_count = visible_events
+    let today_count = spans
         .iter()
-        .filter(|e| e.covers_day(today))
+        .filter(|(first, last)| *first <= today && today <= *last)
         .count();
-    let upcoming_count = visible_events
-        .iter()
-        .filter(|e| e.day_span().1 >= today)
-        .count();
+    let upcoming_count = spans.iter().filter(|(_, last)| *last >= today).count();
     let week_end = today + chrono::Duration::days(6);
-    let week_count = visible_events
+    let week_count = spans
         .iter()
-        .filter(|e| {
-            let (first, last) = e.day_span();
-            last >= today && first <= week_end
-        })
+        .filter(|(first, last)| *last >= today && *first <= week_end)
         .count();
     for (label, val, col) in [
         (t("mail.views.calendar.today"), today_count, pal.accent),
@@ -632,8 +638,7 @@ pub fn render_calendar_view(
         let (card_h, day_hdr_h) = agenda_metrics(s);
         let mut total_h = 8.0 * s;
         let mut prev_day: Option<NaiveDate> = None;
-        for ev in &visible_events {
-            let d = ev.start_at.with_timezone(&Local).date_naive();
+        for &(d, _) in &spans {
             if prev_day != Some(d) {
                 total_h += day_hdr_h + 4.0 * s;
                 prev_day = Some(d);
@@ -662,8 +667,7 @@ pub fn render_calendar_view(
                 },
             );
         }
-        for ev in &visible_events {
-            let d = ev.start_at.with_timezone(&Local).date_naive();
+        for (ev, &(d, _)) in visible_events.iter().zip(&spans) {
             if prev_day != Some(d) {
                 if cy + day_hdr_h > list_viewport.y && cy < list_viewport.y + list_viewport.h {
                     text.draw_text(

@@ -78,9 +78,21 @@ pub fn layout_week(events: &[&CalendarEvent], start: NaiveDate) -> WeekLayout {
     let end = start + Duration::days(6);
     let mut out = WeekLayout::default();
 
+    // Only events that can touch the week go through the local-time maths below: this runs
+    // on every frame, and a calendar holds a year of events. A day of slack on both sides
+    // covers all-day events, whose dates are UTC-labelled.
+    let from = local_midnight(start) - Duration::days(1);
+    let to = local_midnight(end + Duration::days(1)) + Duration::days(1);
+    let nearby: Vec<(usize, &CalendarEvent)> = events
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, ev)| ev.start_at <= to && ev.end_at.max(ev.start_at) >= from)
+        .collect();
+
     // All-day band: greedy row assignment in start order.
     let mut banded: Vec<(usize, usize, usize)> = Vec::new();
-    for (idx, ev) in events.iter().enumerate() {
+    for &(idx, ev) in &nearby {
         let long = ev.end_at - ev.start_at >= Duration::hours(24);
         if !ev.is_all_day && !long {
             continue;
@@ -114,19 +126,21 @@ pub fn layout_week(events: &[&CalendarEvent], start: NaiveDate) -> WeekLayout {
     out.all_day_rows = row_ends.len();
 
     // Timed events, cut into one piece per day.
+    let timed: Vec<(usize, chrono::DateTime<Local>, chrono::DateTime<Local>)> = nearby
+        .iter()
+        .filter(|(_, ev)| !ev.is_all_day && ev.end_at - ev.start_at < Duration::hours(24))
+        .map(|&(idx, ev)| {
+            let st = ev.start_at.with_timezone(&Local);
+            (idx, st, ev.end_at.with_timezone(&Local).max(st))
+        })
+        .collect();
     for day_idx in 0..7usize {
         let day = start + Duration::days(day_idx as i64);
         let day_start = local_midnight(day);
         let day_end = local_midnight(day + Duration::days(1));
         let day_len_h = (day_end - day_start).num_minutes() as f32 / 60.0;
         let mut pieces: Vec<TimedSlot> = Vec::new();
-        for (idx, ev) in events.iter().enumerate() {
-            let long = ev.end_at - ev.start_at >= Duration::hours(24);
-            if ev.is_all_day || long {
-                continue;
-            }
-            let st = ev.start_at.with_timezone(&Local);
-            let en = ev.end_at.with_timezone(&Local).max(st);
+        for &(idx, st, en) in &timed {
             // A zero-length event still belongs to the day it starts on.
             let touches = if en == st {
                 st >= day_start && st < day_end
@@ -574,6 +588,47 @@ mod tests {
         let t = layout.all_day.iter().find(|s| s.event == 1).unwrap();
         assert_eq!((t.first_day, t.last_day), (0, 1), "clipped to the week");
         assert_eq!(layout.all_day_rows, 1, "no overlap, one row");
+    }
+
+    #[test]
+    fn events_of_other_weeks_are_left_out_and_the_week_edges_kept() {
+        let mon = monday();
+        let sun = mon + Duration::days(6);
+        let before = ev("before", at(mon - Duration::days(1), 22, 0), at(mon, 1, 0));
+        let last = ev("last", at(sun, 23, 0), at(sun + Duration::days(1), 0, 30));
+        let far = ev(
+            "far",
+            at(mon + Duration::days(30), 9, 0),
+            at(mon + Duration::days(30), 10, 0),
+        );
+        let mut all_day_sun = ev(
+            "sun",
+            Utc.from_utc_datetime(&sun.and_hms_opt(0, 0, 0).unwrap()),
+            Utc.from_utc_datetime(&(sun + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap()),
+        );
+        all_day_sun.is_all_day = true;
+        let mut all_day_next = all_day_sun.clone();
+        all_day_next.start_at += Duration::days(1);
+        all_day_next.end_at += Duration::days(1);
+        let events = [&before, &last, &far, &all_day_sun, &all_day_next];
+        let layout = layout_week(&events, mon);
+        let days = |i: usize| -> Vec<usize> {
+            layout
+                .timed
+                .iter()
+                .filter(|p| p.event == i)
+                .map(|p| p.day)
+                .collect()
+        };
+        assert_eq!(days(0), [0], "the part after midnight is in this week");
+        assert_eq!(days(1), [6], "the part after the week's end is not");
+        assert!(days(2).is_empty());
+        let banded: Vec<(usize, usize)> = layout
+            .all_day
+            .iter()
+            .map(|s| (s.event, s.first_day))
+            .collect();
+        assert_eq!(banded, [(3, 6)]);
     }
 
     #[test]
