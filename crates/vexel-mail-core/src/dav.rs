@@ -46,33 +46,106 @@ impl DavClient {
         }
     }
 
-    fn request(&self, method: &str, url: &str, depth: Option<&str>, body: &str) -> Result<String> {
-        check_url(url)?;
-        let mut headers = vec![
-            ("Authorization", self.auth.as_str()),
-            ("Content-Type", "application/xml; charset=utf-8"),
-        ];
+    /// Sends one request with the account's login and follows redirects itself, because the
+    /// HTTP client's own way loses what DAV needs: it drops `Authorization` and turns
+    /// PROPFIND/REPORT into GET. Here a redirect (301, 302, 307, 308; at most
+    /// [`MAX_REDIRECTS`] in a row) keeps the method, the headers and the body, and the login
+    /// goes along only while the target is the server that was asked: same scheme, host and
+    /// port, which [`check_url`] has found to be HTTPS (or this machine). Another host gets
+    /// the request without it, and a target over plain HTTP gets nothing at all.
+    ///
+    /// Returns the answer and the address that gave it (hrefs in it are relative to that).
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> std::result::Result<(http::Response, String), DavFailure> {
+        let mut target = url.to_string();
+        let mut with_login = true;
+        for _ in 0..=MAX_REDIRECTS {
+            check_url(&target).map_err(DavFailure::Other)?;
+            let mut all = headers.to_vec();
+            if with_login {
+                all.push(("Authorization", self.auth.as_str()));
+            }
+            let resp = match http::send_no_redirect(method, &target, &all, body) {
+                Ok(resp) => resp,
+                // The other host wants a login we will not give it: say where it went.
+                Err(HttpError::Status(401, _)) if !with_login => {
+                    return Err(DavFailure::Other(CoreError::Backend(tf(
+                        "mail.core.dav.redirect_other_host",
+                        &[("from", url), ("to", &target)],
+                    ))));
+                }
+                Err(HttpError::Status(code, _)) => return Err(DavFailure::Status(code)),
+                Err(err) => {
+                    return Err(DavFailure::Other(CoreError::Backend(tf(
+                        "mail.core.dav.network_error",
+                        &[("err", &err.to_string())],
+                    ))))
+                }
+            };
+            let status = resp.status().as_u16();
+            let location = match status {
+                301 | 302 | 307 | 308 => http::header(&resp, "Location"),
+                // 303 ("fetch the result elsewhere with GET") answers none of our requests.
+                _ => None,
+            };
+            let Some(location) = location else {
+                return if (300..400).contains(&status) {
+                    Err(DavFailure::Status(status))
+                } else {
+                    Ok((resp, target))
+                };
+            };
+            let next = resolve(&target, location).map_err(DavFailure::Other)?;
+            debug!(%method, from = %target, to = %next, status, "DAV redirect");
+            with_login = same_origin(url, &next);
+            target = next;
+        }
+        Err(DavFailure::Other(CoreError::Backend(tf(
+            "mail.core.dav.too_many_redirects",
+            &[("url", url)],
+        ))))
+    }
+
+    /// A PROPFIND or REPORT: the answer's body and the address that gave it.
+    fn request_at(
+        &self,
+        method: &str,
+        url: &str,
+        depth: Option<&str>,
+        body: &str,
+    ) -> Result<(String, String)> {
+        let mut headers = vec![("Content-Type", "application/xml; charset=utf-8")];
         if let Some(d) = depth {
             headers.push(("Depth", d));
         }
-        match http::send(method, url, &headers, Some(body.as_bytes())) {
-            Ok(resp) => http::text(resp).map_err(|e| {
-                CoreError::Backend(tf(
-                    "mail.core.dav.unreadable_response",
-                    &[("err", &e.to_string())],
-                ))
-            }),
-            Err(HttpError::Status(401, _)) => {
+        match self.send(method, url, &headers, Some(body.as_bytes())) {
+            Ok((resp, at)) => {
+                let text = http::text(resp).map_err(|e| {
+                    CoreError::Backend(tf(
+                        "mail.core.dav.unreadable_response",
+                        &[("err", &e.to_string())],
+                    ))
+                })?;
+                Ok((text, at))
+            }
+            Err(DavFailure::Status(401)) => {
                 Err(CoreError::Backend(t("mail.core.dav.login_rejected")))
             }
-            Err(HttpError::Status(code, _)) => Err(CoreError::Backend(format!(
+            Err(DavFailure::Status(code)) => Err(CoreError::Backend(format!(
                 "DAV {method} {url}: HTTP {code}"
             ))),
-            Err(err) => Err(CoreError::Backend(tf(
-                "mail.core.dav.network_error",
-                &[("err", &err.to_string())],
-            ))),
+            Err(DavFailure::Other(err)) => Err(err),
         }
+    }
+
+    fn request(&self, method: &str, url: &str, depth: Option<&str>, body: &str) -> Result<String> {
+        self.request_at(method, url, depth, body)
+            .map(|(text, _)| text)
     }
 
     /// Calendars / address books at or below `url` (see module docs).
@@ -95,29 +168,36 @@ impl DavClient {
                 r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:prop>{props}</d:prop></d:propfind>"#
             )
         };
-        let xml = self.request(
+        let (xml, at) = self.request_at(
             "PROPFIND",
             url,
             Some("0"),
             &propfind(&format!("<d:current-user-principal/>{home_prop}")),
         )?;
-        let mut home = first_href_in(&xml, home_name);
+        let mut home = first_href_in(&xml, home_name)
+            .map(|h| resolve(&at, &h))
+            .transpose()?;
         if home.is_none() {
             if let Some(principal) = first_href_in(&xml, "current-user-principal") {
-                let principal = resolve(url, &principal)?;
-                let xml = self.request("PROPFIND", &principal, Some("0"), &propfind(home_prop))?;
-                home = first_href_in(&xml, home_name);
+                let principal = resolve(&at, &principal)?;
+                let (xml, at) =
+                    self.request_at("PROPFIND", &principal, Some("0"), &propfind(home_prop))?;
+                home = first_href_in(&xml, home_name)
+                    .map(|h| resolve(&at, &h))
+                    .transpose()?;
             }
         }
         match home {
-            Some(h) => self.list_collections(&resolve(url, &h)?, kind),
+            Some(h) => self.list_collections(&h, kind),
             None => Ok(Vec::new()),
         }
     }
 
     fn list_collections(&self, url: &str, kind: Collection) -> Result<Vec<String>> {
         let body = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
-        let xml = self.request("PROPFIND", url, Some("1"), body)?;
+        // Hrefs are relative to the address that answered, which a redirect may have changed
+        // (`/.well-known/caldav` → the DAV root).
+        let (xml, at) = self.request_at("PROPFIND", url, Some("1"), body)?;
         let marker = match kind {
             Collection::Calendar => "calendar",
             Collection::AddressBook => "addressbook",
@@ -131,7 +211,7 @@ impl DavClient {
                 .first()
                 .is_some_and(|rt| xml_has_element(rt, marker));
             if is_kind {
-                let abs = resolve(url, href.trim())?;
+                let abs = resolve(&at, href.trim())?;
                 if !out.contains(&abs) {
                     out.push(abs);
                 }
@@ -289,9 +369,8 @@ impl DavClient {
 
     /// The resource at `url` and its ETag (`None` once it is gone).
     fn get_object(&self, url: &str) -> Result<Option<(String, Option<String>)>> {
-        check_url(url)?;
-        match http::send("GET", url, &[("Authorization", &self.auth)], None) {
-            Ok(r) => {
+        match self.send("GET", url, &[], None) {
+            Ok((r, _)) => {
                 let etag = http::header(&r, "ETag").map(str::to_string);
                 let body = http::text(r).map_err(|e| {
                     CoreError::Backend(tf(
@@ -301,7 +380,7 @@ impl DavClient {
                 })?;
                 Ok(Some((body, etag)))
             }
-            Err(HttpError::Status(404 | 410, _)) => Ok(None),
+            Err(DavFailure::Status(404 | 410)) => Ok(None),
             Err(err) => Err(dav_error("GET", err)),
         }
     }
@@ -315,29 +394,23 @@ impl DavClient {
         body: &str,
         etag: Option<&str>,
     ) -> Result<()> {
-        check_url(url)?;
         let condition = match etag {
             Some(tag) => ("If-Match", tag),
             None => ("If-None-Match", "*"),
         };
-        let headers = [
-            ("Authorization", self.auth.as_str()),
-            ("Content-Type", content_type),
-            condition,
-        ];
-        http::send("PUT", url, &headers, Some(body.as_bytes()))
+        let headers = [("Content-Type", content_type), condition];
+        self.send("PUT", url, &headers, Some(body.as_bytes()))
             .map(|_| ())
             .map_err(|e| dav_error("PUT", e))
     }
 
     fn delete_object(&self, url: &str, etag: Option<&str>) -> Result<()> {
-        check_url(url)?;
-        let mut headers = vec![("Authorization", self.auth.as_str())];
+        let mut headers = Vec::new();
         if let Some(tag) = etag {
             headers.push(("If-Match", tag));
         }
-        match http::send("DELETE", url, &headers, None) {
-            Ok(_) | Err(HttpError::Status(404 | 410, _)) => Ok(()),
+        match self.send("DELETE", url, &headers, None) {
+            Ok(_) | Err(DavFailure::Status(404 | 410)) => Ok(()),
             Err(err) => Err(dav_error("DELETE", err)),
         }
     }
@@ -548,15 +621,34 @@ fn check_url(url: &str) -> Result<()> {
     }
 }
 
-fn dav_error(method: &str, err: HttpError) -> CoreError {
+/// Redirects followed for one request before giving up (a loop, or a misconfigured server).
+const MAX_REDIRECTS: usize = 5;
+
+/// Why a DAV request got no usable answer: an HTTP error status, or anything else.
+#[derive(Debug)]
+enum DavFailure {
+    Status(u16),
+    Other(CoreError),
+}
+
+/// Whether `other` is the same server as `url`: scheme, host and port all equal.
+fn same_origin(url: &str, other: &str) -> bool {
+    match (url::Url::parse(url), url::Url::parse(other)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme() == b.scheme()
+                && a.host() == b.host()
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+fn dav_error(method: &str, err: DavFailure) -> CoreError {
     match err {
-        HttpError::Status(401, _) => CoreError::Backend(t("mail.core.dav.login_rejected")),
-        HttpError::Status(412, _) => CoreError::Backend(t("mail.core.dav.changed_on_server")),
-        HttpError::Status(code, _) => CoreError::Backend(format!("DAV {method}: HTTP {code}")),
-        other => CoreError::Backend(tf(
-            "mail.core.dav.network_error",
-            &[("err", &other.to_string())],
-        )),
+        DavFailure::Status(401) => CoreError::Backend(t("mail.core.dav.login_rejected")),
+        DavFailure::Status(412) => CoreError::Backend(t("mail.core.dav.changed_on_server")),
+        DavFailure::Status(code) => CoreError::Backend(format!("DAV {method}: HTTP {code}")),
+        DavFailure::Other(err) => err,
     }
 }
 
@@ -1336,6 +1428,257 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
         assert!(dav.put_object(&plain, "text/calendar", "", None).is_err());
         assert!(dav.delete_object(&plain, None).is_err());
         assert!(dav.request("PROPFIND", &plain, Some("0"), "").is_err());
+    }
+
+    fn client() -> DavClient {
+        let cfg = AccountConfig::new_imap(
+            "a",
+            "A",
+            "user@example.org",
+            "imap.example.org",
+            993,
+            "smtp.example.org",
+            465,
+        );
+        DavClient::with_password(&cfg, "geheim")
+    }
+
+    /// The login `client()` sends, as it shows in a request head (lowercased).
+    fn login_header() -> String {
+        format!(
+            "authorization: basic {}",
+            BASE64_STD.encode("user@example.org:geheim")
+        )
+        .to_lowercase()
+    }
+
+    const MULTISTATUS_EMPTY: &str = r#"<d:multistatus xmlns:d="DAV:"></d:multistatus>"#;
+
+    #[test]
+    fn a_redirect_on_the_same_server_keeps_method_body_and_login() {
+        use crate::http::tests::{answer, serve};
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let (base, server) = serve(vec![
+                answer(status, "Location: /remote.php/dav/\r\n", ""),
+                answer("207 Multi-Status", "", MULTISTATUS_EMPTY),
+            ]);
+            let (xml, at) = client()
+                .request_at(
+                    "PROPFIND",
+                    &format!("{base}/.well-known/caldav"),
+                    Some("0"),
+                    "<propfind/>",
+                )
+                .unwrap();
+            assert_eq!(xml, MULTISTATUS_EMPTY);
+            assert_eq!(at, format!("{base}/remote.php/dav/"));
+            let seen = server.join().unwrap();
+            assert_eq!(seen.len(), 2, "{status}");
+            assert!(seen[0].starts_with("PROPFIND /.well-known/caldav "));
+            assert!(
+                seen[1].starts_with("PROPFIND /remote.php/dav/ "),
+                "{status}: {}",
+                seen[1]
+            );
+            let second = seen[1].to_lowercase();
+            assert!(second.contains(&login_header()), "{status}: {second}");
+            assert!(second.contains("\r\ndepth: 0\r\n"), "{status}");
+            assert!(
+                seen[1].ends_with("\r\n\r\n<propfind/>"),
+                "{status}: body is sent again"
+            );
+        }
+
+        // Writes too: the object and its precondition arrive where the server sent us.
+        let (base, server) = serve(vec![
+            answer("308 Permanent Redirect", "Location: /new/a.ics\r\n", ""),
+            answer("204 No Content", "", ""),
+        ]);
+        client()
+            .put_object(
+                &format!("{base}/old/a.ics"),
+                "text/calendar",
+                "BEGIN:VCALENDAR",
+                Some("\"e1\""),
+            )
+            .unwrap();
+        let seen = server.join().unwrap();
+        assert!(seen[1].starts_with("PUT /new/a.ics "));
+        assert!(seen[1].to_lowercase().contains("if-match: \"e1\""));
+        assert!(seen[1].to_lowercase().contains(&login_header()));
+        assert!(seen[1].ends_with("BEGIN:VCALENDAR"));
+    }
+
+    #[test]
+    fn a_redirect_to_another_server_goes_without_the_login() {
+        use crate::http::tests::{answer, serve};
+        // Another port on this machine is another server.
+        let (other, other_server) = serve(vec![answer("207 Multi-Status", "", MULTISTATUS_EMPTY)]);
+        let (base, server) = serve(vec![answer(
+            "302 Found",
+            &format!("Location: {other}/dav/\r\n"),
+            "",
+        )]);
+        let (_, at) = client()
+            .request_at("REPORT", &format!("{base}/dav/"), Some("1"), "<report/>")
+            .unwrap();
+        assert_eq!(at, format!("{other}/dav/"));
+        assert!(server.join().unwrap()[0]
+            .to_lowercase()
+            .contains(&login_header()));
+        let seen = other_server.join().unwrap();
+        assert!(seen[0].starts_with("REPORT /dav/ "), "{}", seen[0]);
+        assert!(seen[0].ends_with("<report/>"));
+        assert!(
+            !seen[0].to_lowercase().contains("authorization"),
+            "the password went to another server: {}",
+            seen[0]
+        );
+
+        // When that server wants a login, the error names it instead of "wrong password".
+        let (other, other_server) = serve(vec![answer(
+            "401 Unauthorized",
+            "WWW-Authenticate: Basic realm=\"dav\"\r\n",
+            "",
+        )]);
+        let (base, server) = serve(vec![answer(
+            "301 Moved Permanently",
+            &format!("Location: {other}/dav/\r\n"),
+            "",
+        )]);
+        let err = client()
+            .request_at("PROPFIND", &format!("{base}/dav/"), Some("0"), "")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("{other}/dav/")), "{err}");
+        assert!(!err.contains(&t("mail.core.dav.login_rejected")), "{err}");
+        server.join().unwrap();
+        assert!(!other_server.join().unwrap()[0]
+            .to_lowercase()
+            .contains("authorization"));
+
+        // Back on the server that was asked, the login is sent again.
+        let (base, server) = serve(vec![answer(
+            "302 Found",
+            "Location: http://localhost:1/x\r\n",
+            "",
+        )]);
+        assert!(!same_origin(&format!("{base}/a"), "http://localhost:1/x"));
+        assert!(same_origin(&format!("{base}/a"), &format!("{base}/b?c")));
+        assert!(same_origin(
+            "https://dav.example.org/a",
+            "https://DAV.example.org:443/b"
+        ));
+        assert!(!same_origin(
+            "https://dav.example.org/a",
+            "https://dav.example.org:8443/b"
+        ));
+        assert!(!same_origin(
+            "https://dav.example.org/a",
+            "https://p12-dav.example.org/b"
+        ));
+        assert!(!same_origin(
+            "https://dav.example.org/a",
+            "http://dav.example.org/b"
+        ));
+        // Nothing listens on port 1: a network error, after one request to the first server.
+        assert!(client().get_object(&format!("{base}/a")).is_err());
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn redirects_to_plain_http_loops_and_303_are_not_followed() {
+        use crate::http::tests::{answer, serve};
+        // Plain HTTP to another machine: refused before anything is sent there.
+        let (base, server) = serve(vec![answer(
+            "301 Moved Permanently",
+            "Location: http://dav.example.org/dav/\r\n",
+            "",
+        )]);
+        let err = client()
+            .request_at("PROPFIND", &format!("{base}/dav/"), Some("0"), "")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.ends_with(&tf(
+                "mail.core.dav.needs_https",
+                &[("url", "http://dav.example.org/dav/")]
+            )),
+            "{err}"
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+
+        // A loop ends after MAX_REDIRECTS redirects.
+        let (base, server) = serve(
+            (0..=MAX_REDIRECTS)
+                .map(|i| answer("302 Found", &format!("Location: /loop{i}\r\n"), ""))
+                .collect(),
+        );
+        let err = client()
+            .delete_object(&format!("{base}/start"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.ends_with(&tf(
+                "mail.core.dav.too_many_redirects",
+                &[("url", &format!("{base}/start"))]
+            )),
+            "{err}"
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), MAX_REDIRECTS + 1);
+        assert!(seen.iter().all(|r| r.starts_with("DELETE ")));
+
+        // 303 would turn a PROPFIND into a GET of something else; a redirect without a
+        // target leads nowhere.
+        for (status, headers) in [
+            ("303 See Other", "Location: /elsewhere\r\n"),
+            ("302 Found", ""),
+        ] {
+            let (base, server) = serve(vec![answer(status, headers, "")]);
+            let err = client()
+                .request_at("PROPFIND", &format!("{base}/dav/"), Some("0"), "")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&status[..3]), "{err}");
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn discovery_follows_a_redirect_and_reads_hrefs_relative_to_where_it_ended() {
+        use crate::http::tests::{answer, serve};
+        let listing = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+            <d:response><d:href>/dav/calendars/user/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+            <d:response><d:href>work/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop></d:propstat></d:response>
+            <d:response><d:href>/dav/calendars/user/home/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop></d:propstat></d:response>
+        </d:multistatus>"#;
+        let (base, server) = serve(vec![
+            answer(
+                "301 Moved Permanently",
+                "Location: /dav/calendars/user/\r\n",
+                "",
+            ),
+            answer("207 Multi-Status", "", listing),
+        ]);
+        let found = client()
+            .find_collections(&format!("{base}/.well-known/caldav"), Collection::Calendar)
+            .unwrap();
+        assert_eq!(
+            found,
+            vec![
+                format!("{base}/dav/calendars/user/work/"),
+                format!("{base}/dav/calendars/user/home/"),
+            ]
+        );
+        let seen = server.join().unwrap();
+        assert!(seen[1].starts_with("PROPFIND /dav/calendars/user/ "));
+        assert!(seen[1].to_lowercase().contains("\r\ndepth: 1\r\n"));
     }
 
     #[test]

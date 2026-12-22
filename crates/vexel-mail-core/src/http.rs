@@ -64,11 +64,36 @@ fn agent() -> &'static Agent {
 
 /// Sends `method url` with `headers` and `body` (`None`: no body at all; `Some(b"")`: an empty
 /// one with `Content-Length: 0`). A 4xx/5xx answer is [`HttpError::Status`].
+///
+/// Redirects are followed the way the agent does it: without the `Authorization` header, and
+/// as `GET` unless the answer was 307/308. Right for Graph and OAuth, which do not redirect;
+/// DAV follows redirects itself ([`send_no_redirect`]).
 pub(crate) fn send(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
+) -> Result<Response, HttpError> {
+    send_with(method, url, headers, body, true)
+}
+
+/// [`send`] that hands a redirect (3xx) back as the response instead of following it, so the
+/// caller decides where the request, its body and its credentials may go.
+pub(crate) fn send_no_redirect(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Result<Response, HttpError> {
+    send_with(method, url, headers, body, false)
+}
+
+fn send_with(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    follow_redirects: bool,
 ) -> Result<Response, HttpError> {
     let method = Method::from_bytes(method.as_bytes())
         .map_err(|e| HttpError::Transport(ureq::Error::Other(Box::new(e))))?;
@@ -76,9 +101,19 @@ pub(crate) fn send(
     for (name, value) in headers {
         req = req.header(*name, *value);
     }
+    fn run<B: ureq::AsSendBody>(
+        req: Request<B>,
+        follow_redirects: bool,
+    ) -> Result<Response, ureq::Error> {
+        if follow_redirects {
+            agent().run(req)
+        } else {
+            agent().run(agent().configure_request(req).max_redirects(0).build())
+        }
+    }
     let resp = match body {
-        Some(body) => req.body(body).map(|r| agent().run(r)),
-        None => req.body(()).map(|r| agent().run(r)),
+        Some(body) => req.body(body).map(|r| run(r, follow_redirects)),
+        None => req.body(()).map(|r| run(r, follow_redirects)),
     }
     .map_err(|e| HttpError::Transport(ureq::Error::Http(e)))?;
     match resp {
@@ -123,7 +158,7 @@ pub(crate) fn json<T: DeserializeOwned>(resp: Response) -> Result<T, ureq::Error
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -145,13 +180,16 @@ mod tests {
 
     /// Serves one connection per entry of `answers` on localhost and returns the base URL and
     /// the raw requests it got (head and body), in order.
-    fn serve(answers: Vec<&'static str>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    pub(crate) fn serve<S: Into<String> + Send + 'static>(
+        answers: Vec<S>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::new();
             for answer in answers {
+                let answer: String = answer.into();
                 let (stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut head = String::new();
@@ -176,6 +214,36 @@ mod tests {
             seen
         });
         (base, handle)
+    }
+
+    /// A complete answer with status line `status`, the extra `headers` (each ending in
+    /// `\r\n`) and `body`.
+    pub(crate) fn answer(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn a_redirect_is_handed_back_when_asked_and_followed_without_credentials_otherwise() {
+        let (base, server) = serve(vec![
+            answer("301 Moved Permanently", "Location: /dav/\r\n", ""),
+            answer("302 Found", "Location: /b\r\n", ""),
+            answer("200 OK", "", "ok"),
+        ]);
+        let auth = [("Authorization", "Basic c2VjcmV0")];
+        let resp =
+            send_no_redirect("PROPFIND", &format!("{base}/a"), &auth, Some(b"<x/>")).unwrap();
+        assert_eq!(resp.status().as_u16(), 301);
+        assert_eq!(header(&resp, "Location"), Some("/dav/"));
+        // The agent's own way: fine for Graph and OAuth, wrong for DAV.
+        let resp = send("GET", &format!("{base}/a"), &auth, None).unwrap();
+        assert_eq!(text(resp).unwrap(), "ok");
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].starts_with("GET /b "), "{}", seen[2]);
+        assert!(!seen[2].to_ascii_lowercase().contains("authorization"));
     }
 
     #[test]

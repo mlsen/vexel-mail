@@ -187,6 +187,8 @@ network_error = "DAV network error: {err}"
 no_calendar = "No calendar found at {url}"
 no_address_book = "No address book found at {url}"
 invalid_address = "Invalid DAV address {href}: {err}"
+too_many_redirects = "The DAV server keeps redirecting ({url}) – please check the address"
+redirect_other_host = "The DAV server redirects {from} to another server ({to}), which asks for a sign-in. The password is only sent to the server you entered: enter the new address if it is the right one"
 
 # HTML signature of an account.
 [mail.core.signature]
