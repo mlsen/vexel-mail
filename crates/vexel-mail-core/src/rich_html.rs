@@ -1678,6 +1678,11 @@ pub fn parse_ics_invite(ics: &str) -> Option<MeetingInvite> {
 /// Host of an http(s) URL: lowercase, without userinfo (`https://bank.de@evil.io` → `evil.io`),
 /// port and a leading `www.`.
 fn url_host(url: &str) -> Option<String> {
+    // Browsers drop tabs and line breaks anywhere in a URL before reading it.
+    let url: String = url
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
     let rest = url
         .trim()
         .split_once("://")
@@ -1685,7 +1690,8 @@ fn url_host(url: &str) -> Option<String> {
             scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
         })?
         .1;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    // Browsers read `\` like `/` here: `https://evil.io\@bank.de` goes to evil.io.
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let host = authority.rsplit('@').next()?;
     let host = host
         .split(':')
@@ -2579,6 +2585,15 @@ mod tests {
         assert_eq!(
             link_label_mismatch("www.sparkasse.de", "https://sparkasse-login.example/x"),
             Some("sparkasse-login.example".into())
+        );
+        // A backslash ends the host for a browser, so this goes to evil.io, not bank.de.
+        assert_eq!(
+            link_label_mismatch("bank.de", "https://evil.io\\@bank.de/login"),
+            Some("evil.io".into())
+        );
+        assert_eq!(
+            link_label_mismatch("bank.de", "https://evil.io\t\\@bank.de"),
+            Some("evil.io".into())
         );
         assert_eq!(
             link_label_mismatch("https://paypal.com", "https://paypal.com@evil.io/"),
