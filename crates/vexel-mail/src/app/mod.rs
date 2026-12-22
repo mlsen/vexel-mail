@@ -19,6 +19,7 @@ use smithay_client_toolkit::{
     registry::RegistryState,
     seat::{
         keyboard::{Keysym, Modifiers},
+        pointer::ThemedPointer,
         SeatState,
     },
     shell::{
@@ -40,10 +41,11 @@ use vexel_ui::{
     KeyRepeater, SurfaceScale, TextEngine, TextInput,
 };
 use wayland_client::{
-    protocol::{wl_keyboard, wl_pointer, wl_shm},
+    protocol::{wl_keyboard, wl_seat, wl_shm},
     QueueHandle,
 };
 
+use crate::frame::WindowFrame;
 use crate::images::RemoteImageCache;
 use crate::picker;
 use crate::settings::{
@@ -63,6 +65,10 @@ use crate::waker::{Waker, WallTimer};
 use crate::wizard::{default_label, explain_error, WizardStep};
 use crate::worker::{SyncWorker, WorkerCmd, WorkerEvent};
 
+/// Smallest window the views are laid out for, in logical pixels (without the title strip
+/// the window draws itself where the compositor draws none).
+pub(super) const MIN_WIDTH: u32 = 680;
+pub(super) const MIN_HEIGHT: u32 = 420;
 pub(super) const BTN_LEFT: u32 = 0x110;
 pub(super) const BTN_RIGHT: u32 = 0x111;
 /// How often due reminders are looked for when the wall-clock timer is unavailable.
@@ -122,8 +128,17 @@ pub(crate) struct MailApp {
 
     window: Window,
     pool: SlotPool,
+    /// Size of the window's surface in logical pixels, the title strip of `frame` included.
     width: u32,
     height: u32,
+    /// The compositor has left the window's size to the window so far.
+    own_size: bool,
+    /// Bounds the compositor named for a size the window chooses itself.
+    size_bounds: Option<(u32, u32)>,
+    /// Title strip and resize edges of our own where the compositor draws no decoration.
+    frame: WindowFrame,
+    /// Last press on the title strip, for the double click that maximizes.
+    frame_last_click: Option<(Instant, (f64, f64))>,
     scale: SurfaceScale,
     configured: bool,
     dirty: bool,
@@ -293,7 +308,9 @@ pub(crate) struct MailApp {
     canvas: Option<Canvas>,
     shm_argb: Vec<u8>,
 
-    pointer: Option<wl_pointer::WlPointer>,
+    /// The seat the pointer belongs to: moving and resizing the window name it.
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<ThemedPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
     key_repeater: KeyRepeater<RepeatKey>,
@@ -888,6 +905,14 @@ impl MailApp {
             })
     }
 
+    /// Height of our own title strip in buffer pixels (0 with server-side decorations).
+    pub(super) fn frame_title_px(&self) -> u32 {
+        match self.frame.title_height() {
+            0 => 0,
+            h => self.scale.buffer_size(1, h).1,
+        }
+    }
+
     pub(crate) fn update_title(&mut self) {
         let title = match self.mode {
             AppMode::Mail => format!(
@@ -900,6 +925,8 @@ impl MailApp {
         if title != self.last_title {
             self.window.set_title(&title);
             self.last_title = title;
+            // Our own title strip shows it.
+            self.dirty |= self.frame.shown();
         }
     }
 
@@ -1043,9 +1070,13 @@ impl MailApp {
             None
         };
         let scale = self.scale.factor() as f32;
-        let (phys_w, phys_h) = self.scale.buffer_size(self.width, self.height);
+        let (phys_w, full_h) = self.scale.buffer_size(self.width, self.height);
+        // Our own title strip takes the top rows of the buffer; the views get the rest.
+        let frame_px = self.frame_title_px().min(full_h.saturating_sub(1));
+        let phys_h = full_h - frame_px;
         let stride = (phys_w * 4) as i32;
-        let byte_len = (phys_w * phys_h * 4) as usize;
+        let frame_len = (phys_w * frame_px * 4) as usize;
+        let byte_len = (phys_w * full_h * 4) as usize;
 
         if self.pool.len() < byte_len * 2 {
             let _ = self.pool.resize(byte_len * 2);
@@ -1053,7 +1084,7 @@ impl MailApp {
 
         let (buffer, shm_canvas) = match self.pool.create_buffer(
             phys_w as i32,
-            phys_h as i32,
+            full_h as i32,
             stride,
             wl_shm::Format::Argb8888,
         ) {
@@ -1072,7 +1103,19 @@ impl MailApp {
             .is_none_or(|c| c.width() != phys_w || c.height() != phys_h);
         if need_new_canvas {
             self.canvas = Canvas::new(phys_w, phys_h);
-            self.shm_argb.resize(byte_len, 0);
+        }
+        self.shm_argb.resize(byte_len, 0);
+        if frame_px > 0 {
+            if let Some(strip) = self.frame.render(
+                &mut self.text_engine,
+                &self.theme,
+                &self.last_title,
+                phys_w,
+                frame_px,
+                scale,
+            ) {
+                strip.write_wl_shm_argb8888(&mut self.shm_argb[..frame_len]);
+            }
         }
 
         if self.mode == AppMode::Calendar {
@@ -1208,14 +1251,14 @@ impl MailApp {
             if self.mode == AppMode::Calendar {
                 self.cal_scroll = self.cal_scroll.min(self.renderer.list_max_scroll);
             }
-            canvas.write_wl_shm_argb8888(&mut self.shm_argb);
+            canvas.write_wl_shm_argb8888(&mut self.shm_argb[frame_len..]);
             let copy_len = shm_canvas.len().min(self.shm_argb.len());
             shm_canvas[..copy_len].copy_from_slice(&self.shm_argb[..copy_len]);
         }
 
         let surface = self.window.wl_surface();
         self.scale.apply(surface, self.width, self.height);
-        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surface.damage_buffer(0, 0, phys_w as i32, full_h as i32);
         surface.frame(qh, FrameCallbackData(surface.clone()));
         if let Err(err) = buffer.attach_to(surface) {
             warn!(error = ?err, "failed to attach buffer");

@@ -1,6 +1,7 @@
 mod app;
 mod cli;
 mod daemon;
+mod frame;
 mod images;
 mod instance;
 mod picker;

@@ -26,8 +26,9 @@ use vexel_mail_core::{
 use vexel_ui::{AppearanceWatcher, FractionalScaling, KeyRepeater, TextEngine, TextInput};
 use wayland_client::{globals::registry_queue_init, Connection};
 
-use super::{read_compose_autosave, MailApp, OUTBOX_RETRY_INTERVAL};
+use super::{read_compose_autosave, MailApp, MIN_HEIGHT, MIN_WIDTH, OUTBOX_RETRY_INTERVAL};
 use crate::cli::Cli;
+use crate::frame::WindowFrame;
 use crate::images::RemoteImageCache;
 use crate::instance;
 use crate::settings::SettingsState;
@@ -132,7 +133,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title("VEXEL Mail");
     window.set_app_id("vexel-mail");
-    window.set_min_size(Some((680, 420)));
+    window.set_min_size(Some((MIN_WIDTH, MIN_HEIGHT)));
     window.commit();
 
     let pool = SlotPool::new((init_w * init_h * 4 * 2) as usize, &shm)
@@ -167,6 +168,10 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         pool,
         width: init_w,
         height: init_h,
+        own_size: true,
+        size_bounds: None,
+        frame: WindowFrame::new(),
+        frame_last_click: None,
         scale,
         configured: false,
         dirty: true,
@@ -286,6 +291,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         renderer: MailRenderer::new(),
         canvas: None,
         shm_argb: Vec::new(),
+        seat: None,
         pointer: None,
         keyboard: None,
         modifiers: Modifiers::default(),

@@ -111,4 +111,6 @@ programs.vexel-mail.enable = true;
 
 Der Dienst heißt `vexel-mail-daemon` (`systemctl --user status vexel-mail-daemon`). Ohne Modul gibt es `packages.<system>.default`, `overlays.default` (`pkgs.vexel-mail`) und `vexel-mail.lib.mkPackage { inherit pkgs; }` (siehe [nix/package.nix](nix/package.nix)). Der Wrapper des Pakets bringt als Rückfall `hunspell` mit Wörterbüchern, `secret-tool`, `notify-send` und `xdg-open` mit; was im System installiert ist, hat Vorrang.
 
+Zeichnet der Compositor keine Fensterdekoration (GNOME), bringt das Fenster eine eigene Titelleiste mit: ziehen zum Verschieben, Doppelklick zum Maximieren, Rechtsklick für das Fenstermenü, Knöpfe für Minimieren, Maximieren und Schließen, und die Fensterränder ändern die Größe.
+
 Unter VEXEL DE folgt das Fenster Farbschema, Skalierung und Sprache des Desktops, und Passwörter liegen im GNOME-Schlüsselbund der Sitzung. Dateien (Anhänge, Signatur, vCard, „Speichern unter“) wählt man im Dialog von VEXEL Files; auf anderen Desktops kommen `zenity` oder `kdialog` zum Zug, ohne beides die Pfadzeile im Verfassen-Fenster.

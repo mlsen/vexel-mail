@@ -9,10 +9,13 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
-        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec},
         Capability, SeatHandler, SeatState,
     },
-    shell::xdg::window::{Window, WindowConfigure, WindowHandler},
+    shell::{
+        xdg::window::{Window, WindowConfigure, WindowHandler},
+        WaylandSurface,
+    },
     shm::{Shm, ShmHandler},
 };
 use vexel_ui::{ui_layout_scale, FractionalScaleHandler};
@@ -21,11 +24,12 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
+use crate::frame::{FrameButton, FrameZone};
 use crate::ui::{pane_widths, FocusTarget, ReaderSelection, UiHit};
 use crate::views::AppMode;
 
 use super::input::is_repeatable_keysym;
-use super::{MailApp, RepeatKey, SplitterDrag, BTN_LEFT, BTN_RIGHT};
+use super::{MailApp, RepeatKey, SplitterDrag, BTN_LEFT, BTN_RIGHT, MIN_HEIGHT, MIN_WIDTH};
 
 impl CompositorHandler for MailApp {
     fn scale_factor_changed(
@@ -90,8 +94,12 @@ impl OutputHandler for MailApp {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.fit_own_size_to_outputs();
+    }
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.fit_own_size_to_outputs();
+    }
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
@@ -109,18 +117,38 @@ impl WindowHandler for MailApp {
         _: u32,
     ) {
         let was_configured = self.configured;
+        // Without server-side decorations (GNOME) the window draws its own title strip, on
+        // top of the room the views need.
+        let had_title = self.frame.title_height();
+        self.frame.configure(&configure);
+        let title_h = self.frame.title_height();
+        if title_h != had_title {
+            self.window
+                .set_min_size(Some((MIN_WIDTH, MIN_HEIGHT + title_h)));
+            self.frame.hover = None;
+            self.frame.pressed = None;
+        }
+        // A size the compositor leaves to the window stays within what fits the screen (the
+        // default is larger than a small or highly scaled display): within the bounds the
+        // compositor names, else within the smallest output.
+        self.own_size = configure.new_size.0.is_none() && configure.new_size.1.is_none();
+        self.size_bounds = configure.suggested_bounds.filter(|(w, h)| *w > 0 && *h > 0);
+        let (fit_w, fit_h) = self
+            .size_bounds
+            .or_else(|| self.smallest_output())
+            .unwrap_or((u32::MAX, u32::MAX));
         self.width = configure
             .new_size
             .0
             .map(|v| v.get())
-            .unwrap_or(self.width)
-            .max(680);
+            .unwrap_or(self.width.min(fit_w))
+            .max(MIN_WIDTH);
         self.height = configure
             .new_size
             .1
             .map(|v| v.get())
-            .unwrap_or(self.height)
-            .max(420);
+            .unwrap_or((self.height - had_title + title_h).min(fit_h))
+            .max(MIN_HEIGHT + title_h);
         self.configured = true;
         self.dirty = true;
         if !was_configured {
@@ -145,7 +173,20 @@ impl SeatHandler for MailApp {
             self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
         }
         if cap == Capability::Pointer && self.pointer.is_none() {
-            self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+            // With a surface for the pointer image, so that the window's own frame can show
+            // the resize arrows at its edges.
+            let cursor_surface = self.compositor_state.create_surface(qh);
+            self.pointer = self
+                .seat_state
+                .get_pointer_with_theme::<Self, ()>(
+                    qh,
+                    &seat,
+                    self.shm.wl_shm(),
+                    cursor_surface,
+                    ThemeSpec::default(),
+                )
+                .ok();
+            self.seat = self.pointer.is_some().then_some(seat);
         }
     }
     fn remove_capability(
@@ -161,9 +202,9 @@ impl SeatHandler for MailApp {
             }
         }
         if cap == Capability::Pointer {
-            if let Some(ptr) = self.pointer.take() {
-                ptr.release();
-            }
+            // Dropping it releases the pointer.
+            self.pointer = None;
+            self.seat = None;
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -318,15 +359,23 @@ impl KeyboardHandler for MailApp {
 impl PointerHandler for MailApp {
     fn pointer_frame(
         &mut self,
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
         let bs = self.scale.factor() as f32;
+        let window_surface = self.window.wl_surface().clone();
         for event in events {
+            if event.surface != window_surface {
+                continue;
+            }
+            if self.frame.shown() && self.frame_pointer_event(conn, event) {
+                continue;
+            }
+            // The views are drawn below the window's own title strip, if it has one.
             let px = (event.position.0 as f32) * bs;
-            let py = (event.position.1 as f32) * bs;
+            let py = (event.position.1 as f32) * bs - self.frame_title_px() as f32;
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_pos = (px, py);
@@ -556,6 +605,156 @@ impl PointerHandler for MailApp {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+impl MailApp {
+    /// Logical size every output has room for: the smallest width and the smallest height.
+    fn smallest_output(&self) -> Option<(u32, u32)> {
+        self.output_state
+            .outputs()
+            .filter_map(|output| {
+                let info = self.output_state.info(&output)?;
+                let (w, h) = info.logical_size.or_else(|| {
+                    let mode = info.modes.iter().find(|m| m.current)?;
+                    let scale = info.scale_factor.max(1);
+                    Some((mode.dimensions.0 / scale, mode.dimensions.1 / scale))
+                })?;
+                (w > 0 && h > 0).then_some((w as u32, h as u32))
+            })
+            .reduce(|(w, h), (ow, oh)| (w.min(ow), h.min(oh)))
+    }
+
+    /// The outputs' sizes can become known only after the first configure: a window still at
+    /// the size it chose itself is then brought down to what fits, unless the compositor
+    /// named bounds of its own.
+    fn fit_own_size_to_outputs(&mut self) {
+        if !self.configured || !self.own_size || self.size_bounds.is_some() {
+            return;
+        }
+        let Some((fit_w, fit_h)) = self.smallest_output() else {
+            return;
+        };
+        let width = self.width.min(fit_w).max(MIN_WIDTH);
+        let height = self
+            .height
+            .min(fit_h)
+            .max(MIN_HEIGHT + self.frame.title_height());
+        if (width, height) != (self.width, self.height) {
+            self.width = width;
+            self.height = height;
+            self.dirty = true;
+        }
+    }
+
+    /// The pointer on the window's own frame (title strip, window buttons, resize edges).
+    /// Returns whether the frame took the event; the views get the rest.
+    fn frame_pointer_event(&mut self, conn: &Connection, event: &PointerEvent) -> bool {
+        let (x, y) = event.position;
+        let zone = self.frame.zone_at(x, y, self.width, self.height);
+        // A drag that began in a view (splitter, text selection) keeps the pointer.
+        let view_drag = self.splitter_drag.is_some() || self.reader_dragging;
+        match event.kind {
+            PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                if matches!(event.kind, PointerEventKind::Enter { .. }) {
+                    self.frame.cursor = None;
+                }
+                if view_drag {
+                    return false;
+                }
+                let cursor = zone.map_or(CursorIcon::Default, FrameZone::cursor);
+                if self.frame.cursor != Some(cursor) {
+                    if let Some(pointer) = &self.pointer {
+                        let _ = pointer.set_cursor(conn, cursor);
+                    }
+                    self.frame.cursor = Some(cursor);
+                }
+                if self.frame.hover != zone {
+                    self.frame.hover = zone;
+                    self.dirty = true;
+                }
+                if zone.is_none() {
+                    return false;
+                }
+                // On the frame the views have no pointer.
+                self.pointer_pos = (-1.0, -1.0);
+                if self.hovered_hit.take().is_some() {
+                    self.dirty = true;
+                }
+                true
+            }
+            PointerEventKind::Leave { .. } => {
+                self.frame.cursor = None;
+                self.frame.pressed = None;
+                if self.frame.hover.take().is_some() {
+                    self.dirty = true;
+                }
+                false
+            }
+            PointerEventKind::Press { button, serial, .. } => {
+                let Some(zone) = zone else {
+                    return false;
+                };
+                let Some(seat) = self.seat.clone() else {
+                    return true;
+                };
+                match (zone, button) {
+                    (FrameZone::Resize(edge), BTN_LEFT) => self.window.resize(&seat, serial, edge),
+                    (FrameZone::Button(button), BTN_LEFT) => {
+                        self.frame.pressed = Some(button);
+                        self.dirty = true;
+                    }
+                    (FrameZone::Title, BTN_LEFT) => {
+                        let now = Instant::now();
+                        let double = self.frame_last_click.is_some_and(|(at, (lx, ly))| {
+                            now.duration_since(at) <= Duration::from_millis(400)
+                                && (x - lx).hypot(y - ly) <= 6.0
+                        });
+                        if double && self.frame.can_maximize() {
+                            self.frame_last_click = None;
+                            self.frame_button_action(FrameButton::Maximize);
+                        } else {
+                            self.frame_last_click = Some((now, (x, y)));
+                            // The compositor takes the pointer from here until the button is
+                            // released; a plain click moves the window by nothing.
+                            self.window.move_(&seat, serial);
+                        }
+                    }
+                    (FrameZone::Title, BTN_RIGHT) => {
+                        self.window
+                            .show_window_menu(&seat, serial, (x as i32, y as i32));
+                    }
+                    _ => {}
+                }
+                true
+            }
+            PointerEventKind::Release { button, .. } => {
+                let pressed = if button == BTN_LEFT {
+                    self.frame.pressed.take()
+                } else {
+                    None
+                };
+                if let Some(pressed) = pressed {
+                    self.dirty = true;
+                    if zone == Some(FrameZone::Button(pressed)) {
+                        self.frame_button_action(pressed);
+                    }
+                    return true;
+                }
+                // A release that ends a drag begun in a view belongs to the view.
+                zone.is_some() && !view_drag
+            }
+            _ => zone.is_some(),
+        }
+    }
+
+    fn frame_button_action(&mut self, button: FrameButton) {
+        match button {
+            FrameButton::Close => self.exit = true,
+            FrameButton::Minimize => self.window.set_minimized(),
+            FrameButton::Maximize if self.frame.is_maximized() => self.window.unset_maximized(),
+            FrameButton::Maximize => self.window.set_maximized(),
         }
     }
 }
