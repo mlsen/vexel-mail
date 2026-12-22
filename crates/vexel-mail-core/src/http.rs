@@ -183,13 +183,21 @@ pub(crate) mod tests {
     pub(crate) fn serve<S: Into<String> + Send + 'static>(
         answers: Vec<S>,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        serve_with(|_| answers.into_iter().map(Into::into).collect())
+    }
+
+    /// [`serve`] for answers that name the server itself (a `nextLink`): `answers` gets
+    /// the base URL.
+    pub(crate) fn serve_with(
+        answers: impl FnOnce(&str) -> Vec<String>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let answers = answers(&base);
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::new();
             for answer in answers {
-                let answer: String = answer.into();
                 let (stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut head = String::new();

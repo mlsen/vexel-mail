@@ -250,6 +250,11 @@ impl MailStore {
         let _ = self
             .conn
             .execute("ALTER TABLE folders ADD COLUMN status_key TEXT", []);
+        // The folder a folder lies in (Microsoft Graph, where the id says nothing about it;
+        // an IMAP folder's place is in its `remote_name`).
+        let _ = self
+            .conn
+            .execute("ALTER TABLE folders ADD COLUMN parent_id TEXT", []);
         // Where the flags of a folder's older mails were last brought up to date (IMAP):
         // HIGHESTMODSEQ for CONDSTORE, EXISTS/UIDNEXT to notice expunges, and the time.
         for column in [
@@ -697,6 +702,25 @@ impl MailStore {
             params![key, folder_id],
         )?;
         Ok(())
+    }
+
+    /// Records the folder that `folder_id` lies in (`None`: at the top).
+    pub fn set_folder_parent(&self, folder_id: &str, parent_id: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE folders SET parent_id = ?1 WHERE id = ?2",
+            params![parent_id, folder_id],
+        )?;
+        Ok(())
+    }
+
+    /// `folder id → id of the folder it lies in`, for the folders of an account that are
+    /// known to lie in another one.
+    pub fn folder_parents(&self, account_id: &str) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, parent_id FROM folders WHERE account_id = ?1 AND parent_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![account_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// The state of the last flag reconciliation of a folder (all unknown before the first).

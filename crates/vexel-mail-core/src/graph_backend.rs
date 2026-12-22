@@ -56,6 +56,88 @@ struct GraphFolder {
     id: String,
     #[serde(rename = "displayName", default)]
     display_name: String,
+    /// How many folders lie directly in this one (when it was asked for).
+    #[serde(rename = "childFolderCount", default)]
+    child_folder_count: Option<u32>,
+}
+
+/// A mail folder with its place in the hierarchy.
+#[derive(Debug)]
+struct ListedFolder {
+    folder: GraphFolder,
+    /// Remote id of the folder it lies in; `None` at the top.
+    parent: Option<String>,
+}
+
+/// What is asked of every folder in a listing.
+const FOLDER_SELECT: &str = "id,displayName,childFolderCount";
+/// Bounds for walking the folder tree: a mailbox deeper or larger than this is listed as
+/// far as these go (and then counts as not completely listed).
+const MAX_FOLDER_DEPTH: usize = 12;
+const MAX_FOLDERS: usize = 2000;
+
+/// Every mail folder of the mailbox: the top-level ones, and below each folder that has
+/// children its `childFolders`, level by level, every listing with its `@odata.nextLink`
+/// pages. The flag tells whether the whole tree was listed: only then is a folder that is
+/// missing from it gone on the server.
+fn list_mail_folders(base: &str, token: &str) -> Result<(Vec<ListedFolder>, bool)> {
+    let (top, mut complete): (Vec<GraphFolder>, _) = graph_get_all(
+        &format!("{base}/me/mailFolders?$top=100&$select={FOLDER_SELECT}"),
+        token,
+        false,
+        10,
+    )?;
+    let mut out: Vec<ListedFolder> = top
+        .into_iter()
+        .map(|folder| ListedFolder {
+            folder,
+            parent: None,
+        })
+        .collect();
+    // (index of the parent in `out`, its depth)
+    let mut queue: std::collections::VecDeque<(usize, usize)> = (0..out.len())
+        .filter(|&i| out[i].folder.child_folder_count.unwrap_or(0) > 0)
+        .map(|i| (i, 1))
+        .collect();
+    while let Some((parent_idx, depth)) = queue.pop_front() {
+        if depth > MAX_FOLDER_DEPTH || out.len() >= MAX_FOLDERS {
+            complete = false;
+            break;
+        }
+        let parent_id = out[parent_idx].folder.id.clone();
+        let listed: Result<(Vec<GraphFolder>, bool)> = graph_get_all(
+            &format!(
+                "{base}/me/mailFolders/{parent_id}/childFolders?$top=100&$select={FOLDER_SELECT}"
+            ),
+            token,
+            false,
+            10,
+        );
+        match listed {
+            Ok((children, all)) => {
+                complete &= all;
+                for folder in children {
+                    // A folder listed twice (it cannot be, but the walk must end).
+                    if out.iter().any(|f| f.folder.id == folder.id) {
+                        continue;
+                    }
+                    let has_children = folder.child_folder_count.unwrap_or(0) > 0;
+                    out.push(ListedFolder {
+                        folder,
+                        parent: Some(parent_id.clone()),
+                    });
+                    if has_children {
+                        queue.push_back((out.len() - 1, depth + 1));
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(parent = %out[parent_idx].folder.display_name, error = %err, "could not list child folders");
+                complete = false;
+            }
+        }
+    }
+    Ok((out, complete))
 }
 
 #[derive(Debug, Deserialize)]
@@ -339,56 +421,7 @@ impl GraphBackend {
     ) -> Result<SyncSummary> {
         store.upsert_account(&self.cfg.to_account())?;
 
-        // Resolve well-known folder IDs so German/English/localized mailboxes map 100% accurately
-        let mut well_known_roles: Vec<(String, FolderRole)> = Vec::new();
-        for (wk_name, role) in [
-            ("inbox", FolderRole::Inbox),
-            ("sentitems", FolderRole::Sent),
-            ("drafts", FolderRole::Drafts),
-            ("archive", FolderRole::Archive),
-            ("deleteditems", FolderRole::Trash),
-            ("junkemail", FolderRole::Spam),
-        ] {
-            if let Ok(gf) = graph_get_json::<GraphFolder>(
-                &format!("{GRAPH_BASE}/me/mailFolders/{wk_name}?$select=id,displayName"),
-                &self.access_token,
-            ) {
-                well_known_roles.push((gf.id, role));
-            }
-        }
-
-        let (all_folders, complete): (Vec<GraphFolder>, _) = graph_get_all(
-            &format!("{GRAPH_BASE}/me/mailFolders?$top=100&$select=id,displayName"),
-            &self.access_token,
-            false,
-            10,
-        )?;
-
-        let mut folders = Vec::new();
-        for gf in all_folders {
-            let role = well_known_roles
-                .iter()
-                .find(|(id, _)| id == &gf.id)
-                .map(|(_, r)| *r)
-                .unwrap_or_else(|| classify_graph_folder(&gf.display_name));
-
-            let folder = Folder {
-                id: graph_folder_id(&self.cfg.id, &gf.id),
-                account_id: self.cfg.id.clone(),
-                name: gf.display_name.clone(),
-                remote_name: gf.id,
-                role,
-                unread_count: 0,
-            };
-            store.upsert_folder(&folder)?;
-            folders.push(folder);
-        }
-        if complete {
-            let vanished = prune_vanished_folders(store, &self.cfg.id, &folders)?;
-            if vanished > 0 {
-                info!(account = %self.cfg.id, vanished, "dropped folders that are gone on the server");
-            }
-        }
+        let folders = self.sync_folder_list(store, GRAPH_BASE)?;
 
         // Every folder, custom ones and junk included: server rules file mail into them. After
         // the first round each one costs a single cheap delta request.
@@ -421,6 +454,66 @@ impl GraphBackend {
             "Exchange 365 Graph sync complete"
         );
         Ok(total)
+    }
+
+    /// Brings the cached folder list up to date with the server's (at `base`): every folder
+    /// of the tree, nested ones included, each with the folder it lies in. Folders that are
+    /// gone on the server are dropped with their mails, but only when the whole tree could
+    /// be listed: a child listing that failed must not look like deleted folders.
+    fn sync_folder_list(&self, store: &MailStore, base: &str) -> Result<Vec<Folder>> {
+        // Resolve well-known folder IDs so German/English/localized mailboxes map 100% accurately
+        let mut well_known_roles: Vec<(String, FolderRole)> = Vec::new();
+        for (wk_name, role) in [
+            ("inbox", FolderRole::Inbox),
+            ("sentitems", FolderRole::Sent),
+            ("drafts", FolderRole::Drafts),
+            ("archive", FolderRole::Archive),
+            ("deleteditems", FolderRole::Trash),
+            ("junkemail", FolderRole::Spam),
+        ] {
+            if let Ok(gf) = graph_get_json::<GraphFolder>(
+                &format!("{base}/me/mailFolders/{wk_name}?$select=id,displayName"),
+                &self.access_token,
+            ) {
+                well_known_roles.push((gf.id, role));
+            }
+        }
+
+        let (listed, complete) = list_mail_folders(base, &self.access_token)?;
+
+        let mut folders = Vec::new();
+        for ListedFolder { folder: gf, parent } in listed {
+            let role = well_known_roles
+                .iter()
+                .find(|(id, _)| id == &gf.id)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| match parent {
+                    // By its name only at the top: "Archiv" inside another folder is the
+                    // user's own folder, not the mailbox's archive.
+                    None => classify_graph_folder(&gf.display_name),
+                    Some(_) => FolderRole::Custom,
+                });
+
+            let folder = Folder {
+                id: graph_folder_id(&self.cfg.id, &gf.id),
+                account_id: self.cfg.id.clone(),
+                name: gf.display_name.clone(),
+                remote_name: gf.id,
+                role,
+                unread_count: 0,
+            };
+            store.upsert_folder(&folder)?;
+            let parent_id = parent.map(|p| graph_folder_id(&self.cfg.id, &p));
+            store.set_folder_parent(&folder.id, parent_id.as_deref())?;
+            folders.push(folder);
+        }
+        if complete {
+            let vanished = prune_vanished_folders(store, &self.cfg.id, &folders)?;
+            if vanished > 0 {
+                info!(account = %self.cfg.id, vanished, "dropped folders that are gone on the server");
+            }
+        }
+        Ok(folders)
     }
 
     pub fn sync_folder(
@@ -2153,6 +2246,231 @@ mod tests {
             message: "Microsoft Graph HTTP 429: slow down".into(),
         };
         assert!(!throttled.needs_resync(), "the cache stays on other errors");
+    }
+
+    /// A JSON answer of the scripted Graph server.
+    fn json_answer(body: &str) -> String {
+        crate::http::tests::answer("200 OK", "Content-Type: application/json\r\n", body)
+    }
+
+    fn folder_json(id: &str, name: &str, children: u32) -> String {
+        format!(r#"{{"id":"{id}","displayName":"{name}","childFolderCount":{children}}}"#)
+    }
+
+    /// One page of a folder listing; `next` is the path of the next page on `base`.
+    fn folder_page(base: &str, folders: &[String], next: Option<&str>) -> String {
+        let next = next
+            .map(|path| format!(r#","@odata.nextLink":"{base}{path}""#))
+            .unwrap_or_default();
+        json_answer(&format!(r#"{{"value":[{}]{next}}}"#, folders.join(",")))
+    }
+
+    #[test]
+    fn child_folders_are_listed_level_by_level_with_their_pages() {
+        let (base, server) = crate::http::tests::serve_with(|base| {
+            vec![
+                // Top level, two pages.
+                folder_page(
+                    base,
+                    &[
+                        folder_json("IN", "Posteingang", 2),
+                        folder_json("AR", "Archiv", 0),
+                    ],
+                    Some("/top-page-2"),
+                ),
+                folder_page(base, &[folder_json("PR", "Projekte", 1)], None),
+                // Children of the inbox, two pages.
+                folder_page(
+                    base,
+                    &[folder_json("KU", "Kunden", 1)],
+                    Some("/inbox-children-page-2"),
+                ),
+                folder_page(base, &[folder_json("RE", "Rechnungen", 0)], None),
+                // Children of "Projekte", then of "Kunden" (a third level).
+                folder_page(base, &[folder_json("AL", "Alt", 0)], None),
+                folder_page(base, &[folder_json("K24", "2024", 0)], None),
+            ]
+        });
+        let (folders, complete) = list_mail_folders(&base, "token").unwrap();
+        assert!(complete);
+        let tree: Vec<(&str, Option<&str>)> = folders
+            .iter()
+            .map(|f| (f.folder.id.as_str(), f.parent.as_deref()))
+            .collect();
+        assert_eq!(
+            tree,
+            [
+                ("IN", None),
+                ("AR", None),
+                ("PR", None),
+                ("KU", Some("IN")),
+                ("RE", Some("IN")),
+                ("AL", Some("PR")),
+                ("K24", Some("KU")),
+            ]
+        );
+        let seen = server.join().unwrap();
+        let paths: Vec<&str> = seen.iter().map(|r| r.split(' ').nth(1).unwrap()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/me/mailFolders?$top=100&$select=id,displayName,childFolderCount",
+                "/top-page-2",
+                "/me/mailFolders/IN/childFolders?$top=100&$select=id,displayName,childFolderCount",
+                "/inbox-children-page-2",
+                "/me/mailFolders/PR/childFolders?$top=100&$select=id,displayName,childFolderCount",
+                "/me/mailFolders/KU/childFolders?$top=100&$select=id,displayName,childFolderCount",
+            ]
+        );
+        assert!(seen
+            .iter()
+            .all(|r| r.to_lowercase().contains("authorization: bearer token")));
+    }
+
+    #[test]
+    fn nested_folders_are_cached_with_their_parent_and_pruned_only_after_a_complete_listing() {
+        use crate::http::tests::answer;
+        let not_found = || answer("404 Not Found", "", r#"{"error":{"message":"gone"}}"#);
+        // The six well-known folders: only the inbox answers.
+        let well_known = || {
+            let mut v = vec![json_answer(&folder_json("IN", "Posteingang", 1))];
+            v.extend((0..5).map(|_| not_found()));
+            v
+        };
+        let (base, server) = crate::http::tests::serve_with(|base| {
+            let mut answers = well_known();
+            answers.push(folder_page(
+                base,
+                &[
+                    folder_json("IN", "Posteingang", 1),
+                    folder_json("AR", "Archiv", 0),
+                ],
+                None,
+            ));
+            answers.push(folder_page(base, &[folder_json("SUB", "Archiv", 0)], None));
+            // Second round: the inbox's children cannot be listed.
+            answers.extend(well_known());
+            answers.push(folder_page(
+                base,
+                &[
+                    folder_json("IN", "Posteingang", 1),
+                    folder_json("AR", "Archiv", 0),
+                ],
+                None,
+            ));
+            answers.push(answer(
+                "500 Internal Server Error",
+                "",
+                r#"{"error":{"message":"try later"}}"#,
+            ));
+            answers
+        });
+
+        let cfg = AccountConfig::new_exchange365("m", "Me", "me@example.org", "tenant", "client");
+        let backend = GraphBackend::with_token(cfg.clone(), "token".into());
+        let store = MailStore::open_in_memory().unwrap();
+        store.upsert_account(&cfg.to_account()).unwrap();
+        let cached = |remote: &str, name: &str| Folder {
+            id: graph_folder_id("m", remote),
+            account_id: "m".into(),
+            name: name.into(),
+            remote_name: remote.into(),
+            role: FolderRole::Custom,
+            unread_count: 0,
+        };
+        // Known from before: the nested "Archiv" (with a mail and a delta link), a nested
+        // folder that was deleted on the server since, and the local stand-in for Sent.
+        let sub = cached("SUB", "Archiv");
+        let old = cached("OLD", "Altlast");
+        let local_sent = Folder {
+            id: "m-sent".into(),
+            role: FolderRole::Sent,
+            ..cached("Sent", "Sent")
+        };
+        for f in [&sub, &old, &local_sent] {
+            store.upsert_folder(f).unwrap();
+        }
+        store
+            .set_folder_parent(&old.id, Some(&graph_folder_id("m", "IN")))
+            .unwrap();
+        let mail = |id: &str, folder: &Folder| Message {
+            id: id.into(),
+            account_id: "m".into(),
+            account_protocol: ProtocolKind::Exchange365,
+            folder_id: folder.id.clone(),
+            folder_role: folder.role,
+            remote_uid: id.into(),
+            sender_name: "Anna".into(),
+            sender_email: "anna@example.com".into(),
+            recipients: vec!["me@example.org".into()],
+            subject: "Hallo".into(),
+            snippet: String::new(),
+            body_text: "text".into(),
+            body_html: None,
+            received_at: Utc::now(),
+            unread: true,
+            flagged: false,
+            attachments: Vec::new(),
+            invite: None,
+            reply_to: Vec::new(),
+            crypto: None,
+            list_unsubscribe: None,
+            raw_headers: None,
+        };
+        store.upsert_message(&mail("in-sub", &sub)).unwrap();
+        store.upsert_message(&mail("in-old", &old)).unwrap();
+        store
+            .set_delta_link("m", &sub.id, "https://graph.example/delta")
+            .unwrap();
+
+        let folders = backend.sync_folder_list(&store, &base).unwrap();
+        let listed: Vec<(&str, FolderRole)> = folders
+            .iter()
+            .map(|f| (f.remote_name.as_str(), f.role))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("IN", FolderRole::Inbox),
+                // "Archiv" at the top is the archive, the one inside the inbox is not.
+                ("AR", FolderRole::Archive),
+                ("SUB", FolderRole::Custom),
+            ]
+        );
+        let ids = |store: &MailStore| -> Vec<String> {
+            store
+                .list_folders()
+                .unwrap()
+                .into_iter()
+                .map(|f| f.id)
+                .collect()
+        };
+        let after = ids(&store);
+        assert!(after.contains(&sub.id) && after.contains(&local_sent.id));
+        assert!(
+            !after.contains(&old.id),
+            "the deleted nested folder is gone"
+        );
+        assert!(store.get_message("in-old").unwrap().is_none());
+        assert!(store.get_message("in-sub").unwrap().is_some());
+        assert_eq!(
+            store.get_delta_link("m", &sub.id).unwrap().as_deref(),
+            Some("https://graph.example/delta")
+        );
+        let parents = store.folder_parents("m").unwrap();
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[&sub.id], graph_folder_id("m", "IN"));
+
+        // Round 2: the child listing fails. What it would have named is not "deleted".
+        let folders = backend.sync_folder_list(&store, &base).unwrap();
+        assert_eq!(folders.len(), 2, "only what could be listed is synced");
+        assert!(ids(&store).contains(&sub.id));
+        assert!(store.get_message("in-sub").unwrap().is_some());
+        assert_eq!(
+            store.folder_parents("m").unwrap()[&sub.id],
+            graph_folder_id("m", "IN")
+        );
+        assert_eq!(server.join().unwrap().len(), 16);
     }
 
     #[test]
