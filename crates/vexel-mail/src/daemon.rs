@@ -1,5 +1,8 @@
 //! `vexel-mail daemon`: syncs, sends and notifies while the window is closed.
 
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tracing::{error, info, warn};
@@ -75,7 +78,14 @@ pub(crate) fn run_background_daemon() -> i32 {
             return 1;
         }
     };
-    let mut worker = spawn_daemon_worker(&cfg);
+    // While a window is open it does everything itself, syncing included (see the loop).
+    let mut was_window_open = instance::gui_running(&db_path);
+    let mut worker = if was_window_open {
+        None
+    } else {
+        spawn_daemon_worker(&cfg)
+    };
+    let mut notifier = ClickableNotifier::default();
     info!("vexel-mail background daemon started");
 
     let now = Instant::now();
@@ -93,11 +103,13 @@ pub(crate) fn run_background_daemon() -> i32 {
                 match AppConfig::load_for_update() {
                     Ok(new) => {
                         if worker_settings_changed(&cfg, &new) {
-                            info!("accounts changed in config.toml; restarting the daemon worker");
+                            info!("accounts changed in config.toml");
                             if let Some(w) = worker.take() {
                                 w.shutdown_after_queued(Duration::from_secs(20));
                             }
-                            worker = spawn_daemon_worker(&new);
+                            if !was_window_open {
+                                worker = spawn_daemon_worker(&new);
+                            }
                         }
                         cfg = new;
                     }
@@ -108,22 +120,36 @@ pub(crate) fn run_background_daemon() -> i32 {
             }
         }
 
+        // The window syncs, sends and notifies itself. Two processes syncing the same
+        // accounts into one cache raced for every new mail: whoever stored it first counted
+        // it as new, so when that was the daemon (which stays quiet while a window is open)
+        // nobody announced it. So the daemon's worker rests while a window is open.
         let window_open = instance::gui_running(&db_path);
+        if window_open != was_window_open {
+            was_window_open = window_open;
+            if window_open {
+                if let Some(w) = worker.take() {
+                    info!("window opened; leaving sync to it");
+                    w.shutdown_after_queued(Duration::from_secs(20));
+                }
+            } else {
+                info!("window closed; daemon syncs again");
+                worker = spawn_daemon_worker(&cfg);
+                next_periodic_sync = Instant::now() + Duration::from_secs(300);
+            }
+        }
         if let Some(w) = worker.as_ref() {
             for ev in w.poll_events() {
                 use crate::worker::WorkerEvent;
                 match ev {
                     WorkerEvent::SyncFinished { fetched, .. } => {
                         if fetched > 0 && cfg.notify_new_mail && !window_open {
-                            send_clickable_mail_notification(&tn(
-                                "mail.app.notify.new_mail",
-                                fetched,
-                            ));
+                            notifier.show(&tn("mail.app.notify.new_mail", fetched));
                         }
                     }
                     WorkerEvent::OutboxHeld { subject, error } => {
                         warn!(%subject, %error, "outbox mail rejected, kept in the outbox");
-                        send_clickable_mail_notification(&tf(
+                        notifier.show(&tf(
                             "mail.worker.outbox.rejected",
                             &[("subject", &subject), ("error", &error)],
                         ));
@@ -188,42 +214,149 @@ pub(crate) fn run_background_daemon() -> i32 {
     0
 }
 
-/// Sends a desktop notification with a clickable "Open" action that launches `vexel-mail`
-/// when `notify-send` supports `--action`, falling back to a standard notification otherwise.
-fn send_clickable_mail_notification(body: &str) {
-    let app_name = t("mail.common.app_name");
-    let summary = t("mail.app.notify.new_mail_title");
-    let open_lbl = t("mail.app.notify.open");
-    let body = body.to_string();
-    std::thread::spawn(move || {
-        let out = std::process::Command::new("notify-send")
-            .args([
-                "-a",
-                &app_name,
-                "-i",
-                "vexel-mail",
-                "--action",
-                &format!("open={open_lbl}"),
-                &summary,
-                &body,
-            ])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {
-                if String::from_utf8_lossy(&o.stdout).trim() == "open" {
-                    if let Ok(exe) = std::env::current_exe() {
-                        crate::worker::spawn_detached(&mut std::process::Command::new(exe));
+/// The daemon's notification with an "Open" button that starts the window (or brings the
+/// running one to the front).
+///
+/// `notify-send --action` only returns once the notification is clicked or closed. A
+/// notification service that reports neither (VEXEL Shell shows the toast, but has no action
+/// buttons and no "closed" signal) keeps it waiting forever, so one process and one thread
+/// per new-mail notification piled up for as long as the daemon ran. At most one is kept
+/// waiting now: the next notification takes the place of the previous one on screen and ends
+/// its process, and so does the end of the daemon.
+#[derive(Default)]
+struct ClickableNotifier {
+    current: Option<Waiting>,
+}
+
+/// A `notify-send` still waiting for its notification to be clicked or closed.
+struct Waiting {
+    child: Arc<Mutex<Child>>,
+    /// The notification's id, once `notify-send --print-id` has printed it.
+    id: Arc<Mutex<Option<u32>>>,
+}
+
+impl ClickableNotifier {
+    fn show(&mut self, body: &str) {
+        let app_name = t("mail.common.app_name");
+        let summary = t("mail.app.notify.new_mail_title");
+        let replaces = self.dismiss();
+        let args = notify_send_args(
+            &app_name,
+            &summary,
+            body,
+            &t("mail.app.notify.open"),
+            replaces,
+        );
+        let spawned = Command::new("notify-send")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = spawned else {
+            // No notify-send: the plain notification has its own fallback.
+            vexel_ui::send_desktop_notification(&app_name, &summary, body);
+            return;
+        };
+        let stdout = child.stdout.take();
+        let child = Arc::new(Mutex::new(child));
+        let id = Arc::new(Mutex::new(None));
+        self.current = Some(Waiting {
+            child: Arc::clone(&child),
+            id: Arc::clone(&id),
+        });
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            let mut clicked = false;
+            if let Some(out) = stdout {
+                // First the id, then (if it is clicked) the name of the action.
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    match line.trim().parse::<u32>() {
+                        Ok(n) => *id.lock().unwrap_or_else(|e| e.into_inner()) = Some(n),
+                        Err(_) => clicked |= line.trim() == "open",
                     }
                 }
             }
-            _ => vexel_ui::send_desktop_notification(&app_name, &summary, &body),
-        }
-    });
+            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).wait();
+            let shown = id.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            if clicked {
+                if let Ok(exe) = std::env::current_exe() {
+                    crate::worker::spawn_detached(&mut Command::new(exe));
+                }
+            } else if !shown {
+                // A notify-send too old for --action/--print-id showed nothing.
+                vexel_ui::send_desktop_notification(&app_name, &summary, &body);
+            }
+        });
+    }
+
+    /// Ends the `notify-send` still waiting, if any; returns the id of its notification so
+    /// the next one can replace it.
+    fn dismiss(&mut self) -> Option<u32> {
+        let waiting = self.current.take()?;
+        let _ = waiting
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kill();
+        let id = *waiting.id.lock().unwrap_or_else(|e| e.into_inner());
+        id
+    }
+}
+
+impl Drop for ClickableNotifier {
+    fn drop(&mut self) {
+        self.dismiss();
+    }
+}
+
+fn notify_send_args(
+    app_name: &str,
+    summary: &str,
+    body: &str,
+    open_label: &str,
+    replaces: Option<u32>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-a".to_string(),
+        app_name.to_string(),
+        "-i".to_string(),
+        "vexel-mail".to_string(),
+        "--print-id".to_string(),
+        format!("--action=open={open_label}"),
+    ];
+    if let Some(id) = replaces {
+        args.push(format!("--replace-id={id}"));
+    }
+    // After `--`, a subject starting with `-` is text, not an option.
+    args.extend(["--".to_string(), summary.to_string(), body.to_string()]);
+    args
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notifications_replace_the_one_before() {
+        let first = notify_send_args("VEXEL Mail", "Neue Nachrichten", "-3 %", "Öffnen", None);
+        assert_eq!(
+            first,
+            [
+                "-a",
+                "VEXEL Mail",
+                "-i",
+                "vexel-mail",
+                "--print-id",
+                "--action=open=Öffnen",
+                "--",
+                "Neue Nachrichten",
+                "-3 %"
+            ]
+        );
+        let next = notify_send_args("a", "s", "b", "Open", Some(17));
+        assert!(next.contains(&"--replace-id=17".to_string()), "{next:?}");
+    }
 
     #[test]
     fn added_or_changed_accounts_restart_the_worker() {
