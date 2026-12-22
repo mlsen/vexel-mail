@@ -26,7 +26,7 @@ use crate::model::CryptoKind;
 use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, ProtocolKind};
 use crate::outgoing_html::{build_outgoing_body, OutgoingBody};
 use crate::secrets::CredentialStore;
-use crate::store::MailStore;
+use crate::store::{FolderFlagSync, MailStore};
 use crate::threads::ThreadLinks;
 
 type ImapSession = imap::Session<ImapStream<TlsStream<TcpStream>>>;
@@ -333,21 +333,43 @@ impl ImapBackend {
         // (custom folders, spam) only when their STATUS changed since the last sync, so server
         // rules that file mail into sub-folders are noticed without re-SELECTing dozens of
         // folders on every IDLE wake-up.
+        let condstore = supports_condstore(&mut session);
         let mut total = SyncSummary::default();
         for folder in &folders {
             let limit = sync_limit_for_role(folder.role, max_per_folder);
             let mut new_status_key = None;
+            let mut flags_due = false;
             if matches!(folder.role, FolderRole::Spam | FolderRole::Custom) {
                 // No key (STATUS failed or was not understood): sync the folder to be safe.
-                if let Some(key) = folder_status_key(&mut session, &folder.remote_name) {
-                    if store.folder_status_key(&folder.id)?.as_deref() == Some(key.as_str()) {
+                if let Some(key) = folder_status_key(&mut session, &folder.remote_name, condstore) {
+                    let unchanged =
+                        store.folder_status_key(&folder.id)?.as_deref() == Some(key.as_str());
+                    // With mod-sequences the key changes with every flag. Without them it
+                    // does not tell a flag set elsewhere (only read/unread): look now and then.
+                    let overdue = !condstore
+                        && flags_listed_before(
+                            store.folder_flag_sync(&folder.id)?.flags_synced_at,
+                            SECONDARY_FLAG_SYNC_SECS,
+                        );
+                    if unchanged && !overdue {
                         continue;
                     }
+                    // Something changed in there: its older mails are looked at right away.
+                    flags_due = true;
                     new_status_key = Some(key);
                 }
             }
-            match self.sync_folder_with_session(&mut session, store, attachments_dir, folder, limit)
-            {
+            match self.sync_folder_with_session(
+                &mut session,
+                store,
+                attachments_dir,
+                folder,
+                limit,
+                FlagSyncMode {
+                    condstore,
+                    flags_due,
+                },
+            ) {
                 Ok(s) => {
                     // New mail in spam is not "new mail" for the notification.
                     if folder.role != FolderRole::Spam {
@@ -387,28 +409,35 @@ impl ImapBackend {
         max_messages: usize,
     ) -> Result<SyncSummary> {
         let mut session = self.connect()?;
+        let mode = FlagSyncMode {
+            condstore: supports_condstore(&mut session),
+            flags_due: false,
+        };
         let res = self.sync_folder_with_session(
             &mut session,
             store,
             attachments_dir,
             folder,
             max_messages,
+            mode,
         );
         let _ = session.logout();
         res
     }
 
-    fn sync_folder_with_session(
+    /// Syncs one folder: the newest `max_messages` mails completely (new mails, flags,
+    /// removals), and of the older cached mails the flags and removals (see
+    /// [`Self::reconcile_older`]).
+    fn sync_folder_with_session<T: Read + Write>(
         &self,
-        session: &mut ImapSession,
+        session: &mut imap::Session<T>,
         store: &MailStore,
         attachments_dir: &Path,
         folder: &Folder,
         max_messages: usize,
+        mode: FlagSyncMode,
     ) -> Result<SyncSummary> {
-        let mailbox = session
-            .select(&folder.remote_name)
-            .map_err(|e| CoreError::Backend(format!("IMAP SELECT {}: {e}", folder.remote_name)))?;
+        let mailbox = select_folder(session, &folder.remote_name, mode.condstore)?;
         // UIDs are only meaningful together with UIDVALIDITY: after a server migration or a
         // recreated folder the same UID can name a different mail, so drop the stale cache.
         if let Some(validity) = mailbox.uid_validity {
@@ -431,6 +460,9 @@ impl ImapBackend {
                         }
                     }
                     store.set_folder_uid_validity(&folder.id, validity)?;
+                    // Mod-sequences and counts of the old incarnation say nothing about
+                    // this one.
+                    store.set_folder_flag_sync(&folder.id, &FolderFlagSync::default())?;
                 }
                 Some(_) => {}
                 None => store.set_folder_uid_validity(&folder.id, validity)?,
@@ -446,6 +478,15 @@ impl ImapBackend {
                     store.delete_message(msg_id)?;
                 }
             }
+            store.set_folder_flag_sync(
+                &folder.id,
+                &FolderFlagSync {
+                    highest_modseq: mailbox.highest_modseq,
+                    exists: Some(0),
+                    uid_next: mailbox.uid_next,
+                    flags_synced_at: Some(chrono::Utc::now().timestamp()),
+                },
+            )?;
             return Ok(SyncSummary::default());
         }
 
@@ -461,12 +502,15 @@ impl ImapBackend {
         let mut summary = SyncSummary::default();
         let mut server_uids: HashSet<u32> = HashSet::new();
         let mut min_uid = u32::MAX;
+        // Every UID the window lists, those flagged \Deleted included.
+        let mut window_uids: Vec<u32> = Vec::new();
 
         for item in headers.iter() {
             let Some(uid) = item.uid else {
                 continue;
             };
             min_uid = min_uid.min(uid);
+            window_uids.push(uid);
             if item.flags().iter().any(|f| matches!(f, Flag::Deleted)) {
                 // Flagged for expunge (e.g. by a client in "mark as deleted" mode): treat as gone.
                 continue;
@@ -497,6 +541,33 @@ impl ImapBackend {
             }
         }
 
+        // The cached mails below the window: the window above never looks at them.
+        let mut older: Vec<OlderMail<'_>> = existing
+            .iter()
+            .filter_map(|(uid_s, (msg_id, unread, flagged, _))| {
+                let uid = uid_s.parse::<u32>().ok()?;
+                (uid < min_uid).then_some(OlderMail {
+                    uid,
+                    id: msg_id,
+                    unread: *unread,
+                    flagged: *flagged,
+                })
+            })
+            .collect();
+        older.sort_unstable_by_key(|m| m.uid);
+        summary.updated += self.reconcile_older(
+            session,
+            store,
+            folder,
+            &mailbox,
+            &Window {
+                min_uid,
+                uids: &window_uids,
+            },
+            &older,
+            mode,
+        )?;
+
         summary.fetched +=
             self.fetch_and_store(session, store, attachments_dir, folder, &missing_uids)?;
 
@@ -510,11 +581,167 @@ impl ImapBackend {
         Ok(summary)
     }
 
+    /// Brings the cached mails below the sync window (`older`, ascending by UID) up to date:
+    /// flags changed and mails removed on another device.
+    ///
+    /// Flags: with CONDSTORE one `UID FETCH … (CHANGEDSINCE <stored HIGHESTMODSEQ>)` returns
+    /// just what changed, and nothing is asked when HIGHESTMODSEQ did not move. Without it
+    /// the flags of exactly the cached UIDs are listed, in batches, at most every
+    /// [`FULL_FLAG_SYNC_SECS`] per folder (or when `mode.flags_due` says so): not on every
+    /// IDLE wake-up.
+    ///
+    /// Removals: a listing of the cached UIDs shows which are gone. When none was made this
+    /// round, `EXISTS`/`UIDNEXT` against the values of the last round tell whether any mail
+    /// was removed at all; only then the cached UIDs are checked with `UID SEARCH`.
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_older<T: Read + Write>(
+        &self,
+        session: &mut imap::Session<T>,
+        store: &MailStore,
+        folder: &Folder,
+        mailbox: &Selected,
+        window: &Window<'_>,
+        older: &[OlderMail<'_>],
+        mode: FlagSyncMode,
+    ) -> Result<usize> {
+        let prev = store.folder_flag_sync(&folder.id)?;
+        let now = chrono::Utc::now().timestamp();
+        let mut updated = 0usize;
+        let mut listed_all = older.is_empty();
+        let mut gone: HashSet<u32> = HashSet::new();
+
+        if let (Some(first), Some(last)) = (older.first(), older.last()) {
+            let plan = match (mailbox.highest_modseq, prev.highest_modseq) {
+                (Some(current), Some(seen)) if current == seen => FlagPlan::Nothing,
+                (Some(_), Some(seen)) => FlagPlan::ChangedSince(seen),
+                (Some(_), None) => FlagPlan::All,
+                (None, _) => {
+                    if mode.flags_due
+                        || flags_listed_before(prev.flags_synced_at, FULL_FLAG_SYNC_SECS)
+                    {
+                        FlagPlan::All
+                    } else {
+                        FlagPlan::Nothing
+                    }
+                }
+            };
+            let mut apply = |mail: &OlderMail<'_>, flags: &[Flag<'_>]| -> Result<()> {
+                if flags.iter().any(|f| matches!(f, Flag::Deleted)) {
+                    // Flagged for expunge: gone, as in the window.
+                    if gone.insert(mail.uid) {
+                        store.delete_message(mail.id)?;
+                        updated += 1;
+                    }
+                    return Ok(());
+                }
+                let (unread, flagged) = parse_imap_flags(flags);
+                if unread != mail.unread || flagged != mail.flagged {
+                    store.update_flags(mail.id, unread, flagged)?;
+                    updated += 1;
+                }
+                Ok(())
+            };
+            match plan {
+                FlagPlan::Nothing => {}
+                FlagPlan::ChangedSince(seen) => {
+                    let fetched = session
+                        .uid_fetch(
+                            format!("{}:{}", first.uid, last.uid),
+                            format!("(FLAGS) (CHANGEDSINCE {seen})"),
+                        )
+                        .map_err(|e| {
+                            CoreError::Backend(format!("IMAP FETCH CHANGEDSINCE failed: {e}"))
+                        })?;
+                    for item in fetched.iter() {
+                        let cached = item.uid.and_then(|uid| {
+                            older
+                                .binary_search_by_key(&uid, |m| m.uid)
+                                .ok()
+                                .map(|i| &older[i])
+                        });
+                        if let Some(mail) = cached {
+                            apply(mail, item.flags())?;
+                        }
+                    }
+                }
+                FlagPlan::All => {
+                    // Collect every batch first: a failure halfway must not look like
+                    // "the rest was deleted".
+                    let mut listed: HashSet<u32> = HashSet::new();
+                    let uids: Vec<u32> = older.iter().map(|m| m.uid).collect();
+                    let mut batches = Vec::new();
+                    for set in uid_sets(&uids) {
+                        batches.push(session.uid_fetch(&set, "(FLAGS)").map_err(|e| {
+                            CoreError::Backend(format!("IMAP UID FETCH flags failed: {e}"))
+                        })?);
+                    }
+                    for batch in &batches {
+                        for item in batch.iter() {
+                            let Some(uid) = item.uid else { continue };
+                            if let Ok(i) = older.binary_search_by_key(&uid, |m| m.uid) {
+                                listed.insert(uid);
+                                apply(&older[i], item.flags())?;
+                            }
+                        }
+                    }
+                    for mail in older.iter().filter(|m| !listed.contains(&m.uid)) {
+                        // The server no longer has it: expunged or moved away.
+                        store.delete_message(mail.id)?;
+                        updated += 1;
+                    }
+                    listed_all = true;
+                }
+            }
+
+            if !listed_all && mails_were_removed(&prev, mailbox, window) {
+                let uids: Vec<u32> = older
+                    .iter()
+                    .map(|m| m.uid)
+                    .filter(|uid| !gone.contains(uid))
+                    .collect();
+                let mut present: HashSet<u32> = HashSet::new();
+                for set in uid_sets(&uids) {
+                    present.extend(
+                        session
+                            .uid_search(format!("UID {set} NOT DELETED"))
+                            .map_err(|e| {
+                                CoreError::Backend(format!("IMAP UID SEARCH failed: {e}"))
+                            })?,
+                    );
+                }
+                for mail in older
+                    .iter()
+                    .filter(|m| !gone.contains(&m.uid) && !present.contains(&m.uid))
+                {
+                    store.delete_message(mail.id)?;
+                    updated += 1;
+                }
+            }
+        }
+
+        store.set_folder_flag_sync(
+            &folder.id,
+            &FolderFlagSync {
+                // As of SELECT: what changes while we work has a higher mod-sequence and
+                // comes with the next round.
+                highest_modseq: mailbox.highest_modseq,
+                exists: Some(mailbox.exists),
+                uid_next: mailbox.uid_next,
+                flags_synced_at: if listed_all {
+                    Some(now)
+                } else {
+                    prev.flags_synced_at
+                },
+            },
+        )?;
+        Ok(updated)
+    }
+
     /// Downloads the full mails `uids` of the selected `folder` (BODY.PEEK, \\Seen untouched)
     /// and stores them with their attachments. Returns how many were stored.
-    fn fetch_and_store(
+    fn fetch_and_store<T: Read + Write>(
         &self,
-        session: &mut ImapSession,
+        session: &mut imap::Session<T>,
         store: &MailStore,
         attachments_dir: &Path,
         folder: &Folder,
@@ -1157,8 +1384,190 @@ fn move_selected_uid<T: Read + Write>(
     Ok(())
 }
 
+/// Without CONDSTORE: how long the flags of a folder's older cached mails may be stale before
+/// they are listed again in full.
+const FULL_FLAG_SYNC_SECS: i64 = 10 * 60;
+/// Without CONDSTORE: how often a custom or junk folder whose `STATUS` did not change is
+/// looked at anyway, for flags `STATUS` does not count.
+const SECONDARY_FLAG_SYNC_SECS: i64 = 60 * 60;
+/// UIDs per `UID FETCH`/`UID SEARCH` when cached mails are listed, and the length of the
+/// set in the command line.
+const MAX_SET_UIDS: usize = 500;
+const MAX_SET_LEN: usize = 2000;
+
+/// How the flags of a folder's older mails are synced in this session.
+#[derive(Debug, Clone, Copy, Default)]
+struct FlagSyncMode {
+    /// The server keeps mod-sequences (CONDSTORE, RFC 7162).
+    condstore: bool,
+    /// List the flags now even if the last listing is recent (the folder is known to have
+    /// changed). Only matters without CONDSTORE.
+    flags_due: bool,
+}
+
+/// What `SELECT` told about a mailbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Selected {
+    exists: u32,
+    uid_validity: Option<u32>,
+    uid_next: Option<u32>,
+    /// `HIGHESTMODSEQ`, if the server keeps mod-sequences for this mailbox.
+    highest_modseq: Option<u64>,
+}
+
+/// The newest mails of a folder, as the regular sync lists them.
+struct Window<'a> {
+    /// Its smallest UID: everything from here up was just compared.
+    min_uid: u32,
+    uids: &'a [u32],
+}
+
+/// A cached mail below the window.
+struct OlderMail<'a> {
+    uid: u32,
+    id: &'a str,
+    unread: bool,
+    flagged: bool,
+}
+
+enum FlagPlan {
+    Nothing,
+    ChangedSince(u64),
+    All,
+}
+
+/// Whether the server advertises CONDSTORE (QRESYNC includes it).
+fn supports_condstore<T: Read + Write>(session: &mut imap::Session<T>) -> bool {
+    session
+        .capabilities()
+        .map(|c| c.has_str("CONDSTORE") || c.has_str("QRESYNC"))
+        .unwrap_or(false)
+}
+
+/// `SELECT`s a mailbox. With `condstore` the command is sent as `SELECT … (CONDSTORE)` and
+/// its answer read here: the `imap` crate's own `select` drops `HIGHESTMODSEQ`.
+fn select_folder<T: Read + Write>(
+    session: &mut imap::Session<T>,
+    remote_name: &str,
+    condstore: bool,
+) -> Result<Selected> {
+    let failed = |e: imap::Error| CoreError::Backend(format!("IMAP SELECT {remote_name}: {e}"));
+    if condstore {
+        let raw = session
+            .run_command_and_read_response(format!(
+                "SELECT {} (CONDSTORE)",
+                imap_quote(remote_name)
+            ))
+            .map_err(failed)?;
+        return Ok(parse_select(&raw));
+    }
+    let mailbox = session.select(remote_name).map_err(failed)?;
+    Ok(Selected {
+        exists: mailbox.exists,
+        uid_validity: mailbox.uid_validity,
+        uid_next: mailbox.uid_next,
+        highest_modseq: None,
+    })
+}
+
+/// Reads the untagged answers of a `SELECT`: `* 172 EXISTS`, `* OK [UIDVALIDITY 3857529045]`,
+/// `[UIDNEXT 4392]`, `[HIGHESTMODSEQ 715194045007]` (or `[NOMODSEQ]`).
+fn parse_select(raw: &[u8]) -> Selected {
+    let mut out = Selected::default();
+    for line in String::from_utf8_lossy(raw).lines() {
+        let Some(rest) = line.trim().strip_prefix("* ") else {
+            continue;
+        };
+        if let Some((n, word)) = rest.split_once(' ') {
+            if word.trim().eq_ignore_ascii_case("EXISTS") {
+                out.exists = n.parse().unwrap_or(out.exists);
+                continue;
+            }
+        }
+        let code = rest
+            .split_once('[')
+            .filter(|(status, _)| status.trim().eq_ignore_ascii_case("OK"))
+            .and_then(|(_, after)| after.split_once(']'))
+            .map(|(code, _)| code.trim());
+        let Some(code) = code else { continue };
+        let (name, value) = code.split_once(' ').unwrap_or((code, ""));
+        let value = value.trim();
+        match name.to_ascii_uppercase().as_str() {
+            "UIDVALIDITY" => out.uid_validity = value.parse().ok(),
+            "UIDNEXT" => out.uid_next = value.parse().ok(),
+            "HIGHESTMODSEQ" => out.highest_modseq = value.parse().ok().filter(|v| *v > 0),
+            "NOMODSEQ" => out.highest_modseq = None,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether the last full listing of a folder's flags (`at`, Unix seconds) is more than
+/// `max_age_secs` ago, never happened, or lies in the future (the clock was set back).
+fn flags_listed_before(at: Option<i64>, max_age_secs: i64) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    at.is_none_or(|at| at > now || now - at >= max_age_secs)
+}
+
+/// Whether mails may have been removed from the folder since the last round: `EXISTS` then,
+/// plus the mails that arrived since (those with a UID from the `UIDNEXT` of then, which the
+/// window lists), should be `EXISTS` now. Says yes whenever that cannot be worked out.
+fn mails_were_removed(prev: &FolderFlagSync, mailbox: &Selected, window: &Window<'_>) -> bool {
+    let (Some(prev_exists), Some(prev_next), Some(next)) =
+        (prev.exists, prev.uid_next, mailbox.uid_next)
+    else {
+        return true;
+    };
+    let arrived = if next == prev_next {
+        0
+    } else if next > prev_next && window.min_uid <= prev_next {
+        window.uids.iter().filter(|uid| **uid >= prev_next).count() as u64
+    } else {
+        // More new mail than the window holds (or UIDNEXT went backwards).
+        return true;
+    };
+    u64::from(prev_exists) + arrived != u64::from(mailbox.exists)
+}
+
+/// IMAP sequence sets naming exactly `uids` (ascending, no duplicates): runs become `a:b`,
+/// and each set stays within [`MAX_SET_UIDS`] UIDs and about [`MAX_SET_LEN`] characters.
+fn uid_sets(uids: &[u32]) -> Vec<String> {
+    let mut sets = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < uids.len() {
+        let mut j = i;
+        while j + 1 < uids.len() && uids[j + 1] == uids[j] + 1 && count + (j + 1 - i) < MAX_SET_UIDS
+        {
+            j += 1;
+        }
+        let part = if j > i {
+            format!("{}:{}", uids[i], uids[j])
+        } else {
+            uids[i].to_string()
+        };
+        if !current.is_empty() {
+            current.push(',');
+        }
+        current.push_str(&part);
+        count += j + 1 - i;
+        i = j + 1;
+        if count >= MAX_SET_UIDS || current.len() >= MAX_SET_LEN {
+            sets.push(std::mem::take(&mut current));
+            count = 0;
+        }
+    }
+    if !current.is_empty() {
+        sets.push(current);
+    }
+    sets
+}
+
 /// What `STATUS` says about a folder, as a key that changes when mail arrives, leaves or is
-/// read elsewhere; `None` if the server gave no usable answer.
+/// read elsewhere (with `condstore`: when anything about a mail changes); `None` if the
+/// server gave no usable answer.
 ///
 /// The `imap` crate does not return the answer of `STATUS`: it parses `* STATUS …` as an
 /// unsolicited response and hands back an empty `Mailbox`, so the values are taken from the
@@ -1166,10 +1575,16 @@ fn move_selected_uid<T: Read + Write>(
 fn folder_status_key<T: Read + Write>(
     session: &mut imap::Session<T>,
     remote_name: &str,
+    condstore: bool,
 ) -> Option<String> {
     // Whatever queued up before (EXISTS/RECENT of earlier commands) is not this answer.
     while session.unsolicited_responses.try_recv().is_ok() {}
-    if let Err(err) = session.status(remote_name, "(MESSAGES UIDNEXT UNSEEN)") {
+    let items = if condstore {
+        "(MESSAGES UIDNEXT UNSEEN HIGHESTMODSEQ)"
+    } else {
+        "(MESSAGES UIDNEXT UNSEEN)"
+    };
+    if let Err(err) = session.status(remote_name, items) {
         debug!(folder = %remote_name, error = %err, "IMAP STATUS failed");
         return None;
     }
@@ -1182,19 +1597,24 @@ fn folder_status_key<T: Read + Write>(
     key
 }
 
-/// `messages:uidnext:unseen` from the attributes of a `STATUS` answer; `None` unless it at
-/// least counts the messages.
+/// `messages:uidnext:unseen` from the attributes of a `STATUS` answer, with `:highestmodseq`
+/// if the server gave one; `None` unless it at least counts the messages.
 fn status_key_from(attributes: &[StatusAttribute]) -> Option<String> {
-    let (mut messages, mut uid_next, mut unseen) = (None, 0, 0);
+    let (mut messages, mut uid_next, mut unseen, mut modseq) = (None, 0, 0, None);
     for attr in attributes {
         match attr {
             StatusAttribute::Messages(n) => messages = Some(*n),
             StatusAttribute::UidNext(n) => uid_next = *n,
             StatusAttribute::Unseen(n) => unseen = *n,
+            StatusAttribute::HighestModSeq(n) => modseq = Some(*n),
             _ => {}
         }
     }
-    Some(format!("{}:{uid_next}:{unseen}", messages?))
+    let key = format!("{}:{uid_next}:{unseen}", messages?);
+    Some(match modseq {
+        Some(m) => format!("{key}:{m}"),
+        None => key,
+    })
 }
 
 /// IMAP quoted string (RFC 3501): backslash and double quote escaped, line breaks dropped.
@@ -2003,15 +2423,18 @@ mod tests {
             .unwrap();
         assert_eq!((mb.exists, mb.uid_next), (0, None));
         assert_eq!(
-            folder_status_key(&mut session, "Rechnungen 2026").as_deref(),
+            folder_status_key(&mut session, "Rechnungen 2026", false).as_deref(),
             Some("10:11:2")
         );
         assert_eq!(
-            folder_status_key(&mut session, "Rechnungen 2026").as_deref(),
+            folder_status_key(&mut session, "Rechnungen 2026", false).as_deref(),
             Some("11:12:3"),
             "new mail changes the key"
         );
-        assert_eq!(folder_status_key(&mut session, "Rechnungen 2026"), None);
+        assert_eq!(
+            folder_status_key(&mut session, "Rechnungen 2026", false),
+            None
+        );
         drop(session);
         let seen = server.join().unwrap();
         assert_eq!(
@@ -2139,6 +2562,476 @@ mod tests {
         );
     }
 
+    /// A backend and a cache with the account `a`, its `INBOX` (UIDVALIDITY 7) and one read,
+    /// unflagged cached mail per entry of `uids`.
+    fn cached_inbox(uids: &[u32]) -> (ImapBackend, MailStore, Folder) {
+        let cfg = AccountConfig::new_imap(
+            "a",
+            "Me",
+            "me@example.org",
+            "imap.example.org",
+            993,
+            "smtp.example.org",
+            465,
+        );
+        let store = MailStore::open_in_memory().unwrap();
+        store.upsert_account(&cfg.to_account()).unwrap();
+        let folder = Folder {
+            id: folder_id_for("a", "INBOX"),
+            account_id: "a".into(),
+            name: "INBOX".into(),
+            remote_name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            unread_count: 0,
+        };
+        store.upsert_folder(&folder).unwrap();
+        store.set_folder_uid_validity(&folder.id, 7).unwrap();
+        for uid in uids {
+            cache_mail(&store, &folder, &uid.to_string());
+        }
+        (
+            ImapBackend {
+                cfg,
+                password: String::new(),
+            },
+            store,
+            folder,
+        )
+    }
+
+    fn cache_mail(store: &MailStore, folder: &Folder, remote_uid: &str) {
+        store
+            .upsert_message(&Message {
+                id: format!("a:{}:{remote_uid}", folder.id),
+                account_id: "a".into(),
+                account_protocol: ProtocolKind::Imap,
+                folder_id: folder.id.clone(),
+                folder_role: folder.role,
+                remote_uid: remote_uid.into(),
+                sender_name: "Anna".into(),
+                sender_email: "anna@example.com".into(),
+                recipients: vec!["me@example.org".into()],
+                subject: format!("Mail {remote_uid}"),
+                snippet: String::new(),
+                body_text: "text".into(),
+                body_html: None,
+                received_at: chrono::Utc::now(),
+                unread: false,
+                flagged: false,
+                attachments: Vec::new(),
+                invite: None,
+                reply_to: Vec::new(),
+                crypto: None,
+                list_unsubscribe: None,
+                raw_headers: None,
+            })
+            .unwrap();
+    }
+
+    /// `uid → (unread, flagged)` of what the cache holds for the folder.
+    fn cached_flags(store: &MailStore, folder: &Folder) -> Vec<(String, bool, bool)> {
+        let mut out: Vec<(String, bool, bool)> = store
+            .existing_remote_uids("a", &folder.id)
+            .unwrap()
+            .into_iter()
+            .map(|(uid, (_, unread, flagged, _))| (uid, unread, flagged))
+            .collect();
+        out.sort_by_key(|(uid, ..)| uid.parse::<u32>().unwrap_or(u32::MAX));
+        out
+    }
+
+    /// One sync of `folder` (window: the newest 3 mails) against a server that gives
+    /// `answers`; returns the commands it got.
+    fn sync_against(
+        backend: &ImapBackend,
+        store: &MailStore,
+        folder: &Folder,
+        mode: FlagSyncMode,
+        answers: Vec<&'static str>,
+    ) -> (SyncSummary, Vec<String>) {
+        let (mut session, server) = scripted_session(answers);
+        let dir = std::env::temp_dir().join(format!("vexel-imap-{}", Uuid::new_v4()));
+        let summary = backend
+            .sync_folder_with_session(&mut session, store, &dir, folder, 3, mode)
+            .unwrap();
+        drop(session);
+        let _ = fs::remove_dir_all(dir);
+        (summary, server.join().unwrap())
+    }
+
+    const CONDSTORE: FlagSyncMode = FlagSyncMode {
+        condstore: true,
+        flags_due: false,
+    };
+    const PLAIN: FlagSyncMode = FlagSyncMode {
+        condstore: false,
+        flags_due: false,
+    };
+    const WINDOW_8_TO_10: &str = "* 7 FETCH (UID 8 FLAGS (\\Seen))\r\n* 8 FETCH (UID 9 FLAGS (\\Seen))\r\n* 9 FETCH (UID 10 FLAGS (\\Seen))\r\n";
+
+    #[test]
+    fn with_condstore_older_mails_follow_flag_changes_and_removals() {
+        // Cached: UIDs 1–10. On the server 3 is gone, 2 is flagged \Deleted, 5 was marked
+        // unread and 6 flagged on another device: all below the window of the newest three.
+        let (backend, store, folder) = cached_inbox(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        cache_mail(&store, &folder, "LOCAL-1");
+        let (summary, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            CONDSTORE,
+            vec![
+                "* 9 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n* OK [HIGHESTMODSEQ 100] ok\r\n",
+                WINDOW_8_TO_10,
+                // No stored mod-sequence yet: every cached UID below the window is listed.
+                "* 1 FETCH (UID 1 FLAGS (\\Seen) MODSEQ (12))\r\n* 2 FETCH (UID 2 FLAGS (\\Seen \\Deleted) MODSEQ (90))\r\n* 3 FETCH (UID 4 FLAGS (\\Seen))\r\n* 4 FETCH (UID 5 FLAGS ())\r\n* 5 FETCH (UID 6 FLAGS (\\Seen \\Flagged))\r\n* 6 FETCH (UID 7 FLAGS (\\Seen))\r\n",
+            ],
+        );
+        assert_eq!(
+            seen,
+            [
+                "SELECT \"INBOX\" (CONDSTORE)",
+                "FETCH 7:9 (UID FLAGS)",
+                "UID FETCH 1:7 (FLAGS)"
+            ]
+        );
+        assert_eq!(summary.updated, 4);
+        let flags = cached_flags(&store, &folder);
+        let uids: Vec<&str> = flags.iter().map(|(u, ..)| u.as_str()).collect();
+        assert_eq!(uids, ["1", "4", "5", "6", "7", "8", "9", "10", "LOCAL-1"]);
+        assert_eq!(flags[2], ("5".into(), true, false));
+        assert_eq!(flags[3], ("6".into(), false, true));
+        assert_eq!(
+            store.folder_flag_sync(&folder.id).unwrap().highest_modseq,
+            Some(100)
+        );
+
+        // Nothing moved: the window, and not one command more.
+        let unchanged = "* 9 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n* OK [HIGHESTMODSEQ 100] ok\r\n";
+        let (summary, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            CONDSTORE,
+            vec![unchanged, WINDOW_8_TO_10],
+        );
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(summary, SyncSummary::default());
+
+        // A flag changed somewhere: only what changed since mod-sequence 100 is asked for.
+        // The answer may name mails that are not cached (UID 3 is long gone here).
+        let (_, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            CONDSTORE,
+            vec![
+                "* 9 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n* OK [HIGHESTMODSEQ 105] ok\r\n",
+                WINDOW_8_TO_10,
+                "* 4 FETCH (UID 5 FLAGS (\\Seen) MODSEQ (103))\r\n* 2 FETCH (UID 3 FLAGS (\\Seen) MODSEQ (104))\r\n",
+            ],
+        );
+        assert_eq!(seen[2], "UID FETCH 1:7 (FLAGS) (CHANGEDSINCE 100)");
+        assert_eq!(seen.len(), 3);
+        assert_eq!(cached_flags(&store, &folder)[2], ("5".into(), false, false));
+
+        // One mail less and no new one: CHANGEDSINCE does not report expunges, so the cached
+        // UIDs are checked. UID 4 is gone.
+        let (summary, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            CONDSTORE,
+            vec![
+                "* 8 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n* OK [HIGHESTMODSEQ 106] ok\r\n",
+                "* 6 FETCH (UID 8 FLAGS (\\Seen))\r\n* 7 FETCH (UID 9 FLAGS (\\Seen))\r\n* 8 FETCH (UID 10 FLAGS (\\Seen))\r\n",
+                "",
+                "* SEARCH 1 5 6 7\r\n",
+            ],
+        );
+        assert_eq!(
+            seen,
+            [
+                "SELECT \"INBOX\" (CONDSTORE)",
+                "FETCH 6:8 (UID FLAGS)",
+                "UID FETCH 1:7 (FLAGS) (CHANGEDSINCE 105)",
+                "UID SEARCH UID 1,4:7 NOT DELETED"
+            ]
+        );
+        assert_eq!(summary.updated, 1);
+        let uids: Vec<String> = cached_flags(&store, &folder)
+            .into_iter()
+            .map(|(u, ..)| u)
+            .collect();
+        assert_eq!(uids, ["1", "5", "6", "7", "8", "9", "10", "LOCAL-1"]);
+
+        // A new mail (UID 11) pushes UID 8 out of the window. One more mail, one new UID:
+        // nothing was removed, so nothing is searched. The new mail is downloaded.
+        let (summary, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            CONDSTORE,
+            vec![
+                "* 9 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 12] ok\r\n* OK [HIGHESTMODSEQ 107] ok\r\n",
+                "* 7 FETCH (UID 9 FLAGS (\\Seen))\r\n* 8 FETCH (UID 10 FLAGS (\\Seen))\r\n* 9 FETCH (UID 11 FLAGS ())\r\n",
+                "* 6 FETCH (UID 8 FLAGS (\\Seen \\Flagged) MODSEQ (107))\r\n",
+                "* 9 FETCH (UID 11 FLAGS () BODY[] {63}\r\nFrom: anna@example.com\r\nSubject: Neu\r\nMessage-ID: <n@x>\r\n\r\nhi\r\n)\r\n",
+            ],
+        );
+        assert_eq!(
+            seen,
+            [
+                "SELECT \"INBOX\" (CONDSTORE)",
+                "FETCH 7:9 (UID FLAGS)",
+                "UID FETCH 1:8 (FLAGS) (CHANGEDSINCE 106)",
+                "UID FETCH 11 (UID FLAGS BODY.PEEK[])"
+            ]
+        );
+        assert_eq!((summary.fetched, summary.updated), (1, 1));
+        let flags = cached_flags(&store, &folder);
+        assert!(flags.contains(&("8".into(), false, true)));
+        assert!(flags.contains(&("11".into(), true, false)));
+        assert_eq!(
+            store.folder_flag_sync(&folder.id).unwrap(),
+            FolderFlagSync {
+                highest_modseq: Some(107),
+                exists: Some(9),
+                uid_next: Some(12),
+                flags_synced_at: store.folder_flag_sync(&folder.id).unwrap().flags_synced_at,
+            }
+        );
+    }
+
+    #[test]
+    fn without_condstore_the_cached_uids_are_listed_now_and_then() {
+        let (backend, store, folder) = cached_inbox(&[1, 2, 4, 5, 8, 9, 10]);
+        let select = "* 9 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n";
+        // First round: exactly the cached UIDs below the window are listed. 2 is gone, 4 is
+        // unread now.
+        let (summary, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            PLAIN,
+            vec![
+                select,
+                WINDOW_8_TO_10,
+                "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n* 3 FETCH (UID 4 FLAGS ())\r\n* 4 FETCH (UID 5 FLAGS (\\Seen))\r\n",
+            ],
+        );
+        assert_eq!(
+            seen,
+            [
+                "SELECT \"INBOX\"",
+                "FETCH 7:9 (UID FLAGS)",
+                "UID FETCH 1:2,4:5 (FLAGS)"
+            ]
+        );
+        assert_eq!(summary.updated, 2);
+        let flags = cached_flags(&store, &folder);
+        assert_eq!(flags.len(), 6);
+        assert_eq!(flags[1], ("4".into(), true, false));
+        let listed_at = store.folder_flag_sync(&folder.id).unwrap().flags_synced_at;
+        assert!(listed_at.is_some());
+
+        // The next IDLE wake-up a moment later: no listing again.
+        let (_, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            PLAIN,
+            vec![select, WINDOW_8_TO_10],
+        );
+        assert_eq!(seen.len(), 2, "{seen:?}");
+
+        // Between listings a removal still shows in EXISTS: the cached UIDs are checked.
+        let (_, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            PLAIN,
+            vec![
+                "* 8 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n",
+                "* 6 FETCH (UID 8 FLAGS (\\Seen))\r\n* 7 FETCH (UID 9 FLAGS (\\Seen))\r\n* 8 FETCH (UID 10 FLAGS (\\Seen))\r\n",
+                "* SEARCH 1 4\r\n",
+            ],
+        );
+        assert_eq!(seen[2], "UID SEARCH UID 1,4:5 NOT DELETED");
+        assert_eq!(cached_flags(&store, &folder).len(), 5, "UID 5 is gone");
+        assert_eq!(
+            store.folder_flag_sync(&folder.id).unwrap().flags_synced_at,
+            listed_at,
+            "a search is not a flag listing"
+        );
+
+        // Ten minutes later, or when the folder is known to have changed, flags are listed
+        // again.
+        let select = "* 8 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n";
+        let window = "* 6 FETCH (UID 8 FLAGS (\\Seen))\r\n* 7 FETCH (UID 9 FLAGS (\\Seen))\r\n* 8 FETCH (UID 10 FLAGS (\\Seen))\r\n";
+        let listing =
+            "* 1 FETCH (UID 1 FLAGS (\\Seen \\Flagged))\r\n* 2 FETCH (UID 4 FLAGS ())\r\n";
+        let due = FlagSyncMode {
+            condstore: false,
+            flags_due: true,
+        };
+        let (_, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            due,
+            vec![select, window, listing],
+        );
+        assert_eq!(seen[2], "UID FETCH 1,4 (FLAGS)");
+        assert_eq!(cached_flags(&store, &folder)[0], ("1".into(), false, true));
+
+        let mut state = store.folder_flag_sync(&folder.id).unwrap();
+        state.flags_synced_at = Some(chrono::Utc::now().timestamp() - FULL_FLAG_SYNC_SECS - 1);
+        store.set_folder_flag_sync(&folder.id, &state).unwrap();
+        let (_, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            PLAIN,
+            vec![
+                select,
+                window,
+                "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n* 2 FETCH (UID 4 FLAGS ())\r\n",
+            ],
+        );
+        assert_eq!(seen[2], "UID FETCH 1,4 (FLAGS)");
+        assert_eq!(cached_flags(&store, &folder)[0], ("1".into(), false, false));
+    }
+
+    #[test]
+    fn a_new_uidvalidity_forgets_the_old_mod_sequence() {
+        let (backend, store, folder) = cached_inbox(&[1, 2, 3, 4, 5]);
+        cache_mail(&store, &folder, "LOCAL-1");
+        store
+            .set_folder_flag_sync(
+                &folder.id,
+                &FolderFlagSync {
+                    highest_modseq: Some(900),
+                    exists: Some(5),
+                    uid_next: Some(6),
+                    flags_synced_at: Some(1),
+                },
+            )
+            .unwrap();
+        // The folder was recreated: UIDs start over, and so do mod-sequences. Its one mail
+        // is flagged \Deleted, so there is nothing to download here.
+        let (_, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            CONDSTORE,
+            vec![
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY 8] ok\r\n* OK [UIDNEXT 2] ok\r\n* OK [HIGHESTMODSEQ 5] ok\r\n",
+                "* 1 FETCH (UID 1 FLAGS (\\Deleted))\r\n",
+            ],
+        );
+        assert_eq!(
+            seen,
+            ["SELECT \"INBOX\" (CONDSTORE)", "FETCH 1:1 (UID FLAGS)"]
+        );
+        let left: Vec<String> = cached_flags(&store, &folder)
+            .into_iter()
+            .map(|(u, ..)| u)
+            .collect();
+        assert_eq!(
+            left,
+            ["LOCAL-1"],
+            "only the mail that is kept locally stays"
+        );
+        assert_eq!(store.folder_uid_validity(&folder.id).unwrap(), Some(8));
+        let state = store.folder_flag_sync(&folder.id).unwrap();
+        assert_eq!(
+            (state.highest_modseq, state.exists, state.uid_next),
+            (Some(5), Some(1), Some(2))
+        );
+    }
+
+    #[test]
+    fn select_answers_uid_sets_and_removal_arithmetic() {
+        assert_eq!(
+            parse_select(
+                b"* 172 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 12] first unseen\r\n* OK [UIDVALIDITY 3857529045] UIDs valid\r\n* OK [UIDNEXT 4392] Predicted next UID\r\n* FLAGS (\\Answered \\Seen)\r\n* OK [PERMANENTFLAGS (\\Deleted \\Seen \\*)] Limited\r\n* OK [HIGHESTMODSEQ 715194045007] Highest\r\n"
+            ),
+            Selected {
+                exists: 172,
+                uid_validity: Some(3857529045),
+                uid_next: Some(4392),
+                highest_modseq: Some(715194045007),
+            }
+        );
+        let no_modseq =
+            parse_select(b"* 3 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [NOMODSEQ] Sorry\r\n");
+        assert_eq!((no_modseq.exists, no_modseq.highest_modseq), (3, None));
+
+        assert_eq!(uid_sets(&[]), Vec::<String>::new());
+        assert_eq!(uid_sets(&[1, 2, 3, 7, 9, 10]), ["1:3,7,9:10"]);
+        let many: Vec<u32> = (1..=1200).collect();
+        assert_eq!(uid_sets(&many), ["1:500", "501:1000", "1001:1200"]);
+        let sparse: Vec<u32> = (1..=1200).map(|n| n * 2).collect();
+        let sets = uid_sets(&sparse);
+        assert!(sets.iter().all(|s| s.len() <= MAX_SET_LEN + 12), "{sets:?}");
+        let listed: Vec<u32> = sets
+            .iter()
+            .flat_map(|s| s.split(','))
+            .map(|u| u.parse().unwrap())
+            .collect();
+        assert_eq!(listed, sparse);
+
+        let prev = FolderFlagSync {
+            highest_modseq: None,
+            exists: Some(100),
+            uid_next: Some(500),
+            flags_synced_at: None,
+        };
+        let now = |exists, uid_next| Selected {
+            exists,
+            uid_validity: Some(1),
+            uid_next: Some(uid_next),
+            highest_modseq: None,
+        };
+        let window = |uids: &'static [u32]| Window {
+            min_uid: uids[0],
+            uids,
+        };
+        assert!(!mails_were_removed(
+            &prev,
+            &now(100, 500),
+            &window(&[490, 495, 499])
+        ));
+        assert!(mails_were_removed(
+            &prev,
+            &now(99, 500),
+            &window(&[490, 495, 499])
+        ));
+        // Two arrived: 102 mails means none left, 101 means one did.
+        assert!(!mails_were_removed(
+            &prev,
+            &now(102, 502),
+            &window(&[499, 500, 501])
+        ));
+        assert!(mails_were_removed(
+            &prev,
+            &now(101, 502),
+            &window(&[499, 500, 501])
+        ));
+        // More new mail than the window shows, or no earlier round: not known, so check.
+        assert!(mails_were_removed(
+            &prev,
+            &now(110, 510),
+            &window(&[507, 508, 509])
+        ));
+        assert!(mails_were_removed(
+            &FolderFlagSync::default(),
+            &now(100, 500),
+            &window(&[499])
+        ));
+    }
+
     #[test]
     fn status_answers_become_a_change_key() {
         let attrs = [
@@ -2155,6 +3048,14 @@ mod tests {
             StatusAttribute::Unseen(1),
         ];
         assert_eq!(status_key_from(&read).as_deref(), Some("10:11:1"));
+        // With CONDSTORE the mod-sequence is part of it: a flag set elsewhere changes the key.
+        let flagged = [
+            StatusAttribute::Messages(10),
+            StatusAttribute::UidNext(11),
+            StatusAttribute::Unseen(1),
+            StatusAttribute::HighestModSeq(77),
+        ];
+        assert_eq!(status_key_from(&flagged).as_deref(), Some("10:11:1:77"));
         // An answer without a message count says nothing: the folder is synced.
         assert_eq!(status_key_from(&[StatusAttribute::UidNext(11)]), None);
         assert_eq!(status_key_from(&[]), None);

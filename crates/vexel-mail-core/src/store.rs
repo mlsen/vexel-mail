@@ -64,6 +64,19 @@ pub struct MailStore {
     pub(crate) conn: Connection,
 }
 
+/// What an IMAP folder looked like when the flags of its cached mails were last compared
+/// with the server (see `ImapBackend`'s folder sync). It belongs to one UIDVALIDITY.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderFlagSync {
+    /// `HIGHESTMODSEQ` then (CONDSTORE): changes since are asked for with `CHANGEDSINCE`.
+    pub highest_modseq: Option<u64>,
+    /// `EXISTS` and `UIDNEXT` then: together they tell whether mails were removed since.
+    pub exists: Option<u32>,
+    pub uid_next: Option<u32>,
+    /// When the flags of all cached mails were last listed (Unix seconds).
+    pub flags_synced_at: Option<i64>,
+}
+
 impl MailStore {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -227,6 +240,18 @@ impl MailStore {
         let _ = self
             .conn
             .execute("ALTER TABLE folders ADD COLUMN status_key TEXT", []);
+        // Where the flags of a folder's older mails were last brought up to date (IMAP):
+        // HIGHESTMODSEQ for CONDSTORE, EXISTS/UIDNEXT to notice expunges, and the time.
+        for column in [
+            "flag_modseq INTEGER",
+            "flag_exists INTEGER",
+            "flag_uid_next INTEGER",
+            "flags_synced_at INTEGER",
+        ] {
+            let _ = self
+                .conn
+                .execute(&format!("ALTER TABLE folders ADD COLUMN {column}"), []);
+        }
         let _ = self
             .conn
             .execute("ALTER TABLE messages ADD COLUMN reply_to_json TEXT", []);
@@ -633,6 +658,42 @@ impl MailStore {
         self.conn.execute(
             "UPDATE folders SET status_key = ?1 WHERE id = ?2",
             params![key, folder_id],
+        )?;
+        Ok(())
+    }
+
+    /// The state of the last flag reconciliation of a folder (all unknown before the first).
+    pub fn folder_flag_sync(&self, folder_id: &str) -> Result<FolderFlagSync> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT flag_modseq, flag_exists, flag_uid_next, flags_synced_at
+                 FROM folders WHERE id = ?1",
+                params![folder_id],
+                |r| {
+                    Ok(FolderFlagSync {
+                        highest_modseq: r.get::<_, Option<i64>>(0)?.map(|v| v as u64),
+                        exists: r.get::<_, Option<i64>>(1)?.map(|v| v as u32),
+                        uid_next: r.get::<_, Option<i64>>(2)?.map(|v| v as u32),
+                        flags_synced_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_folder_flag_sync(&self, folder_id: &str, state: &FolderFlagSync) -> Result<()> {
+        self.conn.execute(
+            "UPDATE folders SET flag_modseq = ?1, flag_exists = ?2, flag_uid_next = ?3,
+                flags_synced_at = ?4 WHERE id = ?5",
+            params![
+                state.highest_modseq.map(|v| v as i64),
+                state.exists.map(i64::from),
+                state.uid_next.map(i64::from),
+                state.flags_synced_at,
+                folder_id
+            ],
         )?;
         Ok(())
     }
