@@ -12,13 +12,31 @@ use super::{
 
 /// Lightweight multi-line editor for the Compose message body with full selection,
 /// word navigation (`Ctrl+Arrows`), word deletion (`Ctrl+BackSpace/Delete`), clipboard
-/// (`Ctrl+A/C/X/V`), click-to-caret, and Markdown rich formatting (`Ctrl+B/I/E`, lists, quotes).
+/// (`Ctrl+A/C/X/V`), undo (`Ctrl+Z`, `Ctrl+Shift+Z`/`Ctrl+Y`), click-to-caret, and Markdown
+/// rich formatting (`Ctrl+B/I/E`, lists, quotes).
 pub struct MultiLineBody {
     pub lines: Vec<String>,
     pub row: usize,
     pub col: usize,
     pub anchor: Option<(usize, usize)>,
+    /// Text and caret before each edit made with keys or the format buttons, oldest first.
+    undo: Vec<BodySnapshot>,
+    redo: Vec<BodySnapshot>,
+    /// Where the caret was left by typing inside a word: a character typed right there
+    /// joins that undo step.
+    typing_at: Option<(usize, usize)>,
+    /// An edit is being recorded (format shortcuts run inside `handle_key`).
+    recording: bool,
 }
+
+struct BodySnapshot {
+    lines: Vec<String>,
+    row: usize,
+    col: usize,
+}
+
+/// Memory the undo history of one mail may take.
+const UNDO_BYTES: usize = 8 * 1024 * 1024;
 
 impl MultiLineBody {
     pub fn new() -> Self {
@@ -27,6 +45,10 @@ impl MultiLineBody {
             row: 0,
             col: 0,
             anchor: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            typing_at: None,
+            recording: false,
         }
     }
 
@@ -36,6 +58,71 @@ impl MultiLineBody {
         self.row = 0;
         self.col = 0;
         self.anchor = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.typing_at = None;
+    }
+
+    fn snapshot(&self) -> BodySnapshot {
+        BodySnapshot {
+            lines: self.lines.clone(),
+            row: self.row,
+            col: self.col,
+        }
+    }
+
+    fn restore(&mut self, snap: BodySnapshot) {
+        self.lines = snap.lines;
+        (self.row, self.col) = self.clamp_pos((snap.row, snap.col));
+        self.anchor = None;
+        self.typing_at = None;
+    }
+
+    /// Runs an edit and, if it changed the text, makes it one undo step. Characters typed
+    /// one after the other (`typing`) share a step until a word ends.
+    fn record<R>(&mut self, typing: bool, edit: impl FnOnce(&mut Self) -> R) -> R {
+        if self.recording {
+            return edit(self);
+        }
+        self.recording = true;
+        let before = self.snapshot();
+        let out = edit(self);
+        self.recording = false;
+        if self.lines == before.lines {
+            return out;
+        }
+        if !(typing && self.typing_at == Some((before.row, before.col))) {
+            let size: usize = before.lines.iter().map(|l| l.len() + 24).sum();
+            let keep = (UNDO_BYTES / size.max(1)).clamp(8, 200);
+            if self.undo.len() >= keep {
+                let drop = self.undo.len() + 1 - keep;
+                self.undo.drain(..drop);
+            }
+            self.undo.push(before);
+        }
+        self.redo.clear();
+        self.typing_at = typing.then_some((self.row, self.col));
+        out
+    }
+
+    /// Takes back the last edit; `false` when there is none.
+    pub fn undo(&mut self) -> bool {
+        let Some(snap) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.snapshot());
+        self.restore(snap);
+        true
+    }
+
+    /// Brings back the edit taken back last.
+    pub fn redo(&mut self) -> bool {
+        let Some(snap) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.snapshot());
+        self.restore(snap);
+        true
     }
 
     pub fn is_empty(&self) -> bool {
@@ -118,32 +205,38 @@ impl MultiLineBody {
         }
     }
 
+    /// Inserts at the caret, replacing the selection. Not an undo step of its own: this
+    /// is also how a new mail is prefilled (quote, signature).
     pub fn insert_str(&mut self, s: &str) {
         self.delete_selection();
+        // The rest of the line is set aside once instead of being moved for every
+        // character (pasting a long text into the middle of a line was quadratic).
+        let tail = self.lines[self.row].split_off(self.col);
         for ch in s.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            if ch == '\n' {
-                let tail = self.lines[self.row].split_off(self.col);
-                self.row += 1;
-                self.lines.insert(self.row, tail);
-                self.col = 0;
-            } else if !ch.is_control() {
-                self.lines[self.row].insert(self.col, ch);
-                self.col += ch.len_utf8();
+            match ch {
+                '\r' => {}
+                '\n' => {
+                    self.row += 1;
+                    self.lines.insert(self.row, String::new());
+                }
+                // Pasted code and tables keep their indentation.
+                '\t' => self.lines[self.row].push_str("    "),
+                _ if ch.is_control() => {}
+                _ => self.lines[self.row].push(ch),
             }
         }
+        self.col = self.lines[self.row].len();
+        self.lines[self.row].push_str(&tail);
     }
 
     pub fn apply_format(&mut self, fmt: ComposeFormat) {
-        match fmt {
-            ComposeFormat::Bold => self.wrap_selection("**", "**"),
-            ComposeFormat::Italic => self.wrap_selection("*", "*"),
-            ComposeFormat::Code => self.wrap_selection("`", "`"),
-            ComposeFormat::List => self.toggle_line_prefix("- "),
-            ComposeFormat::Quote => self.toggle_line_prefix("> "),
-        }
+        self.record(false, |b| match fmt {
+            ComposeFormat::Bold => b.wrap_selection("**", "**"),
+            ComposeFormat::Italic => b.wrap_selection("*", "*"),
+            ComposeFormat::Code => b.wrap_selection("`", "`"),
+            ComposeFormat::List => b.toggle_line_prefix("- "),
+            ComposeFormat::Quote => b.toggle_line_prefix("> "),
+        })
     }
 
     fn wrap_selection(&mut self, open: &str, close: &str) {
@@ -322,6 +415,48 @@ impl MultiLineBody {
     }
 
     pub fn handle_key(
+        &mut self,
+        key: vexel_ui::InputKey,
+        utf8: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> bool {
+        use vexel_ui::InputKey;
+        if ctrl && !alt {
+            if let InputKey::Char(ch) = key {
+                match ch.to_ascii_lowercase() {
+                    'z' if !shift => return self.undo(),
+                    'z' | 'y' => return self.redo(),
+                    _ => {}
+                }
+            }
+        }
+        if matches!(
+            key,
+            InputKey::Left | InputKey::Right | InputKey::Home | InputKey::End
+        ) {
+            self.typing_at = None;
+            return self.apply_key(key, utf8, ctrl, shift, alt);
+        }
+        // A typed character that ends a word (space, punctuation) closes the undo step.
+        let typed = match (utf8, key) {
+            _ if ctrl || alt => None,
+            (Some(txt), _) => txt.chars().next_back(),
+            (None, InputKey::Char(ch)) => Some(ch),
+            _ => None,
+        }
+        .filter(|ch| !ch.is_control());
+        let changed = self.record(typed.is_some(), |b| {
+            b.apply_key(key, utf8, ctrl, shift, alt)
+        });
+        if typed.is_some_and(|ch| !is_word_char(ch)) {
+            self.typing_at = None;
+        }
+        changed
+    }
+
+    fn apply_key(
         &mut self,
         key: vexel_ui::InputKey,
         utf8: Option<&str>,
@@ -1485,7 +1620,9 @@ impl MailRenderer {
                     ..TextStyle::default()
                 };
                 let room = mx0 + mw - 12.0 * s - fbx;
-                let hint = ["Ctrl+B/I/E · Markdown", "Markdown"]
+                // "Strg" / "Ctrl" as the language names the key.
+                let keys = format!("{}+B/I/E · Markdown", t("mail.settings.keys.ctrl"));
+                let hint = [keys.as_str(), "Markdown"]
                     .into_iter()
                     .find(|h| text.measure_width(h, hint_style) <= room);
                 if let Some(hint) = hint {
@@ -1539,34 +1676,55 @@ impl MailRenderer {
                 fy += 30.0 * s;
             }
 
-            // Attached files chips row
+            // Attached files: chips in up to three rows. What does not fit is counted in a
+            // "+n" at the end (only the first row was drawn before, the rest was invisible).
             if !compose.attachments.is_empty() {
-                let mut cx = mx0 + 12.0 * s;
+                const MAX_ROWS: usize = 3;
+                let (left, right) = (mx0 + 12.0 * s, mx0 + mw - 12.0 * s);
                 let ch = 20.0 * s;
-                for (idx, path) in compose.attachments.iter().enumerate() {
+                let chip_style = TextStyle {
+                    font_family: ui_font,
+                    size: 10.4 * s,
+                    ..TextStyle::default()
+                };
+                // (label, x, row, width)
+                let mut chips: Vec<(String, f32, usize, f32)> = Vec::new();
+                let (mut cx, mut row) = (left, 0usize);
+                for path in &compose.attachments {
                     let fname = std::path::Path::new(path)
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or(path);
-                    let lbl = format!("📎 {fname}  ✕");
-                    let cw = (text.measure_width(
-                        &lbl,
-                        TextStyle {
-                            font_family: ui_font,
-                            size: 10.4 * s,
-                            ..TextStyle::default()
-                        },
-                    ) + 14.0 * s)
-                        .min(mw - 24.0 * s);
-                    if cx + cw > mx0 + mw - 12.0 * s {
+                    let lbl = super::clip_label(&format!("📎 {fname}  ✕")).into_owned();
+                    let cw = (text.measure_width(&lbl, chip_style) + 14.0 * s).min(right - left);
+                    if cx > left && cx + cw > right {
+                        cx = left;
+                        row += 1;
+                    }
+                    chips.push((lbl, cx, row, cw));
+                    cx += cw + 5.0 * s;
+                }
+                let total = chips.len();
+                chips.retain(|c| c.2 < MAX_ROWS);
+                let mut more = None;
+                while chips.len() < total {
+                    let lbl = format!("+{}", total - chips.len());
+                    let w = text.measure_width(&lbl, chip_style) + 14.0 * s;
+                    let end = chips.last().map_or(left, |c| c.1 + c.3 + 5.0 * s);
+                    if end + w <= right || chips.len() <= 1 {
+                        more = Some((lbl, end.min(right - w), w));
                         break;
                     }
-                    let r = UiRect::new(cx, fy, cw, ch);
+                    chips.pop();
+                }
+                let rows = chips.last().map_or(1, |c| c.2 + 1);
+                for (idx, (lbl, x, row, cw)) in chips.iter().enumerate() {
+                    let r = UiRect::new(*x, fy + *row as f32 * (ch + 4.0 * s), *cw, ch);
                     draw_subtle_button(
                         canvas,
                         text,
                         r,
-                        &lbl,
+                        lbl,
                         r.contains(mx, my),
                         c_surface,
                         c_err.with_alpha(36),
@@ -1577,9 +1735,23 @@ impl MailRenderer {
                         s,
                     );
                     self.hits.push((r, UiHit::ComposeRemoveAttachment(idx)));
-                    cx += cw + 5.0 * s;
                 }
-                fy += ch + 6.0 * s;
+                if let Some((lbl, x, w)) = more {
+                    text.draw_text(
+                        canvas,
+                        &lbl,
+                        x as i32,
+                        (fy + (rows - 1) as f32 * (ch + 4.0 * s)) as i32,
+                        w as i32,
+                        ch as i32,
+                        TextStyle {
+                            color: c_text_muted,
+                            align: TextAlign::Center,
+                            ..chip_style
+                        },
+                    );
+                }
+                fy += rows as f32 * (ch + 4.0 * s) + 2.0 * s;
             }
 
             // Multi-line top-aligned Nachricht textarea with selection highlight & click-to-caret
@@ -1665,7 +1837,16 @@ impl MailRenderer {
                 .iter()
                 .rposition(|&(r, a, _)| r == caret_row && a <= caret_col)
                 .unwrap_or(0);
-            let first_line = caret_vis.saturating_sub(max_vis_lines.saturating_sub(1));
+            // Scroll only as far as needed to keep the caret in view (it used to be pinned to
+            // the bottom row, so every Up key moved the whole text).
+            let mut first_line = self
+                .compose_first_line
+                .min(self.compose_vrows.len().saturating_sub(max_vis_lines));
+            if caret_vis < first_line {
+                first_line = caret_vis;
+            } else if caret_vis >= first_line + max_vis_lines {
+                first_line = caret_vis + 1 - max_vis_lines;
+            }
 
             self.compose_body_rect = body_rect;
             self.compose_first_line = first_line;

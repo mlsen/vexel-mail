@@ -1979,3 +1979,154 @@ fn find_scrolls_to_the_row_a_match_starts_on() {
         .unwrap();
     assert_eq!(y_of(last_of_first), first);
 }
+
+#[test]
+fn compose_body_undo_goes_back_word_by_word_and_redo_returns() {
+    use vexel_ui::InputKey;
+    let mut body = MultiLineBody::new();
+    // Prefilled text (quote, signature) is not an undo step.
+    body.insert_str("\n\n-- \nMax");
+    body.row = 0;
+    body.col = 0;
+    let key = |body: &mut MultiLineBody, k: InputKey, ctrl: bool, shift: bool| {
+        body.handle_key(k, None, ctrl, shift, false)
+    };
+    for ch in "Hallo Welt".chars() {
+        key(&mut body, InputKey::Char(ch), false, false);
+    }
+    assert_eq!(body.lines[0], "Hallo Welt");
+    assert!(key(&mut body, InputKey::Char('z'), true, false));
+    assert_eq!(body.lines[0], "Hallo ");
+    assert!(key(&mut body, InputKey::Char('z'), true, false));
+    assert_eq!(body.text(), "\n\n-- \nMax");
+    assert!(
+        !key(&mut body, InputKey::Char('z'), true, false),
+        "nothing left to undo"
+    );
+    assert_eq!(body.text(), "\n\n-- \nMax", "the prefilled text stays");
+    assert!(key(&mut body, InputKey::Char('z'), true, true));
+    assert!(key(&mut body, InputKey::Char('y'), true, false));
+    assert_eq!(body.lines[0], "Hallo Welt");
+    assert_eq!((body.row, body.col), (0, 10));
+
+    // Select all + a key press wipes the mail: one undo brings it back.
+    key(&mut body, InputKey::Char('a'), true, false);
+    key(&mut body, InputKey::Char('x'), false, false);
+    assert_eq!(body.text(), "x");
+    key(&mut body, InputKey::Char('z'), true, false);
+    assert_eq!(body.text(), "Hallo Welt\n\n-- \nMax");
+    // Format buttons are steps too; a new edit drops what could be redone.
+    body.select_all();
+    body.apply_format(ComposeFormat::Quote);
+    assert!(!body.redo());
+    assert!(body.text().starts_with("> Hallo Welt\n> \n> -- "));
+    assert!(body.undo());
+    assert_eq!(body.text(), "Hallo Welt\n\n-- \nMax");
+    // Typing somewhere else starts a new step instead of joining the old word.
+    body.move_to(0, 0, false);
+    key(&mut body, InputKey::Char('a'), false, false);
+    body.move_to(3, 3, false);
+    key(&mut body, InputKey::Char('b'), false, false);
+    key(&mut body, InputKey::Char('z'), true, false);
+    assert_eq!(body.text(), "aHallo Welt\n\n-- \nMax");
+}
+
+#[test]
+fn compose_body_pastes_into_the_middle_of_a_line() {
+    let mut body = MultiLineBody::new();
+    body.insert_str("Anfang Ende");
+    body.col = "Anfang ".len();
+    body.insert_str("eins\r\n\tzwei\ndrei ");
+    assert_eq!(body.text(), "Anfang eins\n    zwei\ndrei Ende");
+    assert_eq!((body.row, body.col), (2, 5));
+    // A big paste stays fast (it was quadratic in the length of the line).
+    let big = "wort ".repeat(40_000);
+    body.col = 2;
+    let t = std::time::Instant::now();
+    body.insert_str(&big);
+    assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(body.lines[2].len(), big.len() + "drei Ende".len());
+}
+
+#[test]
+fn compose_shows_all_attachments_in_rows_or_counts_the_rest() {
+    let fx = Fixture::demo();
+    let mut stage = Stage::new(1280, 800);
+    stage.compose.open_new(Some(&fx.accounts[0]), None);
+    let removable = |stage: &Stage| {
+        stage
+            .renderer
+            .hits
+            .iter()
+            .filter(|(_, h)| matches!(h, UiHit::ComposeRemoveAttachment(_)))
+            .count()
+    };
+    let body_top = |stage: &Stage| {
+        stage
+            .renderer
+            .hits
+            .iter()
+            .find(|(_, h)| *h == UiHit::ComposeFieldBody)
+            .map(|(r, _)| r.y)
+            .unwrap()
+    };
+    stage.compose.attachments = (0..6)
+        .map(|i| format!("/tmp/Quartalsbericht-Anlage-{i}.pdf"))
+        .collect();
+    stage.render(&fx.input());
+    assert_eq!(removable(&stage), 6, "a second row instead of hidden files");
+    let two_rows = body_top(&stage);
+    stage.compose.attachments.truncate(2);
+    stage.render(&fx.input());
+    assert!(
+        body_top(&stage) < two_rows,
+        "the body starts below the rows"
+    );
+    // More than three rows: the rest is counted, the body keeps its place.
+    stage.compose.attachments = (0..40)
+        .map(|i| format!("/tmp/Quartalsbericht-Anlage-{i}.pdf"))
+        .collect();
+    stage.render(&fx.input());
+    let shown = removable(&stage);
+    assert!((3..40).contains(&shown), "{shown} chips");
+    let rows: HashSet<i32> = stage
+        .renderer
+        .hits
+        .iter()
+        .filter(|(_, h)| matches!(h, UiHit::ComposeRemoveAttachment(_)))
+        .map(|(r, _)| r.y as i32)
+        .collect();
+    assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn compose_scrolls_only_to_keep_the_caret_in_view() {
+    let fx = Fixture::demo();
+    let mut stage = Stage::new(1280, 800);
+    stage.compose.open_new(Some(&fx.accounts[0]), None);
+    let text: Vec<String> = (0..60).map(|i| format!("Zeile {i}")).collect();
+    stage.compose.body.insert_str(&text.join("\n"));
+    let mut input = fx.input();
+    input.focus = FocusTarget::ComposeBody;
+    stage.render(&input);
+    let bottom = stage.renderer.compose_first_line;
+    assert!(
+        bottom > 0,
+        "the caret is on the last line, the text is scrolled"
+    );
+    // One line up: the caret moves, the text does not.
+    stage.compose.body.move_up(false);
+    stage.render(&input);
+    assert_eq!(stage.renderer.compose_first_line, bottom);
+    // Above the visible part: the text follows.
+    stage.compose.body.move_to(3, 0, false);
+    stage.render(&input);
+    assert_eq!(stage.renderer.compose_first_line, 3);
+    stage.compose.body.move_to(4, 0, false);
+    stage.render(&input);
+    assert_eq!(stage.renderer.compose_first_line, 3);
+    // Text removed below: no empty rows at the end.
+    stage.compose.body.clear();
+    stage.render(&input);
+    assert_eq!(stage.renderer.compose_first_line, 0);
+}
