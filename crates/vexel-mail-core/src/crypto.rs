@@ -741,9 +741,28 @@ fn decrypt_error(out: &GpgOutput) -> String {
 // ---------------------------------------------------------------------------------------
 // Outgoing
 
+/// How gpg/gpgsm are told whose key to use. They take a bare `bob@example.de` as a substring
+/// search over all user IDs, so a key for `notbob@example.de` or `bob@example.de.evil.org`
+/// in the keyring could be picked instead (and OpenPGP encrypts with `--trust-model always`).
+/// `<addr>` is their syntax for an exact match on the mail address. Key ids, fingerprints
+/// and anything already in a user-ID syntax stay as they are.
+fn key_spec(who: &str) -> String {
+    let who = who.trim();
+    let bare_address = who.contains('@')
+        && !who.starts_with(['@', '=', '*', '#', '&', '+', '.', '/'])
+        && !who.contains(['<', '>'])
+        && !who.contains(char::is_whitespace);
+    if bare_address {
+        format!("<{who}>")
+    } else {
+        who.to_string()
+    }
+}
+
 /// Detached signature over `entity` (CRLF, exactly the bytes that go into the mail):
 /// ASCII-armored for OpenPGP, DER for S/MIME.
 pub fn sign_detached(kind: CryptoKind, key: &str, entity: &[u8]) -> Result<Vec<u8>> {
+    let signer = key_spec(key);
     let args: Vec<&str> = match kind {
         CryptoKind::Pgp => vec![
             "--armor",
@@ -751,9 +770,9 @@ pub fn sign_detached(kind: CryptoKind, key: &str, entity: &[u8]) -> Result<Vec<u
             "--digest-algo",
             "SHA256",
             "--local-user",
-            key,
+            &signer,
         ],
-        CryptoKind::Smime => vec!["--detach-sign", "--local-user", key],
+        CryptoKind::Smime => vec!["--detach-sign", "--local-user", &signer],
     };
     let out = run_gpg(kind_bin(kind), &args, entity, GPG_INTERACTIVE_TIMEOUT)?;
     if !out.ok || out.stdout.is_empty() {
@@ -788,22 +807,22 @@ pub fn encrypt(
             args.extend(["--armor", "--trust-model", "always", "--encrypt"].map(String::from));
             if let Some(k) = sign_key {
                 args.extend(["--sign".into(), "--digest-algo".into(), "SHA256".into()]);
-                args.extend(["--local-user".into(), k.to_string()]);
+                args.extend(["--local-user".into(), key_spec(k)]);
             }
             for r in recipients {
-                args.extend(["--recipient".into(), r.clone()]);
+                args.extend(["--recipient".into(), key_spec(r)]);
             }
             for r in hidden {
-                args.extend(["--hidden-recipient".into(), r.clone()]);
+                args.extend(["--hidden-recipient".into(), key_spec(r)]);
             }
-            args.extend(["--recipient".into(), self_key.to_string()]);
+            args.extend(["--recipient".into(), key_spec(self_key)]);
         }
         CryptoKind::Smime => {
             args.push("--encrypt".into());
             for r in recipients.iter().chain(hidden) {
-                args.extend(["--recipient".into(), r.clone()]);
+                args.extend(["--recipient".into(), key_spec(r)]);
             }
-            args.extend(["--recipient".into(), self_key.to_string()]);
+            args.extend(["--recipient".into(), key_spec(self_key)]);
         }
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -813,7 +832,8 @@ pub fn encrypt(
             .status
             .iter()
             .filter_map(|l| l.strip_prefix("INV_RECP "))
-            .filter_map(|l| l.split_once(' ').map(|(_, who)| who.to_string()))
+            .filter_map(|l| l.split_once(' '))
+            .map(|(_, who)| who.trim_matches(['<', '>']).to_string())
             .collect();
         return Err(CoreError::Backend(if missing.is_empty() {
             tf(
@@ -1078,6 +1098,10 @@ pub(crate) mod tests {
         );
         let missing = build_err(&cfg, draft("nobody@example.de", false, true));
         assert!(missing.contains("nobody@example.de"), "{missing}");
+        assert!(!missing.contains('<'), "{missing}");
+        // Part of Bob's address is not Bob: no key, instead of his key by substring.
+        let partial = build_err(&cfg, draft("ob@example.de", false, true));
+        assert!(partial.contains("ob@example.de"), "{partial}");
 
         // S/MIME (self as recipient: only Alice has a certificate)
         cfg.crypto = Some("smime".into());
@@ -1107,6 +1131,22 @@ pub(crate) mod tests {
         match crate::imap_backend::build_mime_message(cfg, &d, None, false) {
             Ok(_) => String::new(),
             Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn addresses_select_keys_by_exact_match() {
+        assert_eq!(key_spec(" bob@example.de "), "<bob@example.de>");
+        // Key ids, fingerprints and explicit user-ID syntax are the user's choice.
+        for own in [
+            "0xABCD1234",
+            "D8692123C4065DEA5E0F3AB5249B39D24F25E3B6",
+            "<bob@example.de>",
+            "=Bob <bob@example.de>",
+            "Bob <bob@example.de>",
+            "@example.de",
+        ] {
+            assert_eq!(key_spec(own), own);
         }
     }
 
