@@ -4,7 +4,9 @@ use vexel_ui::{
     Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle, UiRect,
 };
 
-use crate::ui::{draw_section_label, draw_subtle_button, CachedText, FocusTarget, UiHit};
+use crate::ui::{
+    clip_hits_to, draw_section_label, draw_subtle_button, CachedText, FocusTarget, UiHit,
+};
 
 use super::{source_badge, ContactFilter, ViewPalette};
 
@@ -256,6 +258,7 @@ pub fn render_contacts_view(
     let max_scroll = (total_h - list_viewport.h).max(0.0);
     let eff_scroll = scroll.clamp(0.0, max_scroll);
 
+    let cards_start = hits.len();
     for (idx, ct) in filtered.iter().enumerate() {
         let cy = list_viewport.y + 6.0 * s + (idx as f32) * stride - eff_scroll;
         if cy + card_h <= list_viewport.y {
@@ -385,6 +388,9 @@ pub fn render_contacts_view(
     ) {
         sb.render(canvas, false, false, pal.theme);
     }
+
+    // A card scrolled half under the header is not clickable through it.
+    clip_hits_to(hits, cards_start, list_viewport);
 
     canvas.fill_rect(list_x, body_y, list_w - 1.0, head_h, pal.bg);
     canvas.fill_rect(

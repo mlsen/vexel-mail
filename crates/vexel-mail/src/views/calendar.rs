@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use vexel_mail_core::i18n::{first_day_of_week, format_date, month_name, t, tf, tn, weekday_short};
@@ -9,7 +9,10 @@ use vexel_ui::{
     Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle, UiRect,
 };
 
-use crate::ui::{draw_section_label, draw_subtle_button, CachedText, FocusTarget, UiHit};
+use crate::ui::{
+    account_color, clip_hits_to, draw_section_label, draw_subtle_button, CachedText, FocusTarget,
+    UiHit,
+};
 
 use super::week::{self, render_week_grid, WeekGrid};
 use super::{days_in_month, draw_modal_row_input, response_label, status_color, ViewPalette};
@@ -171,6 +174,7 @@ pub fn render_calendar_view(
     text: &mut TextEngine,
     pal: &ViewPalette<'_>,
     accounts: &[Account],
+    account_colors: &HashMap<String, usize>,
     hidden_accounts: &HashSet<String>,
     events: &[CalendarEvent],
     selected_event_id: Option<&str>,
@@ -484,13 +488,14 @@ pub fn render_calendar_view(
             s,
         );
         let palette = [pal.accent, pal.info, pal.warn, pal.ok, pal.err];
-        for (idx, acc) in accounts.iter().enumerate() {
+        for acc in accounts {
             if sy + 24.0 * s > body_y + body_h - 6.0 * s {
                 break;
             }
             let r = UiRect::new(pad, sy, left_w - pad * 2.0, 22.0 * s);
             let shown = !hidden_accounts.contains(&acc.id);
-            let col = palette[idx % palette.len()];
+            // The colour chosen in the settings, as in the mail sidebar.
+            let col = account_color(accounts, account_colors, &acc.id, &palette);
             if r.contains(mx, my) {
                 canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 4.0 * s, pal.hover);
             }
@@ -650,6 +655,7 @@ pub fn render_calendar_view(
 
         let mut cy = list_viewport.y + 8.0 * s - eff_scroll;
         let mut prev_day: Option<NaiveDate> = None;
+        let cards_start = hits.len();
         if visible_events.is_empty() {
             text.draw_text_wrapped(
                 canvas,
@@ -815,6 +821,9 @@ pub fn render_calendar_view(
         ) {
             sb.render(canvas, false, false, pal.theme);
         }
+
+        // A card scrolled half under the header is not clickable through it.
+        clip_hits_to(hits, cards_start, list_viewport);
 
         // Agenda top header bar (drawn after list to clip overflow)
         canvas.fill_rect(list_x, body_y, list_w - 1.0, head_h, pal.bg);

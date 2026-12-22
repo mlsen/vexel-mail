@@ -489,14 +489,22 @@ pub fn render_account_wizard(
         let ey = foot_y - 44.0 * s;
         c.canvas
             .fill_rounded_rect(c.x, ey, c.w, 36.0 * s, 7.0 * s, pal.err.with_alpha(30));
+        // Two lines: these messages say what to check, and one line cut most of them off.
         let es = c.style(11.6, pal.err, false);
-        c.text.draw_ellipsized(
+        let err = crate::ui::clip_label(&err);
+        let (tw, two_lines) = ((c.w - 24.0 * s) as i32, (32.0 * s) as i32);
+        let th = c
+            .text
+            .measure_wrapped_height(&err, tw, 1.3, es)
+            .min(two_lines);
+        c.text.draw_text_wrapped(
             c.canvas,
             &err,
             (c.x + 12.0 * s) as i32,
-            ey as i32,
-            (c.w - 24.0 * s) as i32,
-            (36.0 * s) as i32,
+            (ey + (36.0 * s - th as f32) * 0.5) as i32,
+            tw,
+            two_lines,
+            1.3,
             es,
         );
     }

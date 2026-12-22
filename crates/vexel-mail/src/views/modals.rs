@@ -187,8 +187,9 @@ pub fn render_move_folder_modal(
             col_inner_w,
             row_h,
         );
+        // Below the dialog in this column; the next column starts at the top again.
         if r.y + r.h > my0 + mh {
-            break;
+            continue;
         }
         if r.contains(mx, my) {
             canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0 * s, pal.accent_soft);

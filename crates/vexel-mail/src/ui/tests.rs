@@ -2130,3 +2130,47 @@ fn compose_scrolls_only_to_keep_the_caret_in_view() {
     stage.render(&input);
     assert_eq!(stage.renderer.compose_first_line, 0);
 }
+
+#[test]
+fn scrolled_cards_are_not_clickable_through_the_list_headers() {
+    let mut fx = Fixture::demo();
+    let base = fx.contacts[0].clone();
+    fx.contacts = (0..40)
+        .map(|i| {
+            let mut c = base.clone();
+            c.id = format!("c{i}");
+            c
+        })
+        .collect();
+    let ev = fx.events[0].clone();
+    fx.events = (0..40)
+        .map(|i| {
+            let mut e = ev.clone();
+            e.id = format!("e{i}");
+            e
+        })
+        .collect();
+    // The calendar shows the colour chosen for an account, not the one of its position.
+    fx.account_colors.insert(fx.accounts[0].id.clone(), 3);
+    let mut stage = Stage::new(1280, 800);
+    let mut input = fx.input();
+    for (mode, scroll) in [(AppMode::Contacts, 30.0), (AppMode::Calendar, 50.0)] {
+        input.mode = mode;
+        input.contacts_scroll = scroll;
+        input.cal_scroll = scroll;
+        stage.render(&input);
+        let view = stage.renderer.list_viewport;
+        let cards: Vec<UiRect> = stage
+            .renderer
+            .hits
+            .iter()
+            .filter(|(_, h)| matches!(h, UiHit::SelectContact(_) | UiHit::SelectEvent(_)))
+            .map(|(r, _)| *r)
+            .collect();
+        assert!(cards.len() > 3);
+        assert!(
+            cards.iter().all(|r| r.y >= view.y - 0.5),
+            "{mode:?}: a card reaches under the header"
+        );
+    }
+}

@@ -760,6 +760,7 @@ impl MailRenderer {
                 text,
                 &pal,
                 input.accounts,
+                input.account_colors,
                 input.hidden_calendar_accounts,
                 input.events,
                 input.selected_event_id,
