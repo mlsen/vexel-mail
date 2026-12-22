@@ -698,12 +698,16 @@ impl MailApp {
         let Some(ps) = self.pending_send.take() else {
             return false;
         };
-        // Out of the outbox again: the worker sends it right away (and reopens compose if the
-        // server rejects it).
-        let _ = self.store.outbox_remove(&ps.outbox_id);
+        // The worker sends it right away (and reopens compose if the server rejects it). It
+        // stays in the outbox until it is sent: when the window is closed or the app dies in
+        // the middle of that, the next start or the daemon sends it.
         self.syncing = true;
         self.set_status(t("mail.app.compose.sending"));
-        self.worker.send(WorkerCmd::SendDraft(ps.draft));
+        self.sending_parked.insert(ps.outbox_id.clone());
+        self.worker.send(WorkerCmd::SendParked {
+            id: ps.outbox_id,
+            draft: ps.draft,
+        });
         true
     }
 

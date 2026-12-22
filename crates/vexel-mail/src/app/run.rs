@@ -200,6 +200,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         multi_cursor: None,
         undo: None,
         pending_send: None,
+        sending_parked: HashSet::new(),
         undo_send_secs: cfg.undo_send_secs,
         group_threads: cfg.group_threads,
         thread_counts: HashMap::new(),

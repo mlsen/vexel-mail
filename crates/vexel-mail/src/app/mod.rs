@@ -179,6 +179,8 @@ pub(crate) struct MailApp {
     undo: Option<UndoBatch>,
     /// Recently sent mail waiting briefly for Undo Send before handing to the worker.
     pending_send: Option<PendingSend>,
+    /// Outbox ids of such mails the worker is sending right now: not listed as waiting.
+    sending_parked: HashSet<String>,
     undo_send_secs: u64,
     group_threads: bool,
     thread_counts: HashMap<String, usize>,
@@ -585,8 +587,22 @@ impl MailApp {
                 }
                 WorkerEvent::MailSent(msg) => {
                     self.syncing = false;
+                    // Whatever is still in the outbox now is waiting there for real.
+                    self.sending_parked.clear();
                     self.reload_from_store();
                     self.set_status(msg);
+                }
+                WorkerEvent::ParkedSendFailed { id, draft, error } => {
+                    self.syncing = false;
+                    self.sending_parked.remove(&id);
+                    // Back into compose (see `SendFailed`), so out of the outbox.
+                    let _ = self.store.outbox_remove(&id);
+                    self.failed_drafts.push_back((draft, None));
+                    self.reload_from_store();
+                    self.set_status(tf(
+                        "mail.app.compose.send_failed_reopen",
+                        &[("error", &error)],
+                    ));
                 }
                 WorkerEvent::SendFailed {
                     draft,
@@ -965,7 +981,7 @@ impl MailApp {
     pub(crate) fn visible_outbox(&self) -> Vec<OutboxItem> {
         let pending = self.pending_send.as_ref().map(|p| p.outbox_id.as_str());
         let mut items = self.store.outbox_list().unwrap_or_default();
-        items.retain(|i| Some(i.id.as_str()) != pending);
+        items.retain(|i| Some(i.id.as_str()) != pending && !self.sending_parked.contains(&i.id));
         items
     }
 

@@ -41,6 +41,13 @@ pub enum WorkerCmd {
         query: String,
     },
     SendDraft(OutgoingDraft),
+    /// Send the mail the window parked in the outbox for its undo window (outbox id `id`).
+    /// It stays there until it is really sent, so closing the window or a crash mid-send
+    /// cannot lose it.
+    SendParked {
+        id: String,
+        draft: OutgoingDraft,
+    },
     /// Store an unfinished mail in the account's Drafts folder (server, else local cache).
     SaveDraft(OutgoingDraft),
     /// Send what is due in the outbox. `force` ("Jetzt senden", back online) also retries
@@ -163,6 +170,13 @@ pub enum WorkerEvent {
         error: String,
         /// For a scheduled mail taken back for editing: when it was due.
         send_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// Like `SendFailed`, for a mail sent with [`WorkerCmd::SendParked`]: it is still in the
+    /// outbox (held) under `id`, so it survives when no window is left to reopen it.
+    ParkedSendFailed {
+        id: String,
+        draft: Box<OutgoingDraft>,
+        error: String,
     },
     /// The server rejected an outbox mail; it stays there until edited or deleted.
     OutboxHeld {
@@ -570,6 +584,10 @@ fn run_worker_loop(
                         ),
                         fetched: total_fetched,
                     });
+                } else {
+                    // The error stays in the status line, but the accounts that did sync
+                    // (and the calendars and contacts) may still have changed the cache.
+                    emit(WorkerEvent::StoreChanged);
                 }
             }
 
@@ -830,6 +848,53 @@ fn run_worker_loop(
                         error,
                         send_at: None,
                     }),
+                }
+            }
+
+            WorkerCmd::SendParked { id, draft } => {
+                // The window claimed the mail when it parked it; take a fresh lease for the
+                // send itself. Not ours anymore (deleted, or another process got it): skip.
+                let _ = store.outbox_release(&id);
+                if !store.outbox_claim(&id, OUTBOX_CLAIM_LEASE).unwrap_or(false) {
+                    emit(WorkerEvent::StoreChanged);
+                    continue;
+                }
+                match send_draft_now(
+                    &store,
+                    &mut accounts,
+                    &secrets,
+                    watchers,
+                    self_cmd_tx,
+                    &emit,
+                    &draft,
+                ) {
+                    Ok(msg) => {
+                        let _ = store.outbox_remove(&id);
+                        remove_outbox_files(&id);
+                        emit(WorkerEvent::MailSent(msg));
+                    }
+                    Err(error) if is_transient_send_error(&error) => {
+                        // Offline: queue it properly (with copies of the attachments); only
+                        // then the parked entry may go.
+                        match queue_in_outbox(&store, &draft, &error) {
+                            Ok(()) => {
+                                let _ = store.outbox_remove(&id);
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "could not copy attachments for the outbox");
+                                let _ = store.outbox_failed_again(&id, &error);
+                            }
+                        }
+                        emit(WorkerEvent::MailSent(t("mail.worker.outbox.queued")));
+                    }
+                    Err(error) => {
+                        let _ = store.outbox_hold(&id, &error);
+                        emit(WorkerEvent::ParkedSendFailed {
+                            id,
+                            draft: Box::new(draft),
+                            error,
+                        });
+                    }
                 }
             }
 
@@ -2422,4 +2487,90 @@ fn caldav_url_of(acc: &AccountConfig) -> Option<String> {
         .map(str::trim)
         .filter(|u| !u.is_empty())
         .map(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn wait_for<T>(worker: &SyncWorker, mut pick: impl FnMut(WorkerEvent) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            for ev in worker.poll_events() {
+                if let Some(found) = pick(ev) {
+                    return found;
+                }
+            }
+            assert!(Instant::now() < deadline, "the worker did not answer");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The mail of the undo-send window leaves the outbox only once it is sent; a mail the
+    /// server would reject stays there (held) and comes back for editing.
+    #[test]
+    fn a_parked_mail_stays_in_the_outbox_until_it_is_sent() {
+        let dir = std::env::temp_dir().join(format!("vexel-parked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("cache.db");
+        let store = MailStore::open(&db).unwrap();
+        vexel_mail_core::seed_demo_data_if_empty(&store).unwrap();
+        let worker = SyncWorker::spawn(db.clone(), dir.join("att"), Vec::new(), 50, None);
+        let park = |id: &str, account: &str| {
+            let draft = OutgoingDraft {
+                account_id: account.into(),
+                to: vec!["anna@example.org".into()],
+                subject: "Parked".into(),
+                body_text: "Hallo".into(),
+                ..Default::default()
+            };
+            store
+                .outbox_schedule(id, &draft, chrono::Utc::now())
+                .unwrap();
+            assert!(store.outbox_claim(id, OUTBOX_CLAIM_LEASE).unwrap());
+            worker.send(WorkerCmd::SendParked {
+                id: id.into(),
+                draft,
+            });
+        };
+
+        // A demo account "sends" into the local Sent folder.
+        park("undo-ok", vexel_mail_core::store::DEMO_ACCOUNT_IDS[0]);
+        wait_for(&worker, |ev| {
+            matches!(ev, WorkerEvent::MailSent(_)).then_some(())
+        });
+        assert!(store.outbox_list().unwrap().is_empty());
+
+        // An account that does not exist: rejected for good.
+        park("undo-bad", "no-such-account");
+        let (id, draft) = wait_for(&worker, |ev| match ev {
+            WorkerEvent::ParkedSendFailed { id, draft, .. } => Some((id, draft)),
+            _ => None,
+        });
+        assert_eq!(
+            (id.as_str(), draft.subject.as_str()),
+            ("undo-bad", "Parked")
+        );
+        let left = store.outbox_list().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            (left[0].id.as_str(), left[0].kind),
+            ("undo-bad", OutboxKind::Held)
+        );
+
+        // Undone (removed) before the worker got to it: nothing is sent.
+        store.outbox_remove("undo-bad").unwrap();
+        worker.send(WorkerCmd::SendParked {
+            id: "undo-gone".into(),
+            draft: *draft,
+        });
+        wait_for(&worker, |ev| {
+            matches!(ev, WorkerEvent::StoreChanged).then_some(())
+        });
+        assert!(store.outbox_list().unwrap().is_empty());
+
+        worker.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
