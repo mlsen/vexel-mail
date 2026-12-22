@@ -493,6 +493,11 @@ impl MailApp {
                     self.selected_idx = idx;
                     self.reader_scroll = 0.0;
                     self.quick_reply_input.clear();
+                    // A context menu opened for the mail that just left (a sync finishing
+                    // meanwhile) must not act on the neighbour now selected instead.
+                    if self.context_menu.open {
+                        self.context_menu.close();
+                    }
                     self.selected_message = self
                         .selected_id
                         .as_deref()
