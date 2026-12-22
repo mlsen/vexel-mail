@@ -552,12 +552,13 @@ pub(crate) fn run_account_cli(action: AccountCommand) -> i32 {
                     tf("mail.app.cli.password_prompt", &[("email", &email)])
                 );
                 let _ = io::stdout().flush();
-                let mut line = String::new();
-                if io::stdin().read_line(&mut line).is_err() {
-                    eprintln!("{}", t("mail.app.cli.password_read_failed"));
-                    return 1;
+                match read_password_line() {
+                    Ok(pw) => pw,
+                    Err(_) => {
+                        eprintln!("{}", t("mail.app.cli.password_read_failed"));
+                        return 1;
+                    }
                 }
-                line.trim_end_matches(['\r', '\n']).to_string()
             };
 
             if !skip_test {
@@ -635,6 +636,31 @@ pub(crate) fn run_account_cli(action: AccountCommand) -> i32 {
             0
         }
     }
+}
+
+/// Reads one line from stdin; on a terminal the typed password is not echoed (and so does
+/// not end up on screen or in the scrollback).
+fn read_password_line() -> io::Result<String> {
+    let fd = libc::STDIN_FILENO;
+    // SAFETY: an all-zero termios is a valid buffer for tcgetattr to fill.
+    let mut shown: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `shown` is valid for writes; fails (not a terminal) for pipes and files.
+    let is_tty = unsafe { libc::tcgetattr(fd, &mut shown) } == 0;
+    if is_tty {
+        let mut hidden = shown;
+        hidden.c_lflag &= !libc::ECHO;
+        // The Enter still moves to the next line.
+        hidden.c_lflag |= libc::ECHONL;
+        // SAFETY: `hidden` is a termios read from this descriptor.
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) };
+    }
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line);
+    if is_tty {
+        // SAFETY: restores what tcgetattr returned.
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &shown) };
+    }
+    read.map(|_| line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 /// Quotes a path for a .desktop `Exec=` key (Desktop Entry spec): paths with spaces or reserved
