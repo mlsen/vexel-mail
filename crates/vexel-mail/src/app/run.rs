@@ -49,7 +49,13 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         .map(|e| e.to_string())
         .unwrap_or_default();
     let db_path = if cli.demo {
-        std::env::temp_dir().join("vexel-mail-demo.db")
+        // In the user's own runtime directory rather than under a fixed name in the
+        // world-writable /tmp, where another local user could put a file or link first.
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+            .join("vexel-mail-demo.db")
     } else {
         cli.db.clone().unwrap_or_else(|| cfg.resolved_db_path())
     };
