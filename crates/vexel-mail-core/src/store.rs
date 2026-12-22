@@ -64,6 +64,16 @@ pub struct MailStore {
     pub(crate) conn: Connection,
 }
 
+/// A calendar or address book as it was last synced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DavCollection {
+    pub url: String,
+    /// The server's change tag then (`getctag`, else `sync-token`); empty if it gives none.
+    pub ctag: String,
+    /// Calendars: the start of the time window its events were last downloaded for in full.
+    pub window_from: Option<DateTime<Utc>>,
+}
+
 /// What an IMAP folder looked like when the flags of its cached mails were last compared
 /// with the server (see `ImapBackend`'s folder sync). It belongs to one UIDVALIDITY.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -341,6 +351,33 @@ impl MailStore {
         );
         // Which conversation each mail belongs to (see `threads`).
         self.conn.execute_batch(crate::threads::SCHEMA)?;
+        // CalDAV/CardDAV sync state: the change tag of every collection and the ETag of
+        // every object in it, so a sync only downloads what changed. The events and
+        // contacts of one object are found by its href (`remote_id` is `<href>#<key>`).
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS dav_collections (
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                url TEXT NOT NULL,
+                ctag TEXT NOT NULL DEFAULT '',
+                window_from TEXT,
+                PRIMARY KEY (account_id, kind, url)
+            );
+            CREATE TABLE IF NOT EXISTS dav_items (
+                account_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                collection_url TEXT NOT NULL,
+                href TEXT NOT NULL,
+                etag TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (account_id, kind, collection_url, href),
+                FOREIGN KEY (account_id, kind, collection_url)
+                    REFERENCES dav_collections(account_id, kind, url) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_remote ON events(account_id, remote_id);
+            CREATE INDEX IF NOT EXISTS idx_contacts_remote ON contacts(account_id, remote_id);
+            "#,
+        )?;
         // `messages_fts.message_id` is UNINDEXED, so deleting FTS rows by it scanned the whole
         // FTS table on every upsert/delete (quadratic initial sync). Remember each message's FTS
         // rowid instead; existing databases get their FTS table rebuilt once.
@@ -1561,6 +1598,177 @@ impl MailStore {
         Ok(removed)
     }
 
+    /// The collections of one kind (`"calendar"`, `"addressbook"`) an account was last
+    /// synced with.
+    pub fn dav_collections(&self, account_id: &str, kind: &str) -> Result<Vec<DavCollection>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, ctag, window_from FROM dav_collections
+             WHERE account_id = ?1 AND kind = ?2 ORDER BY url",
+        )?;
+        let rows = stmt.query_map(params![account_id, kind], |r| {
+            Ok(DavCollection {
+                url: r.get(0)?,
+                ctag: r.get(1)?,
+                window_from: r
+                    .get::<_, Option<String>>(2)?
+                    .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                    .map(|d| d.with_timezone(&Utc)),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// `href → ETag` of the objects a collection held at its last sync.
+    pub fn dav_items(
+        &self,
+        account_id: &str,
+        kind: &str,
+        collection_url: &str,
+    ) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT href, etag FROM dav_items
+             WHERE account_id = ?1 AND kind = ?2 AND collection_url = ?3",
+        )?;
+        let rows = stmt.query_map(params![account_id, kind, collection_url], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Records a collection as synced: its change tag and the objects it holds now
+    /// (replacing what was stored for it).
+    pub fn save_dav_collection(
+        &self,
+        account_id: &str,
+        kind: &str,
+        collection: &DavCollection,
+        items: &HashMap<String, String>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO dav_collections (account_id, kind, url, ctag, window_from)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id, kind, url) DO UPDATE SET
+                ctag = excluded.ctag, window_from = excluded.window_from",
+            params![
+                account_id,
+                kind,
+                collection.url,
+                collection.ctag,
+                collection.window_from.map(|d| d.to_rfc3339()),
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM dav_items WHERE account_id = ?1 AND kind = ?2 AND collection_url = ?3",
+            params![account_id, kind, collection.url],
+        )?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO dav_items (account_id, kind, collection_url, href, etag)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (href, etag) in items {
+                insert.execute(params![account_id, kind, collection.url, href, etag])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forgets a collection's sync state (its events or contacts are removed by the caller).
+    pub fn delete_dav_collection(&self, account_id: &str, kind: &str, url: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM dav_collections WHERE account_id = ?1 AND kind = ?2 AND url = ?3",
+            params![account_id, kind, url],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the cached events of the calendar object `href` whose id is not in `keep`;
+    /// with `ending_after` only those that end after that instant (older ones stay as the
+    /// record of what was).
+    pub fn delete_events_of_resource(
+        &self,
+        account_id: &str,
+        href: &str,
+        keep: &HashSet<String>,
+        ending_after: Option<DateTime<Utc>>,
+    ) -> Result<usize> {
+        let rows: Vec<(String, String)> = {
+            // `<href>#…`: '$' is the character after '#'.
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, end_at FROM events
+                 WHERE account_id = ?1 AND remote_id >= ?2 || '#' AND remote_id < ?2 || '$'",
+            )?;
+            let rows = stmt.query_map(params![account_id, href], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut removed = 0;
+        for (id, end_at) in rows {
+            let old = ending_after.is_some_and(|limit| {
+                DateTime::parse_from_rfc3339(&end_at).is_ok_and(|end| end <= limit)
+            });
+            if !old && !keep.contains(&id) {
+                removed += self
+                    .conn
+                    .execute("DELETE FROM events WHERE id = ?1", params![id])?;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Removes the cached CardDAV contacts of the address object `href` whose id is not in
+    /// `keep`.
+    pub fn delete_contacts_of_resource(
+        &self,
+        account_id: &str,
+        href: &str,
+        keep: &HashSet<String>,
+    ) -> Result<usize> {
+        let ids: Vec<String> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id FROM contacts
+                 WHERE account_id = ?1 AND source = 'carddav'
+                   AND remote_id >= ?2 || '#' AND remote_id < ?2 || '$'",
+            )?;
+            let rows = stmt.query_map(params![account_id, href], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut removed = 0;
+        for id in ids.iter().filter(|id| !keep.contains(*id)) {
+            removed += self
+                .conn
+                .execute("DELETE FROM contacts WHERE id = ?1", params![id])?;
+        }
+        Ok(removed)
+    }
+
+    /// How many synced events of an account overlap `[from, to)`.
+    pub fn count_remote_events(
+        &self,
+        account_id: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE account_id = ?1 AND remote_id != ''
+             AND start_at < ?2 AND end_at > ?3",
+            params![account_id, to.to_rfc3339(), from.to_rfc3339()],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// How many contacts of one source an account has cached.
+    pub fn count_contacts(&self, account_id: &str, source: ContactSource) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM contacts WHERE account_id = ?1 AND source = ?2",
+            params![account_id, source.as_db_str()],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
     /// Removes Graph-synced contacts of an account whose id is not in `keep`.
     pub fn prune_graph_contacts(&self, account_id: &str, keep: &HashSet<String>) -> Result<usize> {
         self.prune_contacts(account_id, ContactSource::Graph, keep)
@@ -2428,7 +2636,7 @@ fn build_fts_query(raw: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::backend::seed_demo_data_if_empty;
 

@@ -4,7 +4,7 @@
 //! The configured URL may be a calendar/address book itself, the collection home that lists
 //! them, or the DAV root (the principal is then discovered via `current-user-principal`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -19,7 +19,7 @@ use crate::ical_edit;
 use crate::model::{CalendarEvent, Contact, ContactSource, EventResponseStatus, NewEventDraft};
 use crate::rich_html::parse_ics_events;
 use crate::secrets::CredentialStore;
-use crate::store::MailStore;
+use crate::store::{DavCollection, MailStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Collection {
@@ -148,13 +148,9 @@ impl DavClient {
             .map(|(text, _)| text)
     }
 
-    /// Calendars / address books at or below `url` (see module docs).
-    fn find_collections(&self, url: &str, kind: Collection) -> Result<Vec<String>> {
-        let found = self.list_collections(url, kind)?;
-        if !found.is_empty() {
-            return Ok(found);
-        }
-        // DAV root or principal URL: principal → home set → its collections.
+    /// Calendars / address books at or below `url` (see module docs), each with the change
+    /// tag the server gives for it.
+    fn find_collections(&self, url: &str, kind: Collection) -> Result<Vec<Found>> {
         let home_prop = match kind {
             Collection::Calendar => "<c:calendar-home-set/>",
             Collection::AddressBook => "<card:addressbook-home-set/>",
@@ -163,17 +159,26 @@ impl DavClient {
             Collection::Calendar => "calendar-home-set",
             Collection::AddressBook => "addressbook-home-set",
         };
-        let propfind = |props: &str| {
-            format!(
-                r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:prop>{props}</d:prop></d:propfind>"#
-            )
-        };
+        // The address itself first: when it is a collection, its members need not be listed
+        // to find that out, and the same answer names the principal for the steps below.
         let (xml, at) = self.request_at(
             "PROPFIND",
             url,
             Some("0"),
-            &propfind(&format!("<d:current-user-principal/>{home_prop}")),
+            &propfind(&format!(
+                "{COLLECTION_PROPS}<d:current-user-principal/>{home_prop}"
+            )),
         )?;
+        let own = collections_in(&xml, &at, kind)?;
+        if !own.is_empty() {
+            return Ok(own);
+        }
+        // A collection home: its children.
+        let found = self.list_collections(&at, kind)?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        // DAV root or principal URL: principal → home set → its collections.
         let mut home = first_href_in(&xml, home_name)
             .map(|h| resolve(&at, &h))
             .transpose()?;
@@ -193,56 +198,410 @@ impl DavClient {
         }
     }
 
-    fn list_collections(&self, url: &str, kind: Collection) -> Result<Vec<String>> {
-        let body = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
+    fn list_collections(&self, url: &str, kind: Collection) -> Result<Vec<Found>> {
         // Hrefs are relative to the address that answered, which a redirect may have changed
         // (`/.well-known/caldav` → the DAV root).
-        let (xml, at) = self.request_at("PROPFIND", url, Some("1"), body)?;
-        let marker = match kind {
-            Collection::Calendar => "calendar",
-            Collection::AddressBook => "addressbook",
-        };
-        let mut out = Vec::new();
-        for resp in xml_elements(&xml, "response") {
-            let Some(href) = xml_elements(resp, "href").first().map(|h| xml_unescape(h)) else {
-                continue;
-            };
-            let is_kind = xml_elements(resp, "resourcetype")
-                .first()
-                .is_some_and(|rt| xml_has_element(rt, marker));
-            if is_kind {
-                let abs = resolve(&at, href.trim())?;
-                if !out.contains(&abs) {
-                    out.push(abs);
-                }
+        let (xml, at) = self.request_at("PROPFIND", url, Some("1"), &propfind(COLLECTION_PROPS))?;
+        collections_in(&xml, &at, kind)
+    }
+
+    /// `(href, ETag)` of the calendar objects with an event in `[from, to)`, or of all
+    /// address objects of a book: what is there now, without its content.
+    fn list_etags(
+        &self,
+        collection: &str,
+        kind: Collection,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) -> Result<Vec<Remote>> {
+        let xml = match (kind, window) {
+            (Collection::Calendar, Some((from, to))) => {
+                let body = format!(
+                    r#"<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/></d:prop>{}</c:calendar-query>"#,
+                    event_filter(from, to)
+                );
+                self.request("REPORT", collection, Some("1"), &body)?
             }
+            _ => {
+                let body = propfind("<d:getetag/><d:resourcetype/>");
+                self.request("PROPFIND", collection, Some("1"), &body)?
+            }
+        };
+        let own = href_key(collection);
+        let mut listing: Vec<Remote> = multistatus_items(&xml, "")
+            .into_iter()
+            // The book itself and anything that is a collection are not objects.
+            .filter(|r| href_key(&r.href) != own && !r.is_collection)
+            .collect();
+        // Where the server gives ETags, a member without one is not an object either.
+        if listing.iter().any(|r| !r.etag.is_empty()) {
+            listing.retain(|r| !r.etag.is_empty());
+        }
+        Ok(listing)
+    }
+
+    /// Everything in a collection with its content, in one request: all calendar objects
+    /// with an event in `[from, to)` (series expanded by the server), or all address objects.
+    fn fetch_all(
+        &self,
+        collection: &str,
+        kind: Collection,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) -> Result<Vec<Remote>> {
+        let (body, data_name) = match (kind, window) {
+            (Collection::Calendar, Some((from, to))) => (
+                format!(
+                    r#"<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/>{}</d:prop>{}</c:calendar-query>"#,
+                    calendar_data_prop(from, to),
+                    event_filter(from, to)
+                ),
+                "calendar-data",
+            ),
+            _ => (
+                r#"<?xml version="1.0" encoding="utf-8"?><card:addressbook-query xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><card:address-data/></d:prop></card:addressbook-query>"#.to_string(),
+                "address-data",
+            ),
+        };
+        let xml = self.request("REPORT", collection, Some("1"), &body)?;
+        Ok(multistatus_items(&xml, data_name)
+            .into_iter()
+            .filter(|r| r.data.is_some())
+            .collect())
+    }
+
+    /// The content of the objects `hrefs` of a collection (`calendar-multiget` /
+    /// `addressbook-multiget`), [`MULTIGET_BATCH`] per request. An href the server does not
+    /// return is simply missing in the result.
+    fn multiget(
+        &self,
+        collection: &str,
+        kind: Collection,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        hrefs: &[&str],
+    ) -> Result<Vec<Remote>> {
+        let mut out = Vec::new();
+        for batch in hrefs.chunks(MULTIGET_BATCH) {
+            let list: String = batch
+                .iter()
+                .map(|h| format!("<d:href>{}</d:href>", xml_escape(h)))
+                .collect();
+            let (body, data_name) = match (kind, window) {
+                (Collection::Calendar, Some((from, to))) => (
+                    format!(
+                        r#"<?xml version="1.0" encoding="utf-8"?><c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/>{}</d:prop>{list}</c:calendar-multiget>"#,
+                        calendar_data_prop(from, to)
+                    ),
+                    "calendar-data",
+                ),
+                _ => (
+                    format!(
+                        r#"<?xml version="1.0" encoding="utf-8"?><card:addressbook-multiget xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><card:address-data/></d:prop>{list}</card:addressbook-multiget>"#
+                    ),
+                    "address-data",
+                ),
+            };
+            let xml = self.request("REPORT", collection, Some("1"), &body)?;
+            out.extend(
+                multistatus_items(&xml, data_name)
+                    .into_iter()
+                    .filter(|r| r.data.is_some()),
+            );
         }
         Ok(out)
     }
 
-    /// `(href, iCalendar)` of all events in `[from, to)`, series expanded by the server.
-    fn calendar_objects(
+    /// Caches the events of one calendar object; returns their ids and whether it is a
+    /// single event (not a series).
+    fn store_calendar_object(
         &self,
-        calendar: &str,
-        from: DateTime<Utc>,
-        to: DateTime<Utc>,
-    ) -> Result<Vec<(String, String)>> {
-        let f = from.format("%Y%m%dT%H%M%SZ");
-        let t = to.format("%Y%m%dT%H%M%SZ");
-        let body = format!(
-            r#"<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data><c:expand start="{f}" end="{t}"/></c:calendar-data></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="{f}" end="{t}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#
-        );
-        let xml = self.request("REPORT", calendar, Some("1"), &body)?;
-        Ok(multistatus_data(&xml, "calendar-data"))
+        store: &MailStore,
+        href: &str,
+        ics: &str,
+    ) -> Result<(HashSet<String>, bool)> {
+        let events = parse_ics_events(ics);
+        let single = events.len() == 1 && events[0].recurrence_id.is_none();
+        let mut ids = HashSet::new();
+        for ev in events {
+            if ev.cancelled {
+                continue;
+            }
+            let key = format!(
+                "{href}#{}",
+                ev.recurrence_id
+                    .clone()
+                    .unwrap_or_else(|| ev.start.to_rfc3339())
+            );
+            let event = CalendarEvent {
+                id: format!("dav-{}-{:016x}", self.account_id, fnv(&key)),
+                account_id: self.account_id.clone(),
+                remote_id: key,
+                title: if ev.summary.trim().is_empty() {
+                    t("mail.core.untitled")
+                } else {
+                    ev.summary.trim().to_string()
+                },
+                start_at: ev.start,
+                end_at: ev.end,
+                location: ev.location,
+                organizer_name: ev.organizer_name,
+                organizer_email: ev.organizer_email,
+                is_all_day: ev.all_day,
+                response_status: EventResponseStatus::None,
+                body_preview: ev.description.chars().take(2000).collect(),
+                meeting_url: ev.url,
+                reminder_minutes: None,
+            };
+            ids.insert(event.id.clone());
+            store.upsert_event(&event)?;
+        }
+        Ok((ids, single))
     }
 
-    fn address_objects(&self, book: &str) -> Result<Vec<(String, String)>> {
-        let body = r#"<?xml version="1.0" encoding="utf-8"?><card:addressbook-query xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><card:address-data/></d:prop></card:addressbook-query>"#;
-        let xml = self.request("REPORT", book, Some("1"), body)?;
-        Ok(multistatus_data(&xml, "address-data"))
+    /// Caches the contacts of one address object; returns their ids.
+    fn store_address_object(
+        &self,
+        store: &MailStore,
+        href: &str,
+        vcf: &str,
+    ) -> Result<HashSet<String>> {
+        let mut ids = HashSet::new();
+        for card in parse_vcards(vcf) {
+            let email = card.emails.first().cloned().unwrap_or_default();
+            let name = if card.full_name.trim().is_empty() {
+                email.clone()
+            } else {
+                card.full_name.trim().to_string()
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let key = format!("{href}#{}", card.uid);
+            let ct = Contact {
+                id: format!("carddav-{}-{:016x}", self.account_id, fnv(&key)),
+                account_id: self.account_id.clone(),
+                remote_id: key,
+                display_name: name,
+                email,
+                phone: card.phones.first().cloned().unwrap_or_default(),
+                company: card.org,
+                job_title: card.title,
+                notes: card.note,
+                source: ContactSource::CardDav,
+            };
+            ids.insert(ct.id.clone());
+            store.upsert_contact(&ct)?;
+        }
+        Ok(ids)
     }
 
-    /// Syncs the events of all calendars at `url` for `[now - 60d, now + 365d]`.
+    /// Removes what is cached of the object `href` and not in `keep`. Of a calendar object
+    /// only what ends after `after` (the start of the sync window), if that is given: past
+    /// occurrences that the server no longer lists are history, not deletions.
+    fn drop_rows(
+        &self,
+        store: &MailStore,
+        kind: Collection,
+        href: &str,
+        keep: &HashSet<String>,
+        after: Option<DateTime<Utc>>,
+    ) -> Result<usize> {
+        match kind {
+            Collection::Calendar => {
+                store.delete_events_of_resource(&self.account_id, href, keep, after)
+            }
+            Collection::AddressBook => {
+                store.delete_contacts_of_resource(&self.account_id, href, keep)
+            }
+        }
+    }
+
+    /// Brings the cache up to date with one collection and returns whether anything was
+    /// asked of it beyond its change tag.
+    ///
+    /// - Change tag (`getctag`, else `sync-token`) as at the last sync: nothing to do.
+    /// - Otherwise the objects are listed with their ETags, only new and changed ones are
+    ///   downloaded (multiget), and those that are gone are removed from the cache.
+    /// - The first time, when most of it changed, when the multiget fails, and for a
+    ///   calendar once its time window has moved on by [`WINDOW_REFRESH_DAYS`] (occurrences
+    ///   of series enter it without any object changing), everything is downloaded in one
+    ///   request, as every sync did before.
+    ///
+    /// `seen` collects the ids of everything downloaded.
+    fn sync_collection(
+        &self,
+        store: &MailStore,
+        kind: Collection,
+        found: &Found,
+        stored: Option<&DavCollection>,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        seen: &mut HashSet<String>,
+    ) -> Result<bool> {
+        let kind_s = kind.as_db_str();
+        let window_from = window.map(|(from, _)| from);
+        let window_fresh = match (window_from, stored.and_then(|s| s.window_from)) {
+            (None, _) => true,
+            (Some(now), Some(then)) => (now - then).num_days().abs() < WINDOW_REFRESH_DAYS,
+            (Some(_), None) => false,
+        };
+        if let Some(stored) = stored {
+            if !found.ctag.is_empty() && found.ctag == stored.ctag && window_fresh {
+                return Ok(false);
+            }
+        }
+        let known = match stored {
+            Some(_) => store.dav_items(&self.account_id, kind_s, &found.url)?,
+            None => HashMap::new(),
+        };
+
+        let everything = |dav: &Self| -> Result<(Vec<Remote>, Vec<Remote>, bool)> {
+            let all = dav.fetch_all(&found.url, kind, window)?;
+            let listing = all.iter().map(Remote::clone_without_data).collect();
+            Ok((listing, all, true))
+        };
+        let (listing, fetched, full) = if stored.is_none() || !window_fresh {
+            everything(self)?
+        } else {
+            let listing = self.list_etags(&found.url, kind, window)?;
+            let changed: Vec<&str> = listing
+                .iter()
+                .filter(|r| r.etag.is_empty() || known.get(&r.href) != Some(&r.etag))
+                .map(|r| r.href.as_str())
+                .collect();
+            if changed.len() > MULTIGET_BATCH && changed.len() * 2 > listing.len() {
+                everything(self)?
+            } else if changed.is_empty() {
+                (listing, Vec::new(), false)
+            } else {
+                match self.multiget(&found.url, kind, window, &changed) {
+                    Ok(fetched) => (listing, fetched, false),
+                    Err(err) => {
+                        debug!(collection = %found.url, error = %err, "DAV multiget failed, downloading the collection");
+                        everything(self)?
+                    }
+                }
+            }
+        };
+
+        // The href an object is listed under is the one its rows are stored with; an answer
+        // may spell it differently (escaping, absolute address).
+        let listed: HashMap<String, &Remote> =
+            listing.iter().map(|r| (href_key(&r.href), r)).collect();
+        let mut items: HashMap<String, String> = listing
+            .iter()
+            .map(|r| {
+                // Unchanged objects keep their ETag; a changed one that is not downloaded
+                // below keeps none, so the next sync asks for it again.
+                let unchanged = !full && !r.etag.is_empty() && known.get(&r.href) == Some(&r.etag);
+                let etag = if unchanged {
+                    r.etag.clone()
+                } else {
+                    String::new()
+                };
+                (r.href.clone(), etag)
+            })
+            .collect();
+        for remote in &fetched {
+            let Some(data) = remote.data.as_deref() else {
+                continue;
+            };
+            let href = listed
+                .get(&href_key(&remote.href))
+                .map_or(remote.href.as_str(), |r| r.href.as_str());
+            let (ids, single) = match kind {
+                Collection::Calendar => self.store_calendar_object(store, href, data)?,
+                Collection::AddressBook => (self.store_address_object(store, href, data)?, true),
+            };
+            // A moved single event leaves no trace at its old time; of a series only what
+            // lies in the window is known anew.
+            let after = if single { None } else { window_from };
+            self.drop_rows(store, kind, href, &ids, after)?;
+            seen.extend(ids);
+            let etag = if remote.etag.is_empty() {
+                listed
+                    .get(&href_key(&remote.href))
+                    .map(|r| r.etag.clone())
+                    .unwrap_or_default()
+            } else {
+                remote.etag.clone()
+            };
+            items.insert(href.to_string(), etag);
+        }
+        // Gone from the server (or, for a calendar, from the window).
+        for href in known.keys().filter(|h| !items.contains_key(*h)) {
+            self.drop_rows(store, kind, href, &HashSet::new(), window_from)?;
+        }
+        // An object without a stored ETag is asked for again; the change tag alone would
+        // not bring us back to it.
+        let settled = items.values().all(|etag| !etag.is_empty());
+        store.save_dav_collection(
+            &self.account_id,
+            kind_s,
+            &DavCollection {
+                url: found.url.clone(),
+                ctag: if settled {
+                    found.ctag.clone()
+                } else {
+                    String::new()
+                },
+                window_from: if full {
+                    window_from
+                } else {
+                    stored.and_then(|s| s.window_from)
+                },
+            },
+            &items,
+        )?;
+        Ok(true)
+    }
+
+    /// Syncs every collection of `kind` at `url`; returns whether all of them could be
+    /// synced and how many were actually looked into.
+    fn sync_collections(
+        &self,
+        store: &MailStore,
+        url: &str,
+        kind: Collection,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) -> Result<(bool, usize, HashSet<String>)> {
+        let found = self.find_collections(url, kind)?;
+        if found.is_empty() {
+            let key = match kind {
+                Collection::Calendar => "mail.core.dav.no_calendar",
+                Collection::AddressBook => "mail.core.dav.no_address_book",
+            };
+            return Err(CoreError::Backend(tf(key, &[("url", url)])));
+        }
+        let kind_s = kind.as_db_str();
+        let stored = store.dav_collections(&self.account_id, kind_s)?;
+        let mut seen = HashSet::new();
+        let mut complete = true;
+        let mut looked_into = 0;
+        for col in &found {
+            let before = stored.iter().find(|s| s.url == col.url);
+            match self.sync_collection(store, kind, col, before, window, &mut seen) {
+                Ok(true) => looked_into += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    debug!(collection = %col.url, error = %err, "DAV collection skipped");
+                    complete = false;
+                }
+            }
+        }
+        // A calendar or address book that is no longer there (deleted, unsubscribed, or the
+        // account points elsewhere now): what was cached of it goes.
+        for gone in stored
+            .iter()
+            .filter(|s| !found.iter().any(|f| f.url == s.url))
+        {
+            for href in store.dav_items(&self.account_id, kind_s, &gone.url)?.keys() {
+                self.drop_rows(store, kind, href, &HashSet::new(), None)?;
+            }
+            store.delete_dav_collection(&self.account_id, kind_s, &gone.url)?;
+        }
+        Ok((complete && stored.is_empty(), looked_into, seen))
+    }
+
+    /// Syncs the events of all calendars at `url` for `[now - 60d, now + 365d]`; returns how
+    /// many events of that window are cached afterwards.
     pub fn sync_calendar(&self, store: &MailStore, url: &str) -> Result<usize> {
         let from = (Utc::now() - Duration::days(60))
             .date_naive()
@@ -250,121 +609,29 @@ impl DavClient {
             .unwrap_or_default()
             .and_utc();
         let to = from + Duration::days(60 + 366);
-        let calendars = self.find_collections(url, Collection::Calendar)?;
-        if calendars.is_empty() {
-            return Err(CoreError::Backend(tf(
-                "mail.core.dav.no_calendar",
-                &[("url", url)],
-            )));
-        }
-        let mut seen = HashSet::new();
-        let mut complete = true;
-        for cal in &calendars {
-            let objects = match self.calendar_objects(cal, from, to) {
-                Ok(o) => o,
-                Err(err) => {
-                    debug!(calendar = %cal, error = %err, "CalDAV calendar skipped");
-                    complete = false;
-                    continue;
-                }
-            };
-            for (href, ics) in objects {
-                for ev in parse_ics_events(&ics) {
-                    if ev.cancelled {
-                        continue;
-                    }
-                    let key = format!(
-                        "{href}#{}",
-                        ev.recurrence_id
-                            .clone()
-                            .unwrap_or_else(|| ev.start.to_rfc3339())
-                    );
-                    let event = CalendarEvent {
-                        id: format!("dav-{}-{:016x}", self.account_id, fnv(&key)),
-                        account_id: self.account_id.clone(),
-                        remote_id: key,
-                        title: if ev.summary.trim().is_empty() {
-                            t("mail.core.untitled")
-                        } else {
-                            ev.summary.trim().to_string()
-                        },
-                        start_at: ev.start,
-                        end_at: ev.end,
-                        location: ev.location,
-                        organizer_name: ev.organizer_name,
-                        organizer_email: ev.organizer_email,
-                        is_all_day: ev.all_day,
-                        response_status: EventResponseStatus::None,
-                        body_preview: ev.description.chars().take(2000).collect(),
-                        meeting_url: ev.url,
-                        reminder_minutes: None,
-                    };
-                    seen.insert(event.id.clone());
-                    store.upsert_event(&event)?;
-                }
-            }
-        }
-        if complete {
+        let (first_complete_sync, looked_into, seen) =
+            self.sync_collections(store, url, Collection::Calendar, Some((from, to)))?;
+        if first_complete_sync {
+            // A cache from before the sync state was stored: what it still holds of objects
+            // that are gone is not known to be anyone's. This once, compare with everything.
             store.prune_remote_events(&self.account_id, from, to, &seen)?;
         }
-        info!(account = %self.account_id, events = seen.len(), "synced CalDAV calendar");
-        Ok(seen.len())
+        let events = store.count_remote_events(&self.account_id, from, to)?;
+        info!(account = %self.account_id, events, calendars_changed = looked_into, "synced CalDAV calendar");
+        Ok(events)
     }
 
-    /// Syncs the contacts of all address books at `url`.
+    /// Syncs the contacts of all address books at `url`; returns how many are cached
+    /// afterwards.
     pub fn sync_contacts(&self, store: &MailStore, url: &str) -> Result<usize> {
-        let books = self.find_collections(url, Collection::AddressBook)?;
-        if books.is_empty() {
-            return Err(CoreError::Backend(tf(
-                "mail.core.dav.no_address_book",
-                &[("url", url)],
-            )));
-        }
-        let mut seen = HashSet::new();
-        let mut complete = true;
-        for book in &books {
-            let objects = match self.address_objects(book) {
-                Ok(o) => o,
-                Err(err) => {
-                    debug!(book = %book, error = %err, "CardDAV address book skipped");
-                    complete = false;
-                    continue;
-                }
-            };
-            for (href, vcf) in objects {
-                for card in parse_vcards(&vcf) {
-                    let email = card.emails.first().cloned().unwrap_or_default();
-                    let name = if card.full_name.trim().is_empty() {
-                        email.clone()
-                    } else {
-                        card.full_name.trim().to_string()
-                    };
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let key = format!("{href}#{}", card.uid);
-                    let ct = Contact {
-                        id: format!("carddav-{}-{:016x}", self.account_id, fnv(&key)),
-                        account_id: self.account_id.clone(),
-                        remote_id: key,
-                        display_name: name,
-                        email,
-                        phone: card.phones.first().cloned().unwrap_or_default(),
-                        company: card.org,
-                        job_title: card.title,
-                        notes: card.note,
-                        source: ContactSource::CardDav,
-                    };
-                    seen.insert(ct.id.clone());
-                    store.upsert_contact(&ct)?;
-                }
-            }
-        }
-        if complete {
+        let (first_complete_sync, looked_into, seen) =
+            self.sync_collections(store, url, Collection::AddressBook, None)?;
+        if first_complete_sync {
             store.prune_contacts(&self.account_id, ContactSource::CardDav, &seen)?;
         }
-        info!(account = %self.account_id, contacts = seen.len(), "synced CardDAV contacts");
-        Ok(seen.len())
+        let contacts = store.count_contacts(&self.account_id, ContactSource::CardDav)?;
+        info!(account = %self.account_id, contacts, books_changed = looked_into, "synced CardDAV contacts");
+        Ok(contacts)
     }
 
     /// The resource at `url` and its ETag (`None` once it is gone).
@@ -426,7 +693,8 @@ impl DavClient {
             .find_collections(url, Collection::Calendar)?
             .into_iter()
             .next()
-            .ok_or_else(|| CoreError::Backend(tf("mail.core.dav.no_calendar", &[("url", url)])))?;
+            .ok_or_else(|| CoreError::Backend(tf("mail.core.dav.no_calendar", &[("url", url)])))?
+            .url;
         let uid = format!("{}@vexel-mail", uuid::Uuid::new_v4());
         let ics = event_ics(&uid, draft, organizer);
         let target = resolve(
@@ -560,7 +828,8 @@ impl DavClient {
                     .next()
                     .ok_or_else(|| {
                         CoreError::Backend(tf("mail.core.dav.no_address_book", &[("url", url)]))
-                    })?;
+                    })?
+                    .url;
                 let uid = format!("{}@vexel-mail", uuid::Uuid::new_v4());
                 let target = resolve(
                     &format!("{}/", book.trim_end_matches('/')),
@@ -1131,16 +1400,182 @@ fn resolve(base: &str, href: &str) -> Result<String> {
         })
 }
 
-/// `(href, data)` of every response of a multistatus that carries `data_name`.
-fn multistatus_data(xml: &str, data_name: &str) -> Vec<(String, String)> {
+/// A calendar or address book the server has, and its change tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    url: String,
+    /// `getctag`, else `sync-token`; empty if the server gives neither (then every sync
+    /// lists the collection's ETags).
+    ctag: String,
+}
+
+/// An object as a multistatus answer describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Remote {
+    href: String,
+    /// Empty if the answer has none.
+    etag: String,
+    /// The object's content, if it was asked for and is there.
+    data: Option<String>,
+    is_collection: bool,
+}
+
+impl Remote {
+    fn clone_without_data(&self) -> Remote {
+        Remote {
+            href: self.href.clone(),
+            etag: self.etag.clone(),
+            data: None,
+            is_collection: self.is_collection,
+        }
+    }
+}
+
+/// Objects asked for in one multiget.
+const MULTIGET_BATCH: usize = 50;
+/// A calendar is downloaded in full again once its time window has moved this far.
+const WINDOW_REFRESH_DAYS: i64 = 7;
+
+/// What tells a collection's kind and whether it changed.
+const COLLECTION_PROPS: &str = "<d:resourcetype/><cs:getctag/><d:sync-token/>";
+
+fn propfind(props: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/"><d:prop>{props}</d:prop></d:propfind>"#
+    )
+}
+
+fn event_filter(from: DateTime<Utc>, to: DateTime<Utc>) -> String {
+    format!(
+        r#"<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="{}" end="{}"/></c:comp-filter></c:comp-filter></c:filter>"#,
+        from.format("%Y%m%dT%H%M%SZ"),
+        to.format("%Y%m%dT%H%M%SZ")
+    )
+}
+
+fn calendar_data_prop(from: DateTime<Utc>, to: DateTime<Utc>) -> String {
+    format!(
+        r#"<c:calendar-data><c:expand start="{}" end="{}"/></c:calendar-data>"#,
+        from.format("%Y%m%dT%H%M%SZ"),
+        to.format("%Y%m%dT%H%M%SZ")
+    )
+}
+
+impl Collection {
+    fn as_db_str(self) -> &'static str {
+        match self {
+            Collection::Calendar => "calendar",
+            Collection::AddressBook => "addressbook",
+        }
+    }
+}
+
+/// The collections of `kind` a PROPFIND answer (given by `at`) describes.
+fn collections_in(xml: &str, at: &str, kind: Collection) -> Result<Vec<Found>> {
+    let marker = match kind {
+        Collection::Calendar => "calendar",
+        Collection::AddressBook => "addressbook",
+    };
+    let mut out: Vec<Found> = Vec::new();
+    for resp in xml_elements(xml, "response") {
+        let Some(href) = xml_elements(resp, "href").first().map(|h| xml_unescape(h)) else {
+            continue;
+        };
+        let is_kind = xml_elements(resp, "resourcetype")
+            .first()
+            .is_some_and(|rt| xml_has_element(rt, marker));
+        if !is_kind {
+            continue;
+        }
+        let url = resolve(at, href.trim())?;
+        if out.iter().any(|f| f.url == url) {
+            continue;
+        }
+        let prop = |name: &str| {
+            xml_elements(resp, name)
+                .first()
+                .map(|v| xml_unescape(v).trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        out.push(Found {
+            url,
+            ctag: prop("getctag")
+                .or_else(|| prop("sync-token"))
+                .unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
+/// Every response of a multistatus: its href, ETag and, if `data_name` is not empty, the
+/// content of that property.
+fn multistatus_items(xml: &str, data_name: &str) -> Vec<Remote> {
     xml_elements(xml, "response")
         .into_iter()
         .filter_map(|resp| {
             let href = xml_unescape(xml_elements(resp, "href").first()?.trim());
-            let data = xml_unescape(xml_elements(resp, data_name).first()?);
-            (!data.trim().is_empty()).then_some((href, data))
+            let etag = xml_elements(resp, "getetag")
+                .first()
+                .map(|e| xml_unescape(e).trim().to_string())
+                .unwrap_or_default();
+            let data = (!data_name.is_empty())
+                .then(|| {
+                    xml_elements(resp, data_name)
+                        .first()
+                        .map(|d| xml_unescape(d))
+                })
+                .flatten()
+                .filter(|d| !d.trim().is_empty());
+            let is_collection = xml_elements(resp, "resourcetype")
+                .first()
+                .is_some_and(|rt| xml_has_element(rt, "collection"));
+            Some(Remote {
+                href,
+                etag,
+                data,
+                is_collection,
+            })
         })
         .collect()
+}
+
+/// An href in a form that compares equal however the server spells it: the path alone,
+/// percent-escapes resolved, without a trailing slash.
+fn href_key(href: &str) -> String {
+    let path = match url::Url::parse(href) {
+        Ok(u) => u.path().to_string(),
+        Err(_) => href.split(['?', '#']).next().unwrap_or(href).to_string(),
+    };
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn first_href_in(xml: &str, prop: &str) -> Option<String> {
@@ -1383,10 +1818,11 @@ mod tests {
     fn xml_elements_ignore_prefixes() {
         let xml = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/cal/a.ics</d:href><d:propstat><d:prop><cal:calendar-data>BEGIN:VCALENDAR&#13;
 X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:D="DAV:"><D:href>/cal/b.ics</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar xmlns:C="urn:ietf:params:xml:ns:caldav"/></D:resourcetype></D:prop></D:propstat></D:response></d:multistatus>"#;
-        let data = multistatus_data(xml, "calendar-data");
-        assert_eq!(data.len(), 1);
-        assert_eq!(data[0].0, "/cal/a.ics");
-        assert_eq!(data[0].1, "BEGIN:VCALENDAR\r\nX&Y");
+        let data = multistatus_items(xml, "calendar-data");
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0].href, "/cal/a.ics");
+        assert_eq!(data[0].data.as_deref(), Some("BEGIN:VCALENDAR\r\nX&Y"));
+        assert!(data[1].data.is_none() && data[1].is_collection);
         let resps = xml_elements(xml, "response");
         assert_eq!(resps.len(), 2);
         assert!(xml_has_element(
@@ -1664,11 +2100,21 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
                 "Location: /dav/calendars/user/\r\n",
                 "",
             ),
+            // The address the redirect led to is a plain collection …
+            answer(
+                "207 Multi-Status",
+                "",
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/calendars/user/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response></d:multistatus>"#,
+            ),
+            // … with the calendars in it.
             answer("207 Multi-Status", "", listing),
         ]);
-        let found = client()
+        let found: Vec<String> = client()
             .find_collections(&format!("{base}/.well-known/caldav"), Collection::Calendar)
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .map(|f| f.url)
+            .collect();
         assert_eq!(
             found,
             vec![
@@ -1678,7 +2124,423 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
         );
         let seen = server.join().unwrap();
         assert!(seen[1].starts_with("PROPFIND /dav/calendars/user/ "));
-        assert!(seen[1].to_lowercase().contains("\r\ndepth: 1\r\n"));
+        assert!(seen[1].to_lowercase().contains("\r\ndepth: 0\r\n"));
+        assert!(seen[2].starts_with("PROPFIND /dav/calendars/user/ "));
+        assert!(seen[2].to_lowercase().contains("\r\ndepth: 1\r\n"));
+    }
+
+    /// A multistatus answer made of `responses`.
+    fn multistatus(responses: &[String]) -> String {
+        crate::http::tests::answer(
+            "207 Multi-Status",
+            "",
+            &format!(
+                r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/">{}</d:multistatus>"#,
+                responses.concat()
+            ),
+        )
+    }
+
+    /// A collection in a PROPFIND answer: `kind` is `c:calendar`, `card:addressbook` or
+    /// empty for a plain collection.
+    fn collection_response(href: &str, kind: &str, ctag: &str) -> String {
+        let kind = if kind.is_empty() {
+            String::new()
+        } else {
+            format!("<{kind}/>")
+        };
+        format!(
+            "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/>{kind}</d:resourcetype><cs:getctag>{ctag}</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:sync-token/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>"
+        )
+    }
+
+    /// An object in a REPORT/PROPFIND answer, with its content under `data_tag` if given.
+    fn object_response(href: &str, etag: &str, data: Option<(&str, &str)>) -> String {
+        let data = data
+            .map(|(tag, text)| format!("<{tag}>{}</{tag}>", xml_escape(text)))
+            .unwrap_or_default();
+        format!(
+            "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:getetag>{etag}</d:getetag><d:resourcetype/>{data}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+        )
+    }
+
+    /// A one-hour event `days` from today.
+    fn ics(uid: &str, summary: &str, days: i64) -> String {
+        let day = (Utc::now() + Duration::days(days)).format("%Y%m%d");
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART:{day}T090000Z\r\nDTEND:{day}T100000Z\r\nSUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    fn vcf(uid: &str, name: &str) -> String {
+        format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:{name}\r\nEMAIL:{uid}@example.com\r\nEND:VCARD\r\n"
+        )
+    }
+
+    fn store_with_account() -> MailStore {
+        let store = MailStore::open_in_memory().unwrap();
+        store
+            .upsert_account(&crate::model::Account {
+                id: "a".into(),
+                name: "A".into(),
+                email: "user@example.org".into(),
+                protocol: crate::model::ProtocolKind::Imap,
+                host: "imap.example.org".into(),
+                enabled: true,
+            })
+            .unwrap();
+        store
+    }
+
+    fn titles(store: &MailStore) -> Vec<String> {
+        let mut t: Vec<String> = store
+            .list_events("")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
+        t.sort();
+        t
+    }
+
+    fn names(store: &MailStore) -> Vec<String> {
+        let mut n: Vec<String> = store
+            .list_contacts("")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.display_name)
+            .collect();
+        n.sort();
+        n
+    }
+
+    #[test]
+    fn calendars_are_skipped_while_unchanged_and_then_only_changes_are_downloaded() {
+        use crate::http::tests::serve;
+        let cal = "c:calendar-data";
+        let home = |work_ctag: &str| {
+            vec![
+                // The address is a plain collection …
+                multistatus(&[collection_response("/cal/", "", "")]),
+                // … holding two calendars.
+                multistatus(&[
+                    collection_response("/cal/", "", ""),
+                    collection_response("/cal/work/", "c:calendar", work_ctag),
+                    collection_response("/cal/home/", "c:calendar", "h1"),
+                ]),
+            ]
+        };
+        let mut answers = home("w1");
+        // Round 1: nothing known, both calendars in full.
+        answers.push(multistatus(&[
+            object_response(
+                "/cal/work/a.ics",
+                "\"a1\"",
+                Some((cal, &ics("a", "Alpha", 1))),
+            ),
+            object_response(
+                "/cal/work/b.ics",
+                "\"b1\"",
+                Some((cal, &ics("b", "Beta", 2))),
+            ),
+        ]));
+        answers.push(multistatus(&[object_response(
+            "/cal/home/h.ics",
+            "\"h1\"",
+            Some((cal, &ics("h", "Heim", 3))),
+        )]));
+        // Round 2: the change tags are the same.
+        answers.extend(home("w1"));
+        // Round 3: "work" changed. Its ETags: a changed, c is new, b is gone.
+        answers.extend(home("w2"));
+        answers.push(multistatus(&[
+            object_response("/cal/work/a.ics", "\"a2\"", None),
+            object_response("/cal/work/c.ics", "\"c1\"", None),
+        ]));
+        answers.push(multistatus(&[
+            object_response(
+                "/cal/work/a.ics",
+                "\"a2\"",
+                Some((cal, &ics("a", "Alpha neu", 5))),
+            ),
+            // Spelled as an absolute address: still the object that was listed.
+            object_response(
+                "https://dav.example.org/cal/work/c.ics",
+                "\"c1\"",
+                Some((cal, &ics("c", "Gamma", 6))),
+            ),
+        ]));
+        let (base, server) = serve(answers);
+        let url = format!("{base}/cal/");
+        let store = store_with_account();
+        let dav = client();
+        // Made here and not on the server: no sync may take it away.
+        store
+            .upsert_event(&CalendarEvent {
+                id: "local-1".into(),
+                remote_id: String::new(),
+                title: "Lokal".into(),
+                start_at: Utc::now() + Duration::days(1),
+                end_at: Utc::now() + Duration::days(1) + Duration::hours(1),
+                ..cached("", "2026-12-14T09:00:00Z", "2026-12-14T10:00:00Z")
+            })
+            .unwrap();
+
+        assert_eq!(dav.sync_calendar(&store, &url).unwrap(), 3);
+        assert_eq!(titles(&store), ["Alpha", "Beta", "Heim", "Lokal"]);
+        assert_eq!(dav.sync_calendar(&store, &url).unwrap(), 3);
+        assert_eq!(titles(&store), ["Alpha", "Beta", "Heim", "Lokal"]);
+        assert_eq!(dav.sync_calendar(&store, &url).unwrap(), 3);
+        assert_eq!(titles(&store), ["Alpha neu", "Gamma", "Heim", "Lokal"]);
+
+        let seen = server.join().unwrap();
+        let heads: Vec<&str> = seen
+            .iter()
+            .map(|r| r.split(" HTTP").next().unwrap())
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "PROPFIND /cal/",
+                "PROPFIND /cal/",
+                "REPORT /cal/work/",
+                "REPORT /cal/home/",
+                // Round 2: discovery only.
+                "PROPFIND /cal/",
+                "PROPFIND /cal/",
+                // Round 3: the listing and one multiget of the changed calendar.
+                "PROPFIND /cal/",
+                "PROPFIND /cal/",
+                "REPORT /cal/work/",
+                "REPORT /cal/work/",
+            ]
+        );
+        assert!(seen[1].contains("getctag") && seen[1].contains("sync-token"));
+        assert!(seen[2].contains("<c:calendar-data>") && seen[2].contains("<c:time-range"));
+        let listing = &seen[8];
+        assert!(listing.contains("calendar-query") && listing.contains("<d:getetag/>"));
+        assert!(!listing.contains("calendar-data"), "ETags only: {listing}");
+        let multiget = &seen[9];
+        assert!(multiget.contains("<c:calendar-multiget"));
+        assert!(multiget.contains("<c:expand "));
+        assert!(
+            multiget.contains("<d:href>/cal/work/a.ics</d:href><d:href>/cal/work/c.ics</d:href>")
+        );
+        assert!(!multiget.contains("b.ics") && !multiget.contains("h.ics"));
+
+        let state = store.dav_collections("a", "calendar").unwrap();
+        assert_eq!(state.len(), 2);
+        assert_eq!(state[1].ctag, "w2");
+        let items = store.dav_items("a", "calendar", &state[1].url).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items["/cal/work/a.ics"], "\"a2\"");
+        assert_eq!(items["/cal/work/c.ics"], "\"c1\"");
+    }
+
+    #[test]
+    fn an_address_book_downloads_changed_cards_only_and_falls_back_without_multiget() {
+        use crate::http::tests::{answer, serve};
+        let card = "card:address-data";
+        let book =
+            |ctag: &str| multistatus(&[collection_response("/book/", "card:addressbook", ctag)]);
+        let (base, server) = serve(vec![
+            // Round 1: the address is the book itself; all of it.
+            book("1"),
+            multistatus(&[
+                object_response("/book/a.vcf", "\"a1\"", Some((card, &vcf("a", "Anna")))),
+                object_response("/book/b.vcf", "\"b1\"", Some((card, &vcf("b", "Bob")))),
+            ]),
+            // Round 2: changed. a has a new ETag, c is new, b is gone.
+            book("2"),
+            multistatus(&[
+                collection_response("/book/", "card:addressbook", "2"),
+                object_response("/book/a.vcf", "\"a2\"", None),
+                object_response("/book/c%20d.vcf", "\"c1\"", None),
+            ]),
+            multistatus(&[
+                object_response("/book/a.vcf", "\"a2\"", Some((card, &vcf("a", "Anna Neu")))),
+                object_response("/book/c%20d.vcf", "\"c1\"", Some((card, &vcf("c", "Carl")))),
+            ]),
+            // Round 3: unchanged.
+            book("2"),
+            // Round 4: changed again, and this server answers no multiget: all in one query.
+            book("3"),
+            multistatus(&[
+                collection_response("/book/", "card:addressbook", "3"),
+                object_response("/book/a.vcf", "\"a2\"", None),
+                object_response("/book/c%20d.vcf", "\"c2\"", None),
+            ]),
+            answer("501 Not Implemented", "", ""),
+            multistatus(&[
+                object_response("/book/a.vcf", "\"a2\"", Some((card, &vcf("a", "Anna Neu")))),
+                object_response(
+                    "/book/c%20d.vcf",
+                    "\"c2\"",
+                    Some((card, &vcf("c", "Carla"))),
+                ),
+            ]),
+        ]);
+        let url = format!("{base}/book/");
+        let store = store_with_account();
+        let dav = client();
+        store
+            .upsert_contact(&Contact {
+                id: "local".into(),
+                account_id: "a".into(),
+                remote_id: String::new(),
+                display_name: "Lokal".into(),
+                email: "lokal@example.com".into(),
+                phone: String::new(),
+                company: String::new(),
+                job_title: String::new(),
+                notes: String::new(),
+                source: ContactSource::Local,
+            })
+            .unwrap();
+
+        assert_eq!(dav.sync_contacts(&store, &url).unwrap(), 2);
+        assert_eq!(names(&store), ["Anna", "Bob", "Lokal"]);
+        assert_eq!(dav.sync_contacts(&store, &url).unwrap(), 2);
+        assert_eq!(names(&store), ["Anna Neu", "Carl", "Lokal"]);
+        assert_eq!(dav.sync_contacts(&store, &url).unwrap(), 2);
+        assert_eq!(dav.sync_contacts(&store, &url).unwrap(), 2);
+        assert_eq!(names(&store), ["Anna Neu", "Carla", "Lokal"]);
+
+        let seen = server.join().unwrap();
+        let heads: Vec<String> = seen
+            .iter()
+            .map(|r| {
+                let line = r.split(" HTTP").next().unwrap();
+                let depth = r.to_lowercase().contains("\r\ndepth: 1\r\n");
+                format!("{line} {}", if depth { 1 } else { 0 })
+            })
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "PROPFIND /book/ 0",
+                "REPORT /book/ 1",
+                "PROPFIND /book/ 0",
+                "PROPFIND /book/ 1",
+                "REPORT /book/ 1",
+                "PROPFIND /book/ 0",
+                "PROPFIND /book/ 0",
+                "PROPFIND /book/ 1",
+                "REPORT /book/ 1",
+                "REPORT /book/ 1",
+            ]
+        );
+        assert!(seen[1].contains("addressbook-query"));
+        assert!(seen[4].contains("addressbook-multiget"));
+        assert!(seen[4].contains("<d:href>/book/a.vcf</d:href><d:href>/book/c%20d.vcf</d:href>"));
+        assert!(seen[8].contains("addressbook-multiget") && !seen[8].contains("a.vcf"));
+        assert!(seen[9].contains("addressbook-query"));
+        let state = store.dav_collections("a", "addressbook").unwrap();
+        assert_eq!(state[0].ctag, "3");
+        assert_eq!(
+            store.dav_items("a", "addressbook", &state[0].url).unwrap()["/book/c%20d.vcf"],
+            "\"c2\""
+        );
+    }
+
+    #[test]
+    fn a_cache_from_before_the_sync_state_is_taken_over_and_a_moved_window_downloads_again() {
+        use crate::http::tests::serve;
+        let cal = "c:calendar-data";
+        let calendar =
+            |ctag: &str| multistatus(&[collection_response("/cal/work/", "c:calendar", ctag)]);
+        let full = || {
+            multistatus(&[object_response(
+                "/cal/work/a.ics",
+                "\"a1\"",
+                Some((cal, &ics("a", "Alpha", 1))),
+            )])
+        };
+        let (base, server) = serve(vec![
+            calendar("w1"),
+            full(),
+            // Same change tag a week later: the window moved, so everything once more.
+            calendar("w1"),
+            full(),
+            // The account points to another calendar now: the old one's events go.
+            multistatus(&[collection_response("/other/", "c:calendar", "o1")]),
+            multistatus(&[]),
+        ]);
+        // What the previous version left: an event whose object was deleted on the server
+        // since, and one that only exists here.
+        let path = crate::store::tests::v1_cache(&[]);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let start = (Utc::now() + Duration::days(1)).to_rfc3339();
+            let end = (Utc::now() + Duration::days(1) + Duration::hours(1)).to_rfc3339();
+            for (id, remote_id, title) in [
+                ("dav-a-old", "/cal/work/gone.ics#x", "Geist"),
+                ("local-1", "", "Lokal"),
+            ] {
+                conn.execute(
+                    "INSERT INTO events (id, account_id, remote_id, title, start_at, end_at)
+                     VALUES (?1, 'a', ?2, ?3, ?4, ?5)",
+                    rusqlite::params![id, remote_id, title, start, end],
+                )
+                .unwrap();
+            }
+        }
+        let store = MailStore::open(&path).unwrap();
+        assert!(store.dav_collections("a", "calendar").unwrap().is_empty());
+        assert_eq!(titles(&store), ["Geist", "Lokal"]);
+        let dav = client();
+        let url = format!("{base}/cal/work/");
+
+        assert_eq!(dav.sync_calendar(&store, &url).unwrap(), 1);
+        assert_eq!(titles(&store), ["Alpha", "Lokal"]);
+        let mut state = store.dav_collections("a", "calendar").unwrap().remove(0);
+        assert_eq!(state.ctag, "w1");
+        let items = store.dav_items("a", "calendar", &state.url).unwrap();
+
+        state.window_from = state
+            .window_from
+            .map(|w| w - Duration::days(WINDOW_REFRESH_DAYS + 1));
+        store
+            .save_dav_collection("a", "calendar", &state, &items)
+            .unwrap();
+        assert_eq!(dav.sync_calendar(&store, &url).unwrap(), 1);
+        let refreshed = store.dav_collections("a", "calendar").unwrap().remove(0);
+        assert!(refreshed.window_from > state.window_from);
+
+        assert_eq!(
+            dav.sync_calendar(&store, &format!("{base}/other/"))
+                .unwrap(),
+            0
+        );
+        assert_eq!(titles(&store), ["Lokal"]);
+        let state = store.dav_collections("a", "calendar").unwrap();
+        assert_eq!(state.len(), 1);
+        assert!(state[0].url.ends_with("/other/"));
+
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 6);
+        assert!(seen[3].contains("<c:calendar-data>"), "{}", seen[3]);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hrefs_compare_however_they_are_spelled() {
+        assert_eq!(href_key("/book/c%20d.vcf"), "/book/c d.vcf");
+        assert_eq!(
+            href_key("https://dav.example.org/book/c%20d.vcf"),
+            "/book/c d.vcf"
+        );
+        assert_eq!(href_key("/cal/work/"), href_key("/cal/work"));
+        assert_ne!(href_key("/cal/work/a.ics"), href_key("/cal/work/b.ics"));
+        let items = multistatus_items(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/b/a.vcf</d:href><d:propstat><d:prop><d:getetag>"e&amp;1"</d:getetag></d:prop></d:propstat></d:response><d:response><d:href>/b/gone.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response></d:multistatus>"#,
+            "address-data",
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].etag, "\"e&1\"");
+        assert!(items.iter().all(|r| r.data.is_none() && !r.is_collection));
     }
 
     #[test]
