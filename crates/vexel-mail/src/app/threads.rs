@@ -2,12 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Duration, Utc};
-use vexel_mail_core::model::is_no_subject_label;
-use vexel_mail_core::{conversation_subject, Message};
-
-/// Subject-only matches further apart than this are different conversations ("Rechnung").
-const SUBJECT_WINDOW_DAYS: i64 = 90;
+use vexel_mail_core::Message;
 
 /// The grouped list: one row per conversation (its newest mail, with the unread/flag state of
 /// the whole conversation for display), and for each row the ids of the mails it hides.
@@ -16,53 +11,32 @@ pub(crate) struct Grouped {
     pub members: HashMap<String, Vec<String>>,
 }
 
-/// Groups `messages` (newest first) by conversation: mails linked by their thread headers
-/// (`roots`: message id → conversation root), else mails with the same subject without
-/// Re:/AW:/WG: in the same account within 90 days of each other. Very short or missing
-/// subjects are not grouped by subject.
-pub(crate) fn group(messages: Vec<(Message, usize)>, roots: &HashMap<String, String>) -> Grouped {
+/// Groups `messages` (newest first) by conversation: `threads` maps a message id to the
+/// conversation the cache worked out for it (`MailStore::thread_roots`: by the mails'
+/// reference headers, the subject only for replies that name no other mail). Nothing is
+/// grouped by subject here: what one row hides is what an action on it changes.
+pub(crate) fn group(messages: Vec<(Message, usize)>, threads: &HashMap<String, String>) -> Grouped {
     let mut rows: Vec<(Message, usize)> = Vec::with_capacity(messages.len());
     let mut members: HashMap<String, Vec<String>> = HashMap::new();
-    let mut oldest: Vec<DateTime<Utc>> = Vec::new();
-    let mut by_root: HashMap<(String, String), usize> = HashMap::new();
-    let mut by_subject: HashMap<(String, String), usize> = HashMap::new();
+    let mut by_thread: HashMap<(String, String), usize> = HashMap::new();
     for (msg, att_count) in messages {
-        let root_key = roots
+        let key = threads
             .get(&msg.id)
-            .map(|r| (msg.account_id.clone(), r.clone()));
-        let core = conversation_subject(&msg.subject);
-        let subject_key = (core.chars().count() >= 4 && !is_no_subject_label(&core))
-            .then(|| (msg.account_id.clone(), core.to_lowercase()));
-        let found = root_key
-            .as_ref()
-            .and_then(|k| by_root.get(k).copied())
-            .or_else(|| {
-                subject_key
-                    .as_ref()
-                    .and_then(|k| by_subject.get(k).copied())
-                    .filter(|&i| oldest[i] - msg.received_at <= Duration::days(SUBJECT_WINDOW_DAYS))
-            });
-        let idx = match found {
+            .map(|t| (msg.account_id.clone(), t.clone()));
+        match key.as_ref().and_then(|k| by_thread.get(k).copied()) {
             Some(i) => {
                 let (rep, rep_att) = &mut rows[i];
                 rep.unread |= msg.unread;
                 rep.flagged |= msg.flagged;
                 *rep_att += att_count;
-                oldest[i] = oldest[i].min(msg.received_at);
                 members.entry(rep.id.clone()).or_default().push(msg.id);
-                i
             }
             None => {
-                oldest.push(msg.received_at);
+                if let Some(k) = key {
+                    by_thread.insert(k, rows.len());
+                }
                 rows.push((msg, att_count));
-                rows.len() - 1
             }
-        };
-        if let Some(k) = root_key {
-            by_root.entry(k).or_insert(idx);
-        }
-        if let Some(k) = subject_key {
-            by_subject.insert(k, idx);
         }
     }
     Grouped { rows, members }
@@ -71,6 +45,7 @@ pub(crate) fn group(messages: Vec<(Message, usize)>, roots: &HashMap<String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{DateTime, Duration, Utc};
 
     fn base() -> Message {
         let store = vexel_mail_core::MailStore::open_in_memory().unwrap();
@@ -98,35 +73,42 @@ mod tests {
     }
 
     #[test]
-    fn groups_by_headers_then_by_guarded_subject() {
+    fn groups_by_the_stored_conversation_and_never_by_subject() {
         let list = vec![
             mail("1", "Re: Angebot Q1", 0, true),
-            mail("2", "Hi", 1, false),
+            mail("2", "Rechnung", 1, false),
             mail("3", "Angebot Q1", 2, false),
-            mail("4", "Hi", 3, false),
+            mail("4", "Rechnung", 3, false),
             mail("5", "Andere Sache", 4, false),
-            mail("6", "Rechnung", 5, false),
-            mail("7", "Rechnung", 400, false),
+            mail("6", "Ohne Eintrag", 5, false),
+            mail("7", "Ohne Eintrag", 6, false),
         ];
-        let roots = HashMap::from([
-            ("1".to_string(), "<r1>".to_string()),
-            ("5".to_string(), "<r1>".to_string()),
-        ]);
-        let g = group(list, &roots);
+        let threads: HashMap<String, String> = [
+            ("1", "t1"),
+            ("2", "t2"),
+            ("3", "t1"),
+            ("4", "t4"),
+            ("5", "t1"),
+        ]
+        .into_iter()
+        .map(|(id, t)| (id.to_string(), t.to_string()))
+        .collect();
+        let g = group(list, &threads);
         let ids: Vec<&str> = g.rows.iter().map(|(m, _)| m.id.as_str()).collect();
         assert_eq!(ids, vec!["1", "2", "4", "6", "7"]);
         assert_eq!(g.members["1"], vec!["3", "5"]);
+        assert_eq!(g.members.len(), 1, "only the linked mails are hidden");
         assert!(
             g.rows[0].0.unread,
             "a conversation with an unread mail shows unread"
         );
         assert!(
             !g.members.contains_key("2"),
-            "short subjects are not grouped"
+            "two invoices with the same subject are two rows"
         );
         assert!(
             !g.members.contains_key("6"),
-            "same subject a year apart is another matter"
+            "mails the cache has no conversation for stand alone"
         );
     }
 }

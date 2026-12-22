@@ -27,6 +27,7 @@ use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, Proto
 use crate::outgoing_html::{build_outgoing_body, OutgoingBody};
 use crate::secrets::CredentialStore;
 use crate::store::MailStore;
+use crate::threads::ThreadLinks;
 
 type ImapSession = imap::Session<ImapStream<TlsStream<TcpStream>>>;
 
@@ -568,10 +569,15 @@ impl ImapBackend {
                     }
                 }
 
-                let thread_ids = parsed
-                    .message_id
-                    .clone()
-                    .map(|mid| (mid, parsed.references.join(" ")));
+                // Even without a Message-ID the references say which conversation it is.
+                let links =
+                    (parsed.message_id.is_some() || !parsed.references.is_empty()).then(|| {
+                        ThreadLinks {
+                            message_id: parsed.message_id.clone().unwrap_or_default(),
+                            references: parsed.references.join(" "),
+                            conversation: None,
+                        }
+                    });
                 let msg = Message {
                     id: msg_id,
                     account_id: self.cfg.id.clone(),
@@ -602,10 +608,7 @@ impl ImapBackend {
                     list_unsubscribe: parsed.list_unsubscribe,
                     raw_headers: parsed.raw_headers,
                 };
-                store.upsert_message(&msg)?;
-                if let Some((mid, refs)) = thread_ids {
-                    store.set_thread_headers(&msg.id, &mid, &refs)?;
-                }
+                store.upsert_message_linked(&msg, links.as_ref())?;
                 fetched += 1;
             }
         }

@@ -16,6 +16,7 @@ pub mod outgoing_html;
 pub mod rich_html;
 pub mod secrets;
 pub mod store;
+pub mod threads;
 
 pub use backend::{seed_demo_data_if_empty, SyncSummary};
 pub use config::{
@@ -47,3 +48,4 @@ pub use rich_html::{
 };
 pub use secrets::{CredentialStore, SecretStorageKind};
 pub use store::MailStore;
+pub use threads::ThreadLinks;

@@ -639,6 +639,19 @@ pub fn conversation_subject(subject: &str) -> String {
     s.to_lowercase()
 }
 
+/// The key under which mails without reference headers may be put into a conversation by
+/// subject, and whether `subject` is a reply or forward (had a Re:/AW:/Fwd:/WG: prefix).
+/// The key is empty when the subject says too little to go by: missing or very short.
+pub fn subject_thread_key(subject: &str) -> (String, bool) {
+    let core = conversation_subject(subject);
+    let is_reply = core != subject.trim().to_lowercase();
+    if core.chars().count() < 4 || is_no_subject_label(&core) {
+        (String::new(), is_reply)
+    } else {
+        (core, is_reply)
+    }
+}
+
 /// Whether a recipient as typed ("a@b.de" or "Name <a@b.de>") holds a usable address:
 /// one `@` with something on both sides and no blanks. Catches typos like "anna" or
 /// "anna@" before the server rejects the mail.
@@ -1373,6 +1386,16 @@ mod subject_tests {
         assert_eq!(conversation_subject("Re: re: Fwd: Ärger"), "ärger");
         assert_eq!(conversation_subject("Review: Plan"), "review: plan");
         assert_eq!(conversation_subject("  Angebot "), "angebot");
+        assert_eq!(
+            subject_thread_key("AW: Angebot Q1"),
+            ("angebot q1".into(), true)
+        );
+        assert_eq!(
+            subject_thread_key(" Angebot Q1 "),
+            ("angebot q1".into(), false)
+        );
+        assert_eq!(subject_thread_key("Re: Hi"), (String::new(), true));
+        assert_eq!(subject_thread_key("(Kein Betreff)"), (String::new(), false));
     }
 
     #[test]

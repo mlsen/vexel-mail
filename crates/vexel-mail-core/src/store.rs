@@ -12,6 +12,7 @@ use crate::model::{
     FolderRole, FolderSelection, ListFilter, MailboxCounts, MeetingInvite, Message, OutboxItem,
     OutboxKind, OutgoingDraft, ProtocolKind,
 };
+use crate::threads::ThreadLinks;
 
 /// Rows the mail list shows before "Ältere laden" is used.
 pub const DEFAULT_LIST_LIMIT: usize = 250;
@@ -60,7 +61,7 @@ const SQL_COUNT_SENT: &str =
 const SQL_RULES_UNCHECKED: &str = "SELECT id FROM messages WHERE rules_checked = 0";
 
 pub struct MailStore {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl MailStore {
@@ -308,6 +309,13 @@ impl MailStore {
             )",
             [],
         )?;
+        // The server's own conversation id (Microsoft Graph), beside the RFC 5322 ids.
+        let _ = self.conn.execute(
+            "ALTER TABLE message_thread_headers ADD COLUMN conversation_key TEXT",
+            [],
+        );
+        // Which conversation each mail belongs to (see `threads`).
+        self.conn.execute_batch(crate::threads::SCHEMA)?;
         // `messages_fts.message_id` is UNINDEXED, so deleting FTS rows by it scanned the whole
         // FTS table on every upsert/delete (quadratic initial sync). Remember each message's FTS
         // rowid instead; existing databases get their FTS table rebuilt once.
@@ -343,6 +351,26 @@ impl MailStore {
         if version < 1 {
             self.repair_html_in_plain_bodies()?;
             self.conn.execute_batch("PRAGMA user_version = 1")?;
+        }
+        if version < 2 {
+            // Conversations used to be worked out from subjects when the list was shown; now
+            // each mail's conversation is stored. Work them out once for what is cached.
+            // The window and the daemon may both get here: the second one waits (a large
+            // cache takes a few seconds) and finds it done.
+            self.conn
+                .busy_timeout(std::time::Duration::from_secs(120))?;
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let current: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if current < 2 {
+                crate::threads::rebuild(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 2")?;
+            }
+            tx.commit()?;
+            self.conn
+                .busy_timeout(std::time::Duration::from_millis(5000))?;
         }
 
         Ok(())
@@ -418,135 +446,6 @@ impl MailStore {
             ],
         )?;
         Ok(())
-    }
-
-    /// Stores the `Message-ID` (and `References`, space separated, without brackets) of a mail.
-    pub fn set_thread_headers(
-        &self,
-        message_id: &str,
-        rfc_message_id: &str,
-        refs: &str,
-    ) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO message_thread_headers (message_id, rfc_message_id, refs) VALUES (?1, ?2, ?3)
-             ON CONFLICT(message_id) DO UPDATE SET rfc_message_id = excluded.rfc_message_id, refs = excluded.refs",
-            params![message_id, rfc_message_id, refs],
-        )?;
-        Ok(())
-    }
-
-    /// The other mails of `message_id`'s conversation (oldest first, at most `limit`, the most
-    /// recent ones): linked by Message-ID/References, else by the same subject without
-    /// Re:/AW:/WG: prefixes in the same account within 90 days. Trash and junk are left out.
-    pub fn conversation_of(&self, message_id: &str, limit: usize) -> Result<Vec<Message>> {
-        let Some(msg) = self.get_message(message_id)? else {
-            return Ok(Vec::new());
-        };
-        let mut ids: HashSet<String> = HashSet::new();
-
-        if let Some((own, refs)) = self.thread_headers(message_id)? {
-            let mut known: Vec<String> = refs.split_whitespace().map(str::to_string).collect();
-            if !own.is_empty() {
-                known.push(own.clone());
-            }
-            let root = known.first().cloned().unwrap_or_default();
-            if !root.is_empty() {
-                let placeholders = vec!["?"; known.len()].join(",");
-                let sql = format!(
-                    "SELECT message_id FROM message_thread_headers
-                     WHERE rfc_message_id IN ({placeholders}) OR refs LIKE ?"
-                );
-                let mut stmt = self.conn.prepare(&sql)?;
-                let like = format!("%{root}%");
-                let mut args: Vec<&dyn rusqlite::ToSql> =
-                    known.iter().map(|k| k as &dyn rusqlite::ToSql).collect();
-                args.push(&like);
-                let rows = stmt.query_map(args.as_slice(), |r| r.get::<_, String>(0))?;
-                for r in rows {
-                    ids.insert(r?);
-                }
-            }
-        }
-
-        let core = crate::model::conversation_subject(&msg.subject);
-        if core.chars().count() >= 4 && !crate::model::is_no_subject_label(&core) {
-            let from = (msg.received_at - chrono::Duration::days(90)).to_rfc3339();
-            let to = (msg.received_at + chrono::Duration::days(90)).to_rfc3339();
-            let mut stmt = self.conn.prepare(
-                "SELECT id, subject FROM messages
-                 WHERE account_id = ?1 AND subject LIKE ?2 AND received_at BETWEEN ?3 AND ?4
-                 LIMIT 300",
-            )?;
-            let like = format!("%{}%", core.replace(['%', '_'], ""));
-            let rows = stmt.query_map(params![msg.account_id, like, from, to], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for r in rows {
-                let (id, subject) = r?;
-                if crate::model::conversation_subject(&subject) == core {
-                    ids.insert(id);
-                }
-            }
-        }
-
-        ids.remove(message_id);
-        let mut out: Vec<Message> = ids
-            .into_iter()
-            .filter_map(|id| self.get_message(&id).ok().flatten())
-            .filter(|m| !matches!(m.folder_role, FolderRole::Trash | FolderRole::Spam))
-            .collect();
-        out.sort_by_key(|m| m.received_at);
-        if out.len() > limit {
-            out.drain(..out.len() - limit);
-        }
-        Ok(out)
-    }
-
-    /// The conversation root (first `References` entry, else the own Message-ID) of each of
-    /// `ids` that has thread headers.
-    pub fn thread_roots(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
-        let mut out = HashMap::new();
-        for chunk in ids.chunks(400) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            let sql = format!(
-                "SELECT message_id, rfc_message_id, refs FROM message_thread_headers
-                 WHERE message_id IN ({placeholders})"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let args: Vec<&dyn rusqlite::ToSql> =
-                chunk.iter().map(|k| k as &dyn rusqlite::ToSql).collect();
-            let rows = stmt.query_map(args.as_slice(), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, own, refs) = row?;
-                let root = refs
-                    .split_whitespace()
-                    .next()
-                    .map(str::to_string)
-                    .unwrap_or(own);
-                if !root.trim().is_empty() {
-                    out.insert(id, root);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// `(Message-ID, References)` of a stored mail, if known.
-    pub fn thread_headers(&self, message_id: &str) -> Result<Option<(String, String)>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT rfc_message_id, refs FROM message_thread_headers WHERE message_id = ?1",
-                params![message_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
     }
 
     pub fn remove_account(&self, account_id: &str) -> Result<()> {
@@ -925,6 +824,13 @@ impl MailStore {
     }
 
     pub fn upsert_message(&self, msg: &Message) -> Result<()> {
+        self.upsert_message_linked(msg, None)
+    }
+
+    /// Stores a mail together with what its headers say about its conversation (`links`), so
+    /// it is put into the right one at once. Without `links` a new mail is threaded by what
+    /// is already stored for it, else by the narrow subject rule (see [`crate::threads`]).
+    pub fn upsert_message_linked(&self, msg: &Message, links: Option<&ThreadLinks>) -> Result<()> {
         let recipients_json = serde_json::to_string(&msg.recipients)?;
         let invite_json = msg.invite.as_ref().map(serde_json::to_string).transpose()?;
         let reply_to_json = if msg.reply_to.is_empty() {
@@ -1020,6 +926,15 @@ impl MailStore {
             "UPDATE messages SET fts_rowid = ?1 WHERE id = ?2",
             params![fts_rowid, msg.id],
         )?;
+        let threaded: bool = tx
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM message_threads WHERE message_id = ?1)")?
+            .query_row(params![msg.id], |r| r.get(0))?;
+        if let Some(links) = links {
+            crate::threads::store_links(&tx, &msg.id, links)?;
+        }
+        if !threaded || links.is_some() {
+            crate::threads::assign(&tx, &msg.id)?;
+        }
         tx.commit()?;
 
         Ok(())
@@ -2143,6 +2058,10 @@ impl MailStore {
             raw_headers: None,
         };
         self.upsert_message(&msg)?;
+        // Our reply belongs to the mail it answers, whatever its subject became.
+        if let Some(orig) = draft.in_reply_to.as_deref() {
+            crate::threads::join(&self.conn, &msg.id, orig)?;
+        }
         Ok(msg)
     }
 
@@ -2624,24 +2543,21 @@ mod tests {
     fn conversation_links_replies_by_subject_and_headers() {
         let store = MailStore::open_in_memory().unwrap();
         seed_demo_data_if_empty(&store).unwrap();
-        let (orig, _) = store
-            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
-            .unwrap()
-            .into_iter()
-            .find(|(m, _)| {
-                crate::model::conversation_subject(&m.subject)
-                    .chars()
-                    .count()
-                    >= 4
-            })
+        let inbox = store
+            .query_message_headers(
+                &FolderSelection::AccountInbox("acc-imap".into()),
+                ListFilter::All,
+                "",
+            )
             .unwrap();
+        let orig = inbox[0].0.clone();
         assert!(store.conversation_of(&orig.id, 30).unwrap().is_empty());
 
-        // Our reply lands in "Gesendet" with "AW:" in front.
+        // Our reply lands in "Gesendet", linked to the mail it answers whatever its subject.
         let reply = OutgoingDraft {
             account_id: orig.account_id.clone(),
             to: vec![orig.sender_email.clone()],
-            subject: format!("AW: {}", orig.subject),
+            subject: "Kurze Rückfrage".into(),
             body_text: "Danke!".into(),
             in_reply_to: Some(orig.id.clone()),
             ..Default::default()
@@ -2656,17 +2572,13 @@ mod tests {
 
         // Header link even with a changed subject.
         store.set_thread_headers(&orig.id, "root@x.de", "").unwrap();
-        let other = store
-            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
-            .unwrap()
-            .into_iter()
-            .find(|(m, _)| m.id != orig.id)
-            .unwrap()
-            .0;
+        let other = inbox[1].0.clone();
+        assert!(store.conversation_of(&other.id, 30).unwrap().is_empty());
         store
             .set_thread_headers(&other.id, "child@x.de", "root@x.de")
             .unwrap();
         let conv = store.conversation_of(&orig.id, 30).unwrap();
+        assert_eq!(conv.len(), 2);
         assert!(conv.iter().any(|m| m.id == other.id));
     }
 
@@ -2867,6 +2779,295 @@ mod tests {
         assert_eq!(kind("s"), Some(OutboxKind::Scheduled));
         assert_eq!(kind("r"), Some(OutboxKind::Retry));
         drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The schema of a cache written before conversations, flag sync state and DAV sync
+    /// state were stored (`user_version = 1`), as `init_schema` built it then.
+    pub(crate) const SCHEMA_V1: &str = r#"
+        CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL,
+            protocol TEXT NOT NULL, host TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE folders (id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            name TEXT NOT NULL, remote_name TEXT NOT NULL DEFAULT '', role TEXT NOT NULL,
+            uid_validity INTEGER, status_key TEXT);
+        CREATE TABLE messages (id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            folder_id TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+            remote_uid TEXT NOT NULL, sender_name TEXT NOT NULL, sender_email TEXT NOT NULL,
+            recipients_json TEXT NOT NULL, subject TEXT NOT NULL, snippet TEXT NOT NULL,
+            body_text TEXT NOT NULL, body_html TEXT, html_synced INTEGER NOT NULL DEFAULT 0,
+            received_at TEXT NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+            flagged INTEGER NOT NULL DEFAULT 0, invite_json TEXT, reply_to_json TEXT,
+            crypto_json TEXT, list_unsubscribe TEXT, raw_headers TEXT,
+            rules_checked INTEGER NOT NULL DEFAULT 0, fts_rowid INTEGER);
+        CREATE INDEX idx_messages_folder_time ON messages(folder_id, received_at DESC);
+        CREATE INDEX idx_messages_account_time ON messages(account_id, received_at DESC);
+        CREATE INDEX idx_messages_remote_uid ON messages(account_id, folder_id, remote_uid);
+        CREATE TABLE attachments (id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+            local_path TEXT);
+        CREATE INDEX idx_attachments_message ON attachments(message_id);
+        CREATE VIRTUAL TABLE messages_fts USING fts5(message_id UNINDEXED, sender_name,
+            sender_email, subject, body_text);
+        CREATE TABLE sync_state (
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            folder_id TEXT NOT NULL, delta_link TEXT NOT NULL,
+            PRIMARY KEY (account_id, folder_id));
+        CREATE TABLE events (id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            remote_id TEXT NOT NULL, title TEXT NOT NULL, start_at TEXT NOT NULL,
+            end_at TEXT NOT NULL, location TEXT NOT NULL DEFAULT '',
+            organizer_name TEXT NOT NULL DEFAULT '', organizer_email TEXT NOT NULL DEFAULT '',
+            is_all_day INTEGER NOT NULL DEFAULT 0, response_status TEXT NOT NULL DEFAULT 'none',
+            body_preview TEXT NOT NULL DEFAULT '', meeting_url TEXT, reminder_minutes INTEGER);
+        CREATE INDEX idx_events_start ON events(start_at ASC);
+        CREATE TABLE contacts (id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            remote_id TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL, email TEXT NOT NULL,
+            phone TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '',
+            job_title TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'local');
+        CREATE INDEX idx_contacts_email ON contacts(email COLLATE NOCASE);
+        CREATE TABLE outbox (id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+            draft_json TEXT NOT NULL, created_at TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
+            next_attempt_at TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'retry',
+            claimed_until TEXT);
+        CREATE TABLE reminders_fired (event_id TEXT NOT NULL, start_at TEXT NOT NULL,
+            PRIMARY KEY (event_id, start_at));
+        CREATE TABLE message_thread_headers (
+            message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            rfc_message_id TEXT NOT NULL, refs TEXT NOT NULL DEFAULT '');
+        PRAGMA user_version = 1;
+    "#;
+
+    /// A cache file as the version before wrote it, with one IMAP account, its folders and
+    /// `mails` (`(id, folder, uid, sender, subject, received, unread, flagged)`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn v1_cache(
+        mails: &[(&str, &str, &str, &str, &str, &str, bool, bool)],
+    ) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("vexel-v1-{}.db", uuid::Uuid::new_v4()));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts VALUES ('a', 'Me', 'me@example.org', 'imap',
+                'imap.example.org:993', 1);
+             INSERT INTO folders VALUES ('a:inbox', 'a', 'INBOX', 'INBOX', 'inbox', 7, NULL);
+             INSERT INTO folders VALUES ('a:sent', 'a', 'Sent', 'Sent', 'sent', 7, NULL);
+             INSERT INTO folders VALUES ('a:kunden', 'a', 'Kunden', 'Kunden', 'custom', 3,
+                '4:9:1');",
+        )
+        .unwrap();
+        for (i, (id, folder, uid, sender, subject, received, unread, flagged)) in
+            mails.iter().enumerate()
+        {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_id, remote_uid, sender_name,
+                    sender_email, recipients_json, subject, snippet, body_text, html_synced,
+                    received_at, unread, flagged, rules_checked, fts_rowid)
+                 VALUES (?1, 'a', ?2, ?3, ?4, ?4, '[\"me@example.org\"]', ?5, 'snip', 'body', 1,
+                    ?6, ?7, ?8, 1, ?9)",
+                params![
+                    id,
+                    folder,
+                    uid,
+                    sender,
+                    subject,
+                    received,
+                    i32::from(*unread),
+                    i32::from(*flagged),
+                    i as i64 + 1
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages_fts (rowid, message_id, sender_name, sender_email, subject,
+                    body_text) VALUES (?1, ?2, ?3, ?3, ?4, 'body')",
+                params![i as i64 + 1, id, sender, subject],
+            )
+            .unwrap();
+        }
+        path
+    }
+
+    /// Every table and index with its columns, to compare a migrated cache with a new one.
+    fn schema_of(store: &MailStore) -> Vec<(String, Vec<String>)> {
+        let names: Vec<String> = {
+            let mut stmt = store
+                .conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')
+                     AND name NOT LIKE 'messages_fts_%' AND name NOT LIKE 'sqlite_%'
+                     ORDER BY name",
+                )
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<std::result::Result<_, _>>().unwrap()
+        };
+        names
+            .into_iter()
+            .map(|name| {
+                let mut cols: Vec<String> = Vec::new();
+                for pragma in ["table_info", "index_info"] {
+                    let mut stmt = store
+                        .conn
+                        .prepare(&format!("SELECT name FROM pragma_{pragma}(?1)"))
+                        .unwrap();
+                    let rows = stmt
+                        .query_map(params![name], |r| r.get::<_, Option<String>>(0))
+                        .unwrap();
+                    cols.extend(rows.map(|r| r.unwrap().unwrap_or_default()));
+                }
+                cols.sort();
+                (name, cols)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cache_of_the_previous_version_gets_its_conversations_worked_out_once() {
+        let path = v1_cache(&[
+            // Monthly invoices of two shops: one conversation by the old subject rule.
+            (
+                "i1",
+                "a:inbox",
+                "1",
+                "billing@shop-one.example",
+                "Rechnung",
+                "2026-10-01T08:00:00+00:00",
+                false,
+                false,
+            ),
+            (
+                "i2",
+                "a:inbox",
+                "2",
+                "rechnung@shop-two.example",
+                "Rechnung",
+                "2026-10-03T08:00:00+00:00",
+                true,
+                false,
+            ),
+            (
+                "i3",
+                "a:inbox",
+                "3",
+                "billing@shop-one.example",
+                "Rechnung",
+                "2026-11-01T08:00:00+00:00",
+                true,
+                true,
+            ),
+            // A reply chain by headers, the middle mail not cached, the subject changed.
+            (
+                "t1",
+                "a:inbox",
+                "4",
+                "anna@example.com",
+                "Angebot",
+                "2026-11-02T08:00:00+00:00",
+                false,
+                false,
+            ),
+            (
+                "t3",
+                "a:kunden",
+                "9",
+                "anna@example.com",
+                "Neuer Betreff",
+                "2026-11-04T08:00:00+00:00",
+                true,
+                false,
+            ),
+            // Only In-Reply-To, which the old version did not read; the raw headers have it.
+            (
+                "t4",
+                "a:inbox",
+                "5",
+                "bob@example.net",
+                "Noch einer",
+                "2026-11-05T08:00:00+00:00",
+                true,
+                false,
+            ),
+            // No headers at all (cached before they were stored): a reply by its subject.
+            (
+                "t5",
+                "a:sent",
+                "LOCAL-1",
+                "me@example.org",
+                "AW: Angebot",
+                "2026-11-06T08:00:00+00:00",
+                false,
+                false,
+            ),
+        ]);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO message_thread_headers VALUES ('i1', 'i1@shop-one.example', '');
+                 INSERT INTO message_thread_headers VALUES ('i3', 'i3@shop-one.example', '');
+                 INSERT INTO message_thread_headers VALUES ('t1', 't1@x', '');
+                 INSERT INTO message_thread_headers VALUES ('t3', 't3@x', 't1@x t2@x');
+                 INSERT INTO message_thread_headers VALUES ('t4', 't4@x', '');
+                 UPDATE messages SET raw_headers =
+                    'Message-ID: <t4@x>' || char(13, 10) || 'In-Reply-To: <t2@x>' || char(13, 10)
+                    WHERE id = 't4';
+                 UPDATE messages SET recipients_json = '[\"anna@example.com\"]' WHERE id = 't5';",
+            )
+            .unwrap();
+        }
+
+        for round in 0..2 {
+            let store = MailStore::open(&path).unwrap();
+            let ids = ["i1", "i2", "i3", "t1", "t3", "t4", "t5"];
+            let roots = store.thread_roots(&ids).unwrap();
+            assert_eq!(roots.len(), ids.len(), "every mail has a conversation");
+            let invoices: HashSet<&String> =
+                ["i1", "i2", "i3"].iter().map(|i| &roots[*i]).collect();
+            assert_eq!(invoices.len(), 3, "round {round}: invoices are separate");
+            for id in ["t3", "t4", "t5"] {
+                assert_eq!(roots[id], roots["t1"], "round {round}: {id}");
+            }
+            assert!(!invoices.contains(&roots["t1"]));
+            // Nothing else changed: mails, flags, folders and their sync state.
+            let i3 = store.get_message("i3").unwrap().unwrap();
+            assert!(i3.unread && i3.flagged);
+            assert!(!store.get_message("i1").unwrap().unwrap().unread);
+            assert_eq!(
+                store.get_message("t3").unwrap().unwrap().folder_id,
+                "a:kunden"
+            );
+            assert_eq!(store.folder_uid_validity("a:kunden").unwrap(), Some(3));
+            assert_eq!(
+                store.folder_status_key("a:kunden").unwrap().as_deref(),
+                Some("4:9:1")
+            );
+            assert_eq!(
+                store
+                    .query_message_headers(
+                        &FolderSelection::UnifiedInbox,
+                        ListFilter::All,
+                        "Rechnung"
+                    )
+                    .unwrap()
+                    .len(),
+                3
+            );
+            let version: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert!(version >= 2);
+            // The migrated cache has the schema of a new one.
+            assert_eq!(
+                schema_of(&store),
+                schema_of(&MailStore::open_in_memory().unwrap())
+            );
+        }
         let _ = std::fs::remove_file(&path);
     }
 

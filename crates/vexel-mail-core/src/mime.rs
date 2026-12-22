@@ -256,13 +256,23 @@ fn thread_ids_of(parsed: &mail_parser::Message<'_>) -> (Option<String>, Vec<Stri
         .message_id()
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>']));
-    let references = parsed
+    // `References`, then what `In-Reply-To` adds to it: some clients send only the latter, and
+    // a reply to such a mail lists both (RFC 5322 §3.6.4).
+    let mut references: Vec<String> = Vec::new();
+    for id in parsed
         .references()
         .into_iter()
-        .flat_map(|refs| refs.iter())
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>', ' ']))
-        .collect();
+        .chain(parsed.in_reply_to())
+        .flat_map(|ids| ids.iter())
+    {
+        let id = id.trim();
+        if !id.is_empty()
+            && !id.contains(['\r', '\n', '<', '>', ' '])
+            && !references.iter().any(|r| r == id)
+        {
+            references.push(id.to_string());
+        }
+    }
     (message_id, references)
 }
 
@@ -663,6 +673,17 @@ mod review_tests {
         );
         assert_eq!(p.recipients, vec!["c@d.de", "e@f.de"]);
         assert!(p.reply_to.is_empty());
+        // In-Reply-To counts as a reference: alone, or where References lacks it.
+        let only_irt = b"Message-ID: <x2@b.de>\r\nIn-Reply-To: <x1@b.de>\r\nSubject: s\r\n\r\n";
+        assert_eq!(
+            parse_thread_headers(only_irt),
+            Some(("x2@b.de".into(), "x1@b.de".into()))
+        );
+        let both = b"Message-ID: <x3@b.de>\r\nIn-Reply-To: <x2@b.de>\r\nReferences: <x1@b.de> <x2@b.de>\r\n\r\n";
+        assert_eq!(
+            parse_thread_headers(both),
+            Some(("x3@b.de".into(), "x1@b.de x2@b.de".into()))
+        );
     }
 
     #[test]

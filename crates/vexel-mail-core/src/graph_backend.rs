@@ -24,9 +24,10 @@ use crate::outgoing_html::build_outgoing_body;
 use crate::rich_html::parse_ics_invite;
 use crate::secrets::CredentialStore;
 use crate::store::MailStore;
+use crate::threads::ThreadLinks;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
-const MESSAGE_SELECT: &str = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,replyTo,receivedDateTime,isRead,flag,hasAttachments";
+const MESSAGE_SELECT: &str = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,replyTo,receivedDateTime,isRead,flag,hasAttachments,internetMessageId,conversationId";
 
 #[derive(Debug, Clone)]
 pub struct GraphProfile {
@@ -96,6 +97,33 @@ struct GraphMessage {
     has_attachments: Option<bool>,
     #[serde(rename = "parentFolderId", default)]
     parent_folder_id: Option<String>,
+    #[serde(rename = "internetMessageId", default)]
+    internet_message_id: Option<String>,
+    #[serde(rename = "conversationId", default)]
+    conversation_id: Option<String>,
+}
+
+/// What Graph says about a mail's conversation: its `Message-ID` and Exchange's own
+/// conversation id. `None` when the answer carried neither (a delta link from before both
+/// were asked for).
+fn graph_thread_links(
+    internet_message_id: Option<&str>,
+    conversation_id: Option<&str>,
+) -> Option<ThreadLinks> {
+    let message_id = internet_message_id
+        .map(|id| id.trim().trim_start_matches('<').trim_end_matches('>'))
+        .filter(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+        .unwrap_or_default()
+        .to_string();
+    let conversation = conversation_id
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    (!message_id.is_empty() || conversation.is_some()).then_some(ThreadLinks {
+        message_id,
+        references: String::new(),
+        conversation,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -652,6 +680,10 @@ impl GraphBackend {
         gm: GraphMessage,
     ) -> Result<()> {
         let msg_id = graph_message_id(&self.cfg.id, &gm.id);
+        let links = graph_thread_links(
+            gm.internet_message_id.as_deref(),
+            gm.conversation_id.as_deref(),
+        );
 
         let (sender_name, sender_email) = gm
             .from
@@ -764,7 +796,7 @@ impl GraphBackend {
             list_unsubscribe: None,
             raw_headers: None,
         };
-        store.upsert_message(&msg)
+        store.upsert_message_linked(&msg, links.as_ref())
     }
 
     fn fetch_and_cache_attachments(
@@ -2078,6 +2110,32 @@ mod tests {
         );
         assert_eq!(classify_graph_folder("Junk-E-Mail"), FolderRole::Spam);
         assert_eq!(classify_graph_folder("Projekte"), FolderRole::Custom);
+    }
+
+    #[test]
+    fn conversation_links_come_from_message_id_and_conversation_id() {
+        let gm: GraphMessage = serde_json::from_str(
+            r#"{"id":"AAMk1","internetMessageId":"<abc@mail.example.org>","conversationId":"AAQkConv="}"#,
+        )
+        .unwrap();
+        let links = graph_thread_links(
+            gm.internet_message_id.as_deref(),
+            gm.conversation_id.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(links.message_id, "abc@mail.example.org");
+        assert_eq!(links.conversation.as_deref(), Some("AAQkConv="));
+        assert!(links.references.is_empty());
+        // An answer to a delta link from before these were asked for carries neither.
+        let old: GraphMessage = serde_json::from_str(r#"{"id":"AAMk2"}"#).unwrap();
+        assert_eq!(
+            graph_thread_links(
+                old.internet_message_id.as_deref(),
+                old.conversation_id.as_deref()
+            ),
+            None
+        );
+        assert!(MESSAGE_SELECT.contains("internetMessageId,conversationId"));
     }
 
     #[test]
