@@ -35,7 +35,7 @@ let
 
   # Hash of the vexel-de checkout at the `rev` pinned in Cargo.toml. When that rev changes:
   #   nix flake prefetch github:mlsen/vexel-de/<rev>     (the "hash" it prints)
-  vexelDeHash = "sha256-FjBIP0cMMiicHNSrYB8641xJ27bA1IO58fHmKDhTrpw=";
+  vexelDeHash = "sha256-MzA6K/xzYbvMEpGt3PuRz0ZKyvC6iOXLXSpX54M27es=";
 
 in
 pkgs.rustPlatform.buildRustPackage {

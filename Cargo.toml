@@ -34,9 +34,9 @@ url = "=2.5.9"
 # Shared crates of the desktop, pinned to a commit of vexel-de. To build against a local checkout
 # (../vexel-de) instead, use dev/cargo-local; once vexel-de changes are pushed, set `rev` here to
 # the new commit (all three lines) and run `cargo update -p vexel-ui -p vexel-protocol -p vexel-i18n`.
-vexel-protocol = { git = "https://github.com/mlsen/vexel-de", rev = "9ba9928328e1e30ba06f88ced0eb93cab63905e8" }
-vexel-ui = { git = "https://github.com/mlsen/vexel-de", rev = "9ba9928328e1e30ba06f88ced0eb93cab63905e8" }
-vexel-i18n = { git = "https://github.com/mlsen/vexel-de", rev = "9ba9928328e1e30ba06f88ced0eb93cab63905e8" }
+vexel-protocol = { git = "https://github.com/mlsen/vexel-de", rev = "d68e7405815951234b973cadc9f575abf78fd797" }
+vexel-ui = { git = "https://github.com/mlsen/vexel-de", rev = "d68e7405815951234b973cadc9f575abf78fd797" }
+vexel-i18n = { git = "https://github.com/mlsen/vexel-de", rev = "d68e7405815951234b973cadc9f575abf78fd797" }
 vexel-mail-core = { path = "crates/vexel-mail-core" }
 
 [profile.release]
