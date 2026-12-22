@@ -426,6 +426,15 @@ impl GraphBackend {
                     Ok(p) => p,
                     Err(err) if err.needs_resync() => {
                         warn!(folder = %folder.name, error = %err.message, "delta token expired, falling back to full page sync");
+                        // What was deleted or moved away since the last delta round is not
+                        // reported any more, and the page sync below never removes anything:
+                        // without this, such mails would stay in the list for good. Mails
+                        // that exist only here (a draft kept locally) are not the server's.
+                        for (remote_uid, (local_id, ..)) in &existing {
+                            if !is_local_only_uid(remote_uid) {
+                                store.delete_message(local_id)?;
+                            }
+                        }
                         return self.sync_folder_recent(
                             store,
                             attachments_dir,
@@ -1965,6 +1974,12 @@ fn graph_get_all<T: for<'de> Deserialize<'de>>(
     Ok((out, true))
 }
 
+/// A cached mail the server does not know under this id: kept only locally (`LOCAL-…`) or
+/// with a move still in flight (`PENDING-…`), see `MailStore::mark_remote_pending`.
+fn is_local_only_uid(remote_uid: &str) -> bool {
+    remote_uid.starts_with("LOCAL-") || remote_uid.starts_with("PENDING-")
+}
+
 fn extract_graph_error(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(msg) = v
@@ -2063,6 +2078,23 @@ mod tests {
         );
         assert_eq!(classify_graph_folder("Junk-E-Mail"), FolderRole::Spam);
         assert_eq!(classify_graph_folder("Projekte"), FolderRole::Custom);
+    }
+
+    #[test]
+    fn a_resync_keeps_mails_that_only_exist_locally() {
+        assert!(is_local_only_uid("LOCAL-0b0e7f0c"));
+        assert!(is_local_only_uid("PENDING-AAMkAD1001"));
+        assert!(!is_local_only_uid("AAMkAD1001"));
+        let expired = GraphError {
+            status: Some(410),
+            message: "Microsoft Graph HTTP 410: gone".into(),
+        };
+        assert!(expired.needs_resync());
+        let throttled = GraphError {
+            status: Some(429),
+            message: "Microsoft Graph HTTP 429: slow down".into(),
+        };
+        assert!(!throttled.needs_resync(), "the cache stays on other errors");
     }
 
     #[test]
