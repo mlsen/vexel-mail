@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use imap::extensions::idle::WaitOutcome;
+use imap::extensions::idle::{SetReadTimeout, WaitOutcome};
 use imap::types::{Flag, NameAttribute, StatusAttribute, UnsolicitedResponse};
 use lettre::message::header::{ContentDisposition, ContentTransferEncoding, ContentType};
 use lettre::message::{Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart};
@@ -28,7 +28,43 @@ use crate::outgoing_html::{build_outgoing_body, OutgoingBody};
 use crate::secrets::CredentialStore;
 use crate::store::MailStore;
 
-type ImapSession = imap::Session<TlsStream<TcpStream>>;
+type ImapSession = imap::Session<ImapStream<TlsStream<TcpStream>>>;
+
+/// The stream of an IMAP session. It exists for one reason: the `imap` crate removes the
+/// socket's read timeout after every IDLE wait (`set_read_timeout(None)`), and from then on a
+/// server that stops answering (or a connection that died without a FIN) blocks the thread
+/// for good, whether it waits for the answer to `DONE` or to the next `IDLE`. Here "no
+/// timeout" means the regular I/O timeout.
+struct ImapStream<S> {
+    io: S,
+    /// A second handle to the socket below `io`, for its timeouts.
+    sock: TcpStream,
+    io_timeout: Duration,
+}
+
+impl<S: Read> Read for ImapStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.io.read(buf)
+    }
+}
+
+impl<S: Write> Write for ImapStream<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.io.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.io.flush()
+    }
+}
+
+impl<S> SetReadTimeout for ImapStream<S> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> imap::error::Result<()> {
+        self.sock
+            .set_read_timeout(Some(timeout.unwrap_or(self.io_timeout)))
+            .map_err(imap::Error::Io)
+    }
+}
 
 /// Idle timeout after which a cached IMAP session is discarded instead of reused.
 const SESSION_POOL_TTL: Duration = Duration::from_secs(45);
@@ -138,26 +174,24 @@ impl ImapBackend {
         // Build the TCP stream ourselves: `imap::connect` uses a bare `TcpStream::connect`
         // without timeouts, so a stalled server or a dead NAT path after suspend would block
         // the single sync worker thread indefinitely.
-        let tcp = open_tcp(host, port)
-            .map_err(|e| CoreError::Backend(format!("IMAP connect {host}:{port} failed: {e}")))?;
-        let client = match self.cfg.effective_imap_tls() {
-            TlsMode::ImplicitTls => {
-                tls.connect(host, tcp)
-                    .map_err(|e| e.to_string())
-                    .and_then(|stream| {
-                        let mut c = imap::Client::new(stream);
-                        c.read_greeting().map_err(|e| e.to_string())?;
-                        Ok(c)
-                    })
-            }
-            TlsMode::StartTls => {
-                let mut c = imap::Client::new(tcp);
-                c.read_greeting()
-                    .map_err(|e| e.to_string())
-                    .and_then(|_| c.secure(host, &tls).map_err(|e| e.to_string()))
-            }
+        let failed =
+            |e: String| CoreError::Backend(format!("IMAP connect {host}:{port} failed: {e}"));
+        let mut tcp = open_tcp(host, port).map_err(|e| failed(e.to_string()))?;
+        let sock = tcp.try_clone().map_err(|e| failed(e.to_string()))?;
+        let starttls = self.cfg.effective_imap_tls() == TlsMode::StartTls;
+        if starttls {
+            imap_starttls(&mut tcp).map_err(|e| failed(e.to_string()))?;
         }
-        .map_err(|e| CoreError::Backend(format!("IMAP connect {host}:{port} failed: {e}")))?;
+        let io = tls.connect(host, tcp).map_err(|e| failed(e.to_string()))?;
+        let mut client = imap::Client::new(ImapStream {
+            io,
+            sock,
+            io_timeout: IMAP_IO_TIMEOUT,
+        });
+        if !starttls {
+            // With STARTTLS the greeting came before the handshake.
+            client.read_greeting().map_err(|e| failed(e.to_string()))?;
+        }
 
         let session = match self.cfg.effective_imap_auth() {
             ImapAuthMode::Password => client
@@ -1488,12 +1522,52 @@ fn guess_mime_from_filename(name: &str) -> &'static str {
     }
 }
 
+/// Reads the greeting of a plain IMAP connection and asks for `STARTTLS` (RFC 3501 §6.2.1);
+/// after `Ok` the TLS handshake follows on the same socket.
+fn imap_starttls(tcp: &mut TcpStream) -> std::io::Result<()> {
+    read_plain_line(tcp)?;
+    tcp.write_all(b"T1 STARTTLS\r\n")?;
+    loop {
+        let line = read_plain_line(tcp)?;
+        // Untagged lines may come first.
+        if let Some(status) = line.strip_prefix("T1 ") {
+            return if status
+                .get(..2)
+                .is_some_and(|s| s.eq_ignore_ascii_case("OK"))
+            {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!(
+                    "STARTTLS: {}",
+                    status.trim()
+                )))
+            };
+        }
+    }
+}
+
+/// One line, read byte by byte: nothing after it may be consumed, because the TLS handshake
+/// follows, and plaintext that someone on the path appended must not count as server data.
+fn read_plain_line(tcp: &mut TcpStream) -> std::io::Result<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while !line.ends_with(b"\n") {
+        if tcp.read(&mut byte)? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        line.push(byte[0]);
+        if line.len() > 8192 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
 const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Connects with a timeout, sets read/write timeouts and enables TCP keepalive so a dead
-/// connection is detected even while no read timeout is active (the `imap` crate resets the
-/// read timeout to `None` after an IDLE wait).
+/// connection is noticed during a long IDLE wait as well.
 fn open_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
     use std::net::ToSocketAddrs;
     let mut last_err = None;
@@ -1885,6 +1959,100 @@ mod tests {
             seen[1],
             "STATUS \"Rechnungen 2026\" (MESSAGES UIDNEXT UNSEEN)"
         );
+    }
+
+    #[test]
+    fn an_idle_wait_leaves_the_read_timeout_in_place() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Answers the login and the first IDLE, then goes silent like a hung server.
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            stream.write_all(b"* OK ready\r\n").unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                if let Some((tag, _)) = line.split_once(" LOGIN ") {
+                    stream
+                        .write_all(format!("{tag} OK done\r\n").as_bytes())
+                        .unwrap();
+                } else if line.ends_with(" IDLE") && !seen.iter().any(|l: &String| l == "DONE") {
+                    stream.write_all(b"+ idling\r\n").unwrap();
+                }
+                seen.push(line);
+            }
+            seen
+        });
+        let tcp = TcpStream::connect(addr).unwrap();
+        let io_timeout = Duration::from_millis(300);
+        tcp.set_read_timeout(Some(io_timeout)).unwrap();
+        let sock = tcp.try_clone().unwrap();
+        let mut client = imap::Client::new(ImapStream {
+            io: tcp,
+            sock: sock.try_clone().unwrap(),
+            io_timeout,
+        });
+        client.read_greeting().unwrap();
+        let mut session = client.login("user", "secret").map_err(|(e, _)| e).unwrap();
+
+        let started = std::time::Instant::now();
+        let outcome = session
+            .idle()
+            .unwrap()
+            .wait_with_timeout(Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(outcome, WaitOutcome::TimedOut);
+        // The crate asked for "no timeout" here; the answer to DONE never came.
+        assert_eq!(sock.read_timeout().unwrap(), Some(io_timeout));
+        // The next IDLE gets no answer either: an error, not a thread that hangs forever.
+        assert!(session.idle().is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop((session, sock));
+        let seen = server.join().unwrap();
+        assert!(seen.iter().any(|l| l == "DONE"), "{seen:?}");
+    }
+
+    #[test]
+    fn starttls_reads_up_to_the_tagged_answer_and_no_further() {
+        let serve = |answer: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .write_all(b"* OK [CAPABILITY IMAP4rev1 STARTTLS] ready\r\n")
+                    .unwrap();
+                let mut cmd = [0u8; 13];
+                stream.read_exact(&mut cmd).unwrap();
+                stream.write_all(answer.as_bytes()).unwrap();
+                String::from_utf8_lossy(&cmd).into_owned()
+            });
+            let mut tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let res = imap_starttls(&mut tcp);
+            // What the TLS handshake would read next.
+            let mut rest = Vec::new();
+            let _ = tcp.read_to_end(&mut rest);
+            assert_eq!(server.join().unwrap(), "T1 STARTTLS\r\n");
+            (res, rest)
+        };
+        let (res, rest) =
+            serve("* OK still plain\r\nT1 OK Begin TLS negotiation now\r\n\x16\x03\x01");
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(rest, b"\x16\x03\x01", "handshake bytes stay in the socket");
+        let (res, _) = serve("T1 BAD STARTTLS not supported\r\n");
+        assert!(res
+            .unwrap_err()
+            .to_string()
+            .contains("BAD STARTTLS not supported"));
+        let (res, _) = serve("* BYE going down\r\n");
+        assert!(res.is_err());
     }
 
     #[test]
