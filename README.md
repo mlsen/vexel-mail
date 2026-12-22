@@ -20,7 +20,7 @@ Strikt getrennt in zwei Crates, damit die UI-Schicht jederzeit austauschbar blei
   - **Mail:** Variante-A Three-Pane-Layout mit frei verschiebbaren Spaltentrennern (persistent in `config.toml`), Rechtsklick-Kontextmenü, Unterhaltungen (`Threads`-Schalter: nach Antwort-Headern, Aktionen gelten für die ganze Unterhaltung), Ungelesen-Zähler pro Konto & Ordner, nativer Rich-HTML-Lesebereich mit Textauswahl (`Strg+C`), Suche in der Mail (`Strg+F`), externe Bilder auf Klick oder für vertraute Absender (nie im Spam, nur öffentliche Adressen), `Abbestellen` (`List-Unsubscribe`), Header- & Inhaltsansicht (`Alt+U`), Undo-Send-Toast & zeitgesteuertem Versand (`⏰`), interaktiven Termineinladungen, Verschieben in beliebige Ordner, Antworten/Allen antworten/Weiterleiten, Kontakt-Autocomplete, Signaturen & Kontenverwaltung
   - **Kalender:** Monats-Mini-Kalender, **Agenda- und 7-Tage-Wochenansicht**, Multi-Kalender-Ein-/Ausblenden pro Konto, Detailansicht mit RSVP (`Zusagen`/`Vorbehalt`/`Ablehnen`), Teams/Zoom/Meet-Beitrittsbutton & vollständigem Erstellen/Bearbeiten/Löschen inkl. Serienregeln
   - **Kontakte:** Adressbuch (M365, CardDAV, Lokal & automatisch aus Mails erkannt), Schnellsuche, Detailansicht mit Direkt-Mail, Erstellen/Bearbeiten/Löschen & `.vcf` vCard-Import/Export
-  - **Hintergrund-Daemon (`vexel-mail daemon`):** kopfloser Sync-Dienst für IMAP IDLE, geplante Postausgänge, Kalender-Erinnerungen & klickbare Desktop-Benachrichtigungen. Ist das Fenster offen, überlässt er ihm Benachrichtigungen, Erinnerungen und den Postausgang; Kontenänderungen in der `config.toml` übernimmt er selbst, `SIGTERM` beendet ihn nach laufenden Sendungen
+  - **Hintergrund-Daemon (`vexel-mail daemon`):** kopfloser Sync-Dienst für IMAP IDLE, geplante Postausgänge, Kalender-Erinnerungen & klickbare Desktop-Benachrichtigungen. Ist das Fenster offen, ruht er ganz und überlässt ihm Abgleich, Benachrichtigungen, Erinnerungen und den Postausgang; schließt es, gleicht er einmal vollständig ab und übernimmt wieder. Kontenänderungen in der `config.toml` übernimmt er selbst, `SIGTERM` beendet ihn nach laufenden Sendungen
   - **Shortcuts:** `Alt+1/2/3` (Mail/Kalender/Kontakte), `j`/`k` (Navigation), `/` bzw. `Strg+K` (Suche), `Strg+F` (In Mail suchen), `Strg+C` (Markierten Text kopieren), `c` (Verfassen), `r` (Antworten), `a` (Allen antworten), `f` (Weiterleiten), `m` (Ordner), `s` (Markieren), `u` (Ungelesen), `e` (Archiv), `d` (Löschen), `!` (Spam / Kein Spam), `Strg+P` (Drucken / PDF), `F5` (Sync), `Alt+U` (Header & Inhalt), `?` (alle Kürzel)
 
 ## IMAP mit XOAUTH2 (z. B. Gmail)
@@ -82,7 +82,8 @@ cargo build --release -p vexel-mail
 # Desktop-Integration (.desktop, SVG-Icon & mailto:-Handler) im Benutzerprofil installieren
 ./target/release/vexel-mail desktop install
 
-# Direkt aus einem mailto:-Link starten
+# Direkt aus einem mailto:-Link starten. Läuft schon ein Fenster, öffnet es das Verfassen-Fenster
+# und kommt nach vorn; es gibt immer nur ein Fenster pro Postfach-Cache
 ./target/release/vexel-mail "mailto:name@firma.de?subject=Hallo&body=Moin!"
 
 # Konten per CLI verwalten
@@ -93,4 +94,21 @@ vexel-mail account test <ACCOUNT_ID>
 vexel-mail account remove <ACCOUNT_ID>
 ```
 
-Für NixOS / Home-Manager / `vexel-de` stellt das Flake `packages.<system>.default` sowie `vexel-mail.lib.mkPackage { inherit pkgs; }` (siehe [nix/package.nix](nix/package.nix)) inkl. `.desktop`-Datei, SVG-Icon und `LD_LIBRARY_PATH`-Wrapper bereit.
+### NixOS / VEXEL OS
+
+Das Flake bringt ein NixOS-Modul mit ([nix/module.nix](nix/module.nix)). Es installiert das Paket samt `.desktop`-Datei, Icon und `mailto:`-Zuordnung und startet `vexel-mail daemon` als systemd-Benutzerdienst in jeder grafischen Sitzung (VEXEL DE ebenso wie GNOME, KDE, Sway …):
+
+```nix
+# flake.nix des Systems (bei VEXEL OS: /etc/nixos/flake.nix)
+inputs.vexel-mail.url = "github:mlsen/vexel-mail";
+
+# in den Modulen des Systems
+imports = [ inputs.vexel-mail.nixosModules.default ];
+programs.vexel-mail.enable = true;
+# programs.vexel-mail.daemon.enable = false;      # ohne Hintergrunddienst
+# programs.vexel-mail.defaultMailClient = false;  # mailto: nicht übernehmen
+```
+
+Der Dienst heißt `vexel-mail-daemon` (`systemctl --user status vexel-mail-daemon`). Ohne Modul gibt es `packages.<system>.default`, `overlays.default` (`pkgs.vexel-mail`) und `vexel-mail.lib.mkPackage { inherit pkgs; }` (siehe [nix/package.nix](nix/package.nix)). Der Wrapper des Pakets bringt als Rückfall `hunspell` mit Wörterbüchern, `secret-tool`, `notify-send` und `xdg-open` mit; was im System installiert ist, hat Vorrang.
+
+Unter VEXEL DE folgt das Fenster Farbschema, Skalierung und Sprache des Desktops, und Passwörter liegen im GNOME-Schlüsselbund der Sitzung. Dateien (Anhänge, Signatur, vCard, „Speichern unter“) wählt man im Dialog von VEXEL Files; auf anderen Desktops kommen `zenity` oder `kdialog` zum Zug, ohne beides die Pfadzeile im Verfassen-Fenster.
