@@ -30,22 +30,69 @@ const MAX_CHUNK_BYTES: usize = 620;
 
 /// Builds rich reader blocks from a message's optional HTML body (preferred) or plain-text fallback.
 pub fn parse_message_blocks(body_html: Option<&str>, body_text: &str) -> Vec<RichBlock> {
+    parse_message_blocks_quoted(body_html, body_text).0
+}
+
+/// [`parse_message_blocks`], and for every block whether it is quoted material, that is part
+/// of an earlier mail cited in this one: text behind `>`, inside a `<blockquote>` or a mail
+/// program's quote container, and everything below an Outlook "Von:/From: … Gesendet:/Sent:"
+/// header. Links, images and table rows inside a quote count as quoted too, which their
+/// block type alone does not tell.
+pub fn parse_message_blocks_quoted(
+    body_html: Option<&str>,
+    body_text: &str,
+) -> (Vec<RichBlock>, Vec<bool>) {
     if let Some(html) = body_html.filter(|h| !h.trim().is_empty()) {
-        let blocks = parse_html_blocks(html);
-        if !blocks.is_empty() {
-            return blocks;
+        let parsed = parse_html_blocks_quoted(html);
+        if !parsed.0.is_empty() {
+            return parsed;
         }
     }
-    parse_plain_blocks(body_text)
+    let blocks = parse_plain_blocks(body_text);
+    // Plain text has no blocks inside a quote other than the quote itself.
+    let mut quoted: Vec<bool> = blocks
+        .iter()
+        .map(|b| matches!(b, RichBlock::Quote { .. }))
+        .collect();
+    if blocks.len() >= 2 && is_truncation_notice(&blocks[blocks.len() - 1]) {
+        quoted[blocks.len() - 1] = quoted[blocks.len() - 2];
+    }
+    (blocks, quoted)
+}
+
+/// The "text was cut off" paragraph the parsers put at the end of an overlong mail.
+fn is_truncation_notice(block: &RichBlock) -> bool {
+    matches!(block, RichBlock::Paragraph { text, bold: false }
+        if *text == t("mail.core.reader.truncated_plain") || *text == t("mail.core.reader.truncated"))
+}
+
+/// Says for the blocks pushed since the last call whether they are quoted: `in_quote` is the
+/// quote state of the text they were made from, and a reply header found in that text starts
+/// a quote of its own, so whatever follows a `Quote` block in the same batch is quoted too.
+fn mark_quoted(quoted: &mut Vec<bool>, out: &[RichBlock], mut in_quote: bool) {
+    for block in &out[quoted.len().min(out.len())..] {
+        in_quote |= matches!(block, RichBlock::Quote { .. });
+        quoted.push(in_quote);
+    }
 }
 
 /// Parses an HTML email into clean structured `RichBlock`s.
 pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
+    parse_html_blocks_quoted(raw_html).0
+}
+
+/// [`parse_html_blocks`] with the quoted flag of every block (see
+/// [`parse_message_blocks_quoted`]).
+fn parse_html_blocks_quoted(raw_html: &str) -> (Vec<RichBlock>, Vec<bool>) {
     let html = truncate_utf8(raw_html, MAX_HTML_INPUT_BYTES);
     let bytes = html.as_bytes();
     let mut i = 0usize;
 
     let mut out: Vec<RichBlock> = Vec::new();
+    // Per block of `out`: is it quoted material? Filled in one step late, because a tag first
+    // flushes the text in front of it and only then changes the quote depth.
+    let mut quoted: Vec<bool> = Vec::new();
+    let mut step_in_quote = false;
     let mut cur_text = String::new();
 
     // Active tag state stacks
@@ -197,6 +244,8 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
     };
 
     while i < bytes.len() && out.len() < MAX_BLOCKS {
+        mark_quoted(&mut quoted, &out, step_in_quote);
+        step_in_quote = quote_depth > 0 || outlook_tail_quote_depth > 0;
         if bytes[i] == b'<' {
             // HTML comment
             if html[i..].starts_with("<!--") {
@@ -751,7 +800,9 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
         }
     }
 
+    mark_quoted(&mut quoted, &out, step_in_quote);
     let all_bold = para_has_bold && !para_has_non_bold;
+    let end_in_quote = quote_depth > 0 || outlook_tail_quote_depth > 0;
     flush_current(
         &mut out,
         &mut cur_text,
@@ -764,15 +815,23 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
         in_pre,
         all_bold,
     );
+    mark_quoted(&mut quoted, &out, end_in_quote);
 
     if raw_html.len() > MAX_HTML_INPUT_BYTES || out.len() >= MAX_BLOCKS {
         out.push(RichBlock::Paragraph {
             text: t("mail.core.reader.truncated"),
             bold: false,
         });
+        // The notice belongs to whatever was cut off.
+        quoted.push(quoted.last().copied().unwrap_or(false));
+    }
+    // A `Quote` block says so itself, also where it was made from unquoted text (a paragraph
+    // of `>` lines).
+    for (flag, block) in quoted.iter_mut().zip(&out) {
+        *flag |= matches!(block, RichBlock::Quote { .. });
     }
 
-    out
+    (out, quoted)
 }
 
 /// Parses plain-text emails into rich blocks (detecting `>` quotes, Outlook/Exchange reply threads,
@@ -2352,6 +2411,60 @@ mod tests {
 
     fn block_texts(blocks: &[RichBlock]) -> String {
         format!("{blocks:?}")
+    }
+
+    #[test]
+    fn quoted_flags_cover_links_images_and_tables_inside_quotes() {
+        let html = r#"<p>Antwort mit <a href="https://example.org/neu">Link</a>.</p>
+            <blockquote><p>Zitat mit <a href="https://example.org/alt">Link</a>.</p>
+            <img src="https://example.org/bild.png" width="300" height="200" alt="Bild">
+            <table><tr><td>Menge</td><td>200</td></tr></table></blockquote>
+            <p>Nachsatz</p>"#;
+        let (blocks, quoted) = parse_message_blocks_quoted(Some(html), "");
+        assert_eq!(blocks.len(), quoted.len());
+        let flag_of = |wanted: &dyn Fn(&RichBlock) -> bool| {
+            let i = blocks.iter().position(wanted).expect("block");
+            quoted[i]
+        };
+        assert!(!flag_of(
+            &|b| matches!(b, RichBlock::Paragraph { text, .. } if text.starts_with("Antwort"))
+        ));
+        assert!(!flag_of(
+            &|b| matches!(b, RichBlock::Link { url, .. } if url.ends_with("/neu"))
+        ));
+        assert!(flag_of(&|b| matches!(b, RichBlock::Quote { .. })));
+        assert!(flag_of(
+            &|b| matches!(b, RichBlock::Link { url, .. } if url.ends_with("/alt"))
+        ));
+        assert!(flag_of(&|b| matches!(b, RichBlock::Image { .. })));
+        assert!(flag_of(&|b| matches!(b, RichBlock::TableRow { .. })));
+        assert!(!flag_of(
+            &|b| matches!(b, RichBlock::Paragraph { text, .. } if text == "Nachsatz")
+        ));
+
+        // Below an Outlook header everything is the quoted mail, also the header's own link.
+        let outlook = r#"<p>Danke.</p><p><b>Von:</b> Erika Mustermann &lt;<a href="mailto:erika@example.org">erika@example.org</a>&gt;<br>
+            <b>Gesendet:</b> Donnerstag, 12. März 2026 14:07<br><b>Betreff:</b> Angebot</p>
+            <p>Text der alten Mail</p><pre>Code der alten Mail</pre>"#;
+        let (blocks, quoted) = parse_message_blocks_quoted(Some(outlook), "");
+        let first_quote = blocks
+            .iter()
+            .position(|b| matches!(b, RichBlock::Quote { .. }))
+            .unwrap();
+        assert!(
+            quoted[first_quote..].iter().all(|q| *q),
+            "{blocks:?} {quoted:?}"
+        );
+        assert!(quoted[..first_quote].iter().all(|q| !*q));
+        assert!(blocks[first_quote..]
+            .iter()
+            .any(|b| matches!(b, RichBlock::Link { .. })));
+        assert!(matches!(blocks.last(), Some(RichBlock::Code { .. })));
+
+        // Plain text: only the quote blocks themselves.
+        let (blocks, quoted) = parse_message_blocks_quoted(None, "Ja.\n\n> Kommst du?\n");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(quoted, [false, true]);
     }
 
     #[test]
