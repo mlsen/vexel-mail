@@ -33,6 +33,10 @@ let
       && !(lib.hasPrefix "result-" base);
   };
 
+  # Hash of the vexel-de checkout at the `rev` pinned in Cargo.toml. When that rev changes:
+  #   nix flake prefetch github:mlsen/vexel-de/<rev>     (the "hash" it prints)
+  vexelDeHash = "sha256-xNRUSvYL5CNsKnof1QDklg+yrtJm1hRQgyJkR2l6wmc=";
+
 in
 pkgs.rustPlatform.buildRustPackage {
   pname = "vexel-mail";
@@ -43,7 +47,13 @@ pkgs.rustPlatform.buildRustPackage {
   cargoLock = {
     lockFile = ../Cargo.lock;
     # vexel-ui, vexel-protocol and vexel-i18n: git deps on vexel-de, pinned by `rev` in Cargo.toml.
-    allowBuiltinFetchGit = true;
+    # A fixed hash instead of allowBuiltinFetchGit, which downloads while evaluating: that
+    # breaks every evaluation without network, such as an offline install from the VEXEL OS ISO.
+    outputHashes = lib.genAttrs [
+      "vexel-i18n-0.1.0"
+      "vexel-protocol-0.1.0"
+      "vexel-ui-0.1.0"
+    ] (_: vexelDeHash);
   };
 
   nativeBuildInputs = with pkgs; [
