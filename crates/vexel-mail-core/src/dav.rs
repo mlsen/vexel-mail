@@ -47,12 +47,7 @@ impl DavClient {
     }
 
     fn request(&self, method: &str, url: &str, depth: Option<&str>, body: &str) -> Result<String> {
-        if !url.starts_with("https://") && !url.starts_with("http://localhost") {
-            return Err(CoreError::Backend(tf(
-                "mail.core.dav.needs_https",
-                &[("url", url)],
-            )));
-        }
+        check_url(url)?;
         let mut headers = vec![
             ("Authorization", self.auth.as_str()),
             ("Content-Type", "application/xml; charset=utf-8"),
@@ -294,6 +289,7 @@ impl DavClient {
 
     /// The resource at `url` and its ETag (`None` once it is gone).
     fn get_object(&self, url: &str) -> Result<Option<(String, Option<String>)>> {
+        check_url(url)?;
         match http::send("GET", url, &[("Authorization", &self.auth)], None) {
             Ok(r) => {
                 let etag = http::header(&r, "ETag").map(str::to_string);
@@ -319,6 +315,7 @@ impl DavClient {
         body: &str,
         etag: Option<&str>,
     ) -> Result<()> {
+        check_url(url)?;
         let condition = match etag {
             Some(tag) => ("If-Match", tag),
             None => ("If-None-Match", "*"),
@@ -334,6 +331,7 @@ impl DavClient {
     }
 
     fn delete_object(&self, url: &str, etag: Option<&str>) -> Result<()> {
+        check_url(url)?;
         let mut headers = vec![("Authorization", self.auth.as_str())];
         if let Some(tag) = etag {
             headers.push(("If-Match", tag));
@@ -525,6 +523,28 @@ impl DavClient {
             return Ok(());
         }
         self.delete_object(&resolve(base_url, href)?, None)
+    }
+}
+
+/// Every request carries the account's password (Basic auth): only over TLS, or in plain
+/// HTTP to this machine. The address is parsed, because a prefix test lets
+/// `http://localhost.example.org` and `http://localhost@example.org` through; and it is
+/// checked for every request, since object addresses come from the server's answers.
+fn check_url(url: &str) -> Result<()> {
+    let allowed = url::Url::parse(url).is_ok_and(|u| match (u.scheme(), u.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Domain(d))) => d.eq_ignore_ascii_case("localhost"),
+        ("http", Some(url::Host::Ipv4(ip))) => ip.is_loopback(),
+        ("http", Some(url::Host::Ipv6(ip))) => ip.is_loopback(),
+        _ => false,
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(CoreError::Backend(tf(
+            "mail.core.dav.needs_https",
+            &[("url", url)],
+        )))
     }
 }
 
@@ -1283,6 +1303,39 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
         ));
         assert!(!xml_has_element(resps[0], "resourcetype"));
         assert_eq!(xml_unescape("<![CDATA[a<b]]>"), "a<b");
+    }
+
+    #[test]
+    fn the_password_only_goes_over_tls_or_to_this_machine() {
+        for ok in [
+            "https://cloud.example.de/remote.php/dav/",
+            "http://localhost:5232/user/",
+            "http://LOCALHOST/dav",
+            "http://127.0.0.1:8080/",
+            "http://[::1]:8080/",
+        ] {
+            assert!(check_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://cloud.example.de/dav/",
+            "http://localhost.example.org/dav/",
+            "http://localhost@example.org/dav/",
+            "http://localhost:secret@example.org/",
+            "ftp://localhost/",
+            "localhost/dav",
+            "",
+        ] {
+            assert!(check_url(bad).is_err(), "{bad}");
+        }
+        // Object addresses come from the server: an answer that points to plain HTTP is not
+        // followed with the password, for reads and writes alike.
+        let cfg = AccountConfig::new_imap("a", "A", "a@x.de", "i", 993, "s", 465);
+        let dav = DavClient::with_password(&cfg, "geheim");
+        let plain = resolve("https://cloud.example.de/dav/", "http://198.51.100.7/a.ics").unwrap();
+        assert!(dav.get_object(&plain).is_err());
+        assert!(dav.put_object(&plain, "text/calendar", "", None).is_err());
+        assert!(dav.delete_object(&plain, None).is_err());
+        assert!(dav.request("PROPFIND", &plain, Some("0"), "").is_err());
     }
 
     #[test]
