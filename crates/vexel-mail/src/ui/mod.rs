@@ -81,15 +81,31 @@ pub(super) struct RenderCtx<'a> {
 /// Pixel widths of the mail sidebar and message list for a window `w` pixels wide, from the
 /// saved widths (logical px, `None` = default). The minimums win over the maximums, so a
 /// window too narrow for both never yields an inverted range.
+///
+/// In a narrow window the reader keeps room for its text and buttons: the list gives way
+/// first, then the sidebar, each down to its minimum. (At 760 px the two used to leave the
+/// reader a third of the window.)
 pub(crate) fn pane_widths(w: f32, s: f32, sidebar: Option<f32>, list: Option<f32>) -> (f32, f32) {
-    let sidebar_w = (sidebar.unwrap_or(212.0) * s)
+    const SIDEBAR_MIN: f32 = 150.0;
+    const LIST_MIN: f32 = 220.0;
+    const READER_MIN: f32 = 330.0;
+    let mut sidebar_w = (sidebar.unwrap_or(212.0) * s)
         .min(w * 0.34)
-        .max(150.0 * s)
+        .max(SIDEBAR_MIN * s)
         .round();
-    let list_w = (list.unwrap_or(324.0) * s)
+    let mut list_w = (list.unwrap_or(324.0) * s)
         .min((w - sidebar_w) * 0.52)
-        .max(220.0 * s)
+        .max(LIST_MIN * s)
         .round();
+    let mut short = READER_MIN * s - (w - sidebar_w - list_w);
+    if short > 0.0 {
+        let give = short.min(list_w - LIST_MIN * s).max(0.0).round();
+        list_w -= give;
+        short -= give;
+    }
+    if short > 0.0 {
+        sidebar_w -= short.min(sidebar_w - SIDEBAR_MIN * s).max(0.0).round();
+    }
     (sidebar_w, list_w)
 }
 

@@ -2325,6 +2325,63 @@ fn quoted_tail_is_folded_behind_a_toggle_until_asked_for() {
     assert_eq!(toggle(&stage), None);
 }
 
+#[test]
+fn narrow_windows_leave_the_reader_room_and_cut_no_buttons() {
+    // The list gives way first, then the sidebar; neither goes below its minimum.
+    let s = 1.15f32;
+    for w_logical in [680.0f32, 760.0, 900.0, 1220.0] {
+        let w = w_logical * s;
+        let (sb, list) = super::pane_widths(w, s, None, None);
+        let reader = w - sb - list;
+        assert!(sb >= 150.0 * s - 0.5 && list >= 220.0 * s - 0.5);
+        let at_minimum = sb <= 150.0 * s + 0.5 && list <= 220.0 * s + 0.5;
+        assert!(
+            reader >= 330.0 * s - 1.5 || at_minimum,
+            "{w_logical}: reader {reader}, sidebar {sb}, list {list}"
+        );
+    }
+    assert_eq!(super::pane_widths(1220.0, 1.0, None, None), (212.0, 324.0));
+    // A list dragged wide in a narrow window stops where the reader's minimum begins.
+    let (sb, list) = super::pane_widths(900.0, 1.0, Some(212.0), Some(600.0));
+    assert_eq!((sb, list), (212.0, 358.0));
+
+    // No click target reaches beyond the window in any view, also not at the smallest size.
+    let fx = Fixture::demo();
+    for (w, h) in [(680u32, 420u32), (760, 560), (900, 600)] {
+        for (mode, view) in [
+            (AppMode::Mail, CalendarViewMode::Agenda),
+            (AppMode::Calendar, CalendarViewMode::Agenda),
+            (AppMode::Calendar, CalendarViewMode::Week),
+            (AppMode::Contacts, CalendarViewMode::Agenda),
+        ] {
+            let mut stage = Stage::new(w, h);
+            let mut input = fx.input();
+            input.mode = mode;
+            input.cal_view_mode = view;
+            input.selected_event_id = fx.events.first().map(|e| e.id.as_str());
+            input.selected_contact_id = fx.contacts.first().map(|c| c.id.as_str());
+            stage.render(&input);
+            for (r, hit) in &stage.renderer.hits {
+                assert!(
+                    r.x >= -0.5 && r.x + r.w <= w as f32 + 0.5,
+                    "{w}x{h} {mode:?}/{view:?}: {hit:?} at {r:?} leaves the window"
+                );
+            }
+            if mode == AppMode::Calendar {
+                // The view switcher stays above the status bar.
+                let switcher = stage
+                    .renderer
+                    .hits
+                    .iter()
+                    .find(|(_, hit)| *hit == UiHit::CalendarSetView(CalendarViewMode::Week))
+                    .map(|(r, _)| *r)
+                    .expect("view switcher");
+                assert!(switcher.y + switcher.h <= h as f32 - 25.0 * 1.15);
+            }
+        }
+    }
+}
+
 /// Writes `canvas` as a PNG file.
 fn write_png(canvas: &Canvas, path: &std::path::Path) {
     let file = std::fs::File::create(path).unwrap();
@@ -2357,6 +2414,12 @@ fn shots_of_the_demo_views() {
             stage.render(&input);
             write_png(&stage.canvas, &dir.join(format!("{mode:?}-{w}x{h}.png")));
         }
+        let mut stage = Stage::new(w, h);
+        let mut input = fx.input();
+        input.mode = AppMode::Calendar;
+        input.cal_view_mode = CalendarViewMode::Week;
+        stage.render(&input);
+        write_png(&stage.canvas, &dir.join(format!("Week-{w}x{h}.png")));
         // A reply chain, its quoted tail folded and shown.
         let mut reply = Fixture::demo();
         let mut msg = reply.selected.clone().unwrap();

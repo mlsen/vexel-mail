@@ -202,7 +202,16 @@ pub fn render_calendar_view(
     // day (25 ms per frame with 1500 events).
     let spans: Vec<(NaiveDate, NaiveDate)> = visible_events.iter().map(|e| e.day_span()).collect();
     let list_w = if view_mode == CalendarViewMode::Week {
-        ((w - left_w) * 0.66).max(360.0 * s).round()
+        // The week needs its seven columns and the detail pane room for its buttons. A
+        // window too narrow for both shows the week alone (the pane used to hang out of
+        // the window, cut through); the agenda has the details there.
+        let rest = w - left_w;
+        let detail_min = 200.0 * s;
+        if rest - detail_min >= 300.0 * s {
+            (rest * 0.66).max(360.0 * s).min(rest - detail_min).round()
+        } else {
+            rest
+        }
     } else {
         (350.0 * s).min((w - left_w) * 0.44).round()
     };
@@ -376,69 +385,74 @@ pub fn render_calendar_view(
         sy += (rows as f32) * cell_h + 14.0 * s;
     }
 
-    // Overview stats
-    sy = draw_section_label(
-        canvas,
-        text,
-        &t("mail.views.calendar.overview"),
-        pad,
-        sy,
-        left_w - pad * 2.0,
-        pal.text_muted,
-        pal.ui_font,
-        s,
-    );
-    let today_count = spans
-        .iter()
-        .filter(|(first, last)| *first <= today && today <= *last)
-        .count();
-    let upcoming_count = spans.iter().filter(|(_, last)| *last >= today).count();
-    let week_end = today + chrono::Duration::days(6);
-    let week_count = spans
-        .iter()
-        .filter(|(first, last)| *last >= today && *first <= week_end)
-        .count();
-    for (label, val, col) in [
-        (t("mail.views.calendar.today"), today_count, pal.accent),
-        (t("mail.views.calendar.upcoming"), upcoming_count, pal.info),
-        (
-            t("mail.views.calendar.next_7_days"),
-            week_count,
-            pal.text_sec,
-        ),
-    ] {
-        let r = UiRect::new(pad, sy, left_w - pad * 2.0, 24.0 * s);
-        text.draw_text(
+    // Overview stats. In a low window they make room for the view switcher below them,
+    // which used to end up under the status bar.
+    let overview_h = (20.0 + 3.0 * 24.0) * s;
+    let switcher_h = (8.0 + 24.0 + 6.0) * s;
+    if sy + overview_h + switcher_h <= body_y + body_h {
+        sy = draw_section_label(
             canvas,
-            &label,
-            (r.x + 4.0 * s) as i32,
-            r.y as i32,
-            (r.w - 40.0 * s) as i32,
-            r.h as i32,
-            TextStyle {
-                font_family: pal.ui_font,
-                size: 11.6 * s,
-                color: pal.text_sec,
-                ..TextStyle::default()
-            },
+            text,
+            &t("mail.views.calendar.overview"),
+            pad,
+            sy,
+            left_w - pad * 2.0,
+            pal.text_muted,
+            pal.ui_font,
+            s,
         );
-        text.draw_text(
-            canvas,
-            &val.to_string(),
-            (r.x + r.w - 36.0 * s) as i32,
-            r.y as i32,
-            (32.0 * s) as i32,
-            r.h as i32,
-            TextStyle {
-                font_family: pal.ui_font,
-                monospace: false,
-                size: 11.2 * s,
-                bold: true,
-                color: col,
-                align: TextAlign::Right,
-            },
-        );
-        sy += 24.0 * s;
+        let today_count = spans
+            .iter()
+            .filter(|(first, last)| *first <= today && today <= *last)
+            .count();
+        let upcoming_count = spans.iter().filter(|(_, last)| *last >= today).count();
+        let week_end = today + chrono::Duration::days(6);
+        let week_count = spans
+            .iter()
+            .filter(|(first, last)| *last >= today && *first <= week_end)
+            .count();
+        for (label, val, col) in [
+            (t("mail.views.calendar.today"), today_count, pal.accent),
+            (t("mail.views.calendar.upcoming"), upcoming_count, pal.info),
+            (
+                t("mail.views.calendar.next_7_days"),
+                week_count,
+                pal.text_sec,
+            ),
+        ] {
+            let r = UiRect::new(pad, sy, left_w - pad * 2.0, 24.0 * s);
+            text.draw_text(
+                canvas,
+                &label,
+                (r.x + 4.0 * s) as i32,
+                r.y as i32,
+                (r.w - 40.0 * s) as i32,
+                r.h as i32,
+                TextStyle {
+                    font_family: pal.ui_font,
+                    size: 11.6 * s,
+                    color: pal.text_sec,
+                    ..TextStyle::default()
+                },
+            );
+            text.draw_text(
+                canvas,
+                &val.to_string(),
+                (r.x + r.w - 36.0 * s) as i32,
+                r.y as i32,
+                (32.0 * s) as i32,
+                r.h as i32,
+                TextStyle {
+                    font_family: pal.ui_font,
+                    monospace: false,
+                    size: 11.2 * s,
+                    bold: true,
+                    color: col,
+                    align: TextAlign::Right,
+                },
+            );
+            sy += 24.0 * s;
+        }
     }
 
     // View mode switcher: Agenda | Woche
@@ -853,7 +867,9 @@ pub fn render_calendar_view(
 
     // 3. Right Column: Event Detail Pane
     let dpad = 22.0 * s;
-    if let Some(ev) = selected_event_id
+    if w - detail_x < 1.0 {
+        // No room for it next to the week (see `list_w`).
+    } else if let Some(ev) = selected_event_id
         .and_then(|id| visible_events.iter().copied().find(|e| e.id == id))
         .or_else(|| visible_events.first().copied())
     {
@@ -865,7 +881,8 @@ pub fn render_calendar_view(
             (detail_x + dpad) as i32,
             dy as i32,
             (detail_w - dpad * 2.0) as i32,
-            (60.0 * s) as i32,
+            // Three whole lines: a narrow pane used to show the third cut through.
+            3 * (17.0 * s * 1.3).ceil() as i32,
             1.3,
             TextStyle {
                 font_family: pal.ui_font,
@@ -882,13 +899,15 @@ pub fn render_calendar_view(
             ev.formatted_day_header(),
             ev.formatted_time_range()
         );
-        text.draw_text(
+        // Wrapped: in a narrow pane the time used to be cut off behind the date.
+        let when_h = text.draw_text_wrapped(
             canvas,
             &when_line,
             (detail_x + dpad) as i32,
             dy as i32,
             (detail_w - dpad * 2.0) as i32,
-            (20.0 * s) as i32,
+            (40.0 * s) as i32,
+            1.3,
             TextStyle {
                 font_family: pal.ui_font,
                 size: 12.0 * s,
@@ -896,8 +915,8 @@ pub fn render_calendar_view(
                 color: pal.accent,
                 ..TextStyle::default()
             },
-        );
-        dy += 24.0 * s;
+        ) as f32;
+        dy += when_h.max(18.0 * s) + 6.0 * s;
 
         if !ev.location.is_empty() {
             text.draw_ellipsized(
@@ -965,24 +984,33 @@ pub fn render_calendar_view(
         let mut bx = detail_x + dpad;
         let bh = 26.0 * s;
         if !own_event {
-            for (lbl, st, col) in [
+            // The three share the pane's width; too narrow for their labels (they used to
+            // run past the pane's edge), they show their marks only.
+            let gap = 8.0 * s;
+            let bw = (88.0 * s).min((detail_w - dpad * 2.0 - gap * 2.0) / 3.0);
+            let marks_only = bw < 80.0 * s;
+            for (lbl, mark, st, col) in [
                 (
                     t("mail.views.calendar.accept"),
+                    "✓",
                     EventResponseStatus::Accepted,
                     pal.ok,
                 ),
                 (
                     t("mail.views.calendar.tentative"),
+                    "?",
                     EventResponseStatus::Tentative,
                     pal.warn,
                 ),
                 (
                     t("mail.views.calendar.decline"),
+                    "✕",
                     EventResponseStatus::Declined,
                     pal.err,
                 ),
             ] {
-                let bw = 88.0 * s;
+                let lbl = if marks_only { mark.to_string() } else { lbl };
+                let bw = if marks_only { bw.min(44.0 * s) } else { bw };
                 let r = UiRect::new(bx, dy, bw, bh);
                 let active = ev.response_status == st;
                 draw_subtle_button(
@@ -1004,12 +1032,12 @@ pub fn render_calendar_view(
                     s,
                 );
                 hits.push((r, UiHit::RespondEvent(ev.id.clone(), st)));
-                bx += bw + 8.0 * s;
+                bx += bw + gap;
             }
         }
 
         if let Some(ref url) = ev.meeting_url {
-            let jw = 132.0 * s;
+            let jw = (132.0 * s).min(detail_w - dpad * 2.0);
             // Not enough room next to the RSVP buttons: put "Beitreten" on its own row instead
             // of letting it run past the panel edge.
             let jx = if own_event { bx } else { bx + 6.0 * s };
@@ -1045,8 +1073,10 @@ pub fn render_calendar_view(
 
         // Edit & Delete Event buttons; deleting an invitation just removes it from this calendar.
         let mut del_x = detail_x + dpad;
+        // Side by side also in a narrow pane.
+        let edit_w = (92.0 * s).min((detail_w - dpad * 2.0 - 8.0 * s) * 0.5);
         if own_event {
-            let edit_r = UiRect::new(detail_x + dpad, dy, 92.0 * s, bh);
+            let edit_r = UiRect::new(detail_x + dpad, dy, edit_w, bh);
             draw_subtle_button(
                 canvas,
                 text,
@@ -1067,7 +1097,7 @@ pub fn render_calendar_view(
 
         let del_hit = UiHit::DeleteEvent(ev.id.clone());
         let del_armed = armed_delete == Some(&del_hit);
-        let del_r = UiRect::new(del_x, dy, 92.0 * s, bh);
+        let del_r = UiRect::new(del_x, dy, edit_w, bh);
         draw_subtle_button(
             canvas,
             text,

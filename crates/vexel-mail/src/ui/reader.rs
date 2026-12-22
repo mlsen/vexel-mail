@@ -1799,10 +1799,13 @@ impl MailRenderer {
                         .min(104.0 * s);
                     (acc, w)
                 });
-            let acc_reserved = acc_label.map_or(0.0, |(_, w)| w + 30.0 * s);
             let sender_x = reader_x + pad + av_sz + 10.0 * s;
-            let sender_w =
-                (reader_w - pad * 2.0 - av_sz - (100.0 * s).max(acc_reserved)).max(80.0 * s);
+            // What the two lines next to the avatar have. In a narrow reader the account
+            // label goes before the sender's name is squeezed (the two used to overlap).
+            let row_w = (reader_x + reader_w - pad - sender_x).max(1.0);
+            let acc_label = acc_label.filter(|(_, w)| row_w - (w + 30.0 * s) >= 90.0 * s);
+            let acc_reserved = acc_label.map_or(0.0, |(_, w)| w + 30.0 * s);
+            let sender_w = (row_w - acc_reserved).max(1.0);
             text.draw_ellipsized(
                 canvas,
                 &msg.sender_name,
@@ -1830,22 +1833,33 @@ impl MailRenderer {
                 msg.recipients.join(", ")
             };
             let addr_line = format!("{}  →  {}", msg.sender_email, to_str);
-            text.draw_ellipsized(
-                canvas,
-                &addr_line,
-                sender_x as i32,
-                (meta_y + 15.0 * s) as i32,
-                (reader_w - pad * 2.0 - av_sz - 124.0 * s).max(80.0 * s) as i32,
-                (15.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 10.8 * s,
-                    color: c_text_muted,
-                    ..TextStyle::default()
-                },
-            );
-
             let ts = msg.formatted_reader_time();
+            let ts_style = TextStyle {
+                font_family: ui_font,
+                size: 10.8 * s,
+                color: c_text_muted,
+                align: TextAlign::Right,
+                ..TextStyle::default()
+            };
+            // The addresses end before the date; too little room, and only the date is shown.
+            let addr_w = row_w - text.measure_width(&ts, ts_style).min(110.0 * s) - 12.0 * s;
+            if addr_w >= 48.0 * s {
+                text.draw_ellipsized(
+                    canvas,
+                    &addr_line,
+                    sender_x as i32,
+                    (meta_y + 15.0 * s) as i32,
+                    addr_w as i32,
+                    (15.0 * s) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 10.8 * s,
+                        color: c_text_muted,
+                        ..TextStyle::default()
+                    },
+                );
+            }
+
             if let Some((acc, name_w)) = acc_label {
                 let right = reader_x + reader_w - pad;
                 text.draw_ellipsized(
@@ -1874,13 +1888,7 @@ impl MailRenderer {
                 (meta_y + 16.0 * s) as i32,
                 (110.0 * s) as i32,
                 (15.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 10.8 * s,
-                    color: c_text_muted,
-                    align: TextAlign::Right,
-                    ..TextStyle::default()
-                },
+                ts_style,
             );
 
             // Quick Reply Bar docked at bottom of Reader
