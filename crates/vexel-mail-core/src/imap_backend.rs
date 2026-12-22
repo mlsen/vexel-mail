@@ -17,7 +17,7 @@ use native_tls::{TlsConnector, TlsStream};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::backend::{sync_limit_for_role, SyncSummary};
+use crate::backend::{prune_vanished_folders, sync_limit_for_role, SyncSummary};
 use crate::config::{AccountConfig, ImapAuthMode, TlsMode};
 use crate::error::{CoreError, Result};
 use crate::i18n::{t, tf, tnf};
@@ -322,6 +322,10 @@ impl ImapBackend {
             };
             store.upsert_folder(&folder)?;
             folders.push(folder);
+        }
+        let vanished = prune_vanished_folders(store, &self.cfg.id, &folders)?;
+        if vanished > 0 {
+            info!(account = %self.cfg.id, vanished, "dropped folders that are gone on the server");
         }
 
         // Primary folders (Inbox, Sent, Drafts, Archive, Trash) every time; secondary ones

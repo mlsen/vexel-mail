@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::backend::{sync_limit_for_role, SyncSummary};
+use crate::backend::{prune_vanished_folders, sync_limit_for_role, SyncSummary};
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
 use crate::graph_auth::ensure_valid_access_token;
@@ -329,7 +329,7 @@ impl GraphBackend {
             }
         }
 
-        let (all_folders, _): (Vec<GraphFolder>, _) = graph_get_all(
+        let (all_folders, complete): (Vec<GraphFolder>, _) = graph_get_all(
             &format!("{GRAPH_BASE}/me/mailFolders?$top=100&$select=id,displayName"),
             &self.access_token,
             false,
@@ -354,6 +354,12 @@ impl GraphBackend {
             };
             store.upsert_folder(&folder)?;
             folders.push(folder);
+        }
+        if complete {
+            let vanished = prune_vanished_folders(store, &self.cfg.id, &folders)?;
+            if vanished > 0 {
+                info!(account = %self.cfg.id, vanished, "dropped folders that are gone on the server");
+            }
         }
 
         // Every folder, custom ones and junk included: server rules file mail into them. After
