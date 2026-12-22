@@ -427,6 +427,8 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         }
     }
 
+    app.autosave_compose_now();
+
     // The window is gone: a start from now on opens a new one instead of handing its request
     // to this process, which only finishes its queued work.
     drop(gui_lock);

@@ -297,6 +297,13 @@ impl MailApp {
         }
     }
 
+    /// The window is closing with compose open: write the snapshot now, the periodic one may
+    /// be ten seconds behind. The next start reopens it.
+    pub(crate) fn autosave_compose_now(&mut self) {
+        self.compose_autosave = None;
+        self.autosave_compose();
+    }
+
     /// Opens a saved draft (server or local) in compose to continue it.
     pub(super) fn open_compose_edit_draft(&mut self) {
         let Some(msg) = self.selected_message().cloned() else {
