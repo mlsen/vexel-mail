@@ -3519,7 +3519,7 @@ pub(crate) mod tests {
         let sent = store
             .record_sent_draft(&OutgoingDraft {
                 account_id: "acc-m365".into(),
-                to: vec!["a.weber@acme-corp.de".into()],
+                to: vec!["a.weber@acme-corp.example".into()],
                 cc: vec![],
                 subject: "Re: Architektur-Review".into(),
                 body_text: "Passt, bis Donnerstag!".into(),

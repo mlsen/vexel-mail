@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn parses_mx_and_srv_answers() {
-        let q = build_query(7, "firma.de", QTYPE_MX).unwrap();
+        let q = build_query(7, "firma.example", QTYPE_MX).unwrap();
         let mut mx = vec![0, 10];
         mx.extend(name("firma-de.mail.protection.outlook.com"));
         let r = response(&q, &[(QTYPE_MX, mx)]);
@@ -440,14 +440,14 @@ mod tests {
         // Wrong id: not our answer.
         assert!(parse_response(&r, 8, QTYPE_MX).is_none());
 
-        let q = build_query(9, "_imaps._tcp.firma.de", QTYPE_SRV).unwrap();
+        let q = build_query(9, "_imaps._tcp.firma.example", QTYPE_SRV).unwrap();
         let mut srv = vec![0, 0, 0, 1, 0x03, 0xE1]; // priority 0, weight 1, port 993
-        srv.extend(name("mail.firma.de"));
+        srv.extend(name("mail.firma.example"));
         let r = response(&q, &[(QTYPE_SRV, srv)]);
         assert_eq!(
             parse_response(&r, 9, QTYPE_SRV).unwrap(),
             vec![Record::Srv {
-                target: "mail.firma.de".into(),
+                target: "mail.firma.example".into(),
                 port: 993,
                 priority: 0
             }]
@@ -463,7 +463,7 @@ mod tests {
             discover_known("x@hotmail.de").unwrap().kind,
             DiscoveredKind::Microsoft365
         );
-        assert!(discover_known("x@firma.de").is_none());
+        assert!(discover_known("x@firma.example").is_none());
         assert!(build_query(1, "bad..name", QTYPE_MX).is_none());
     }
 }

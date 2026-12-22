@@ -2561,7 +2561,7 @@ mod tests {
             <html><head><style>.x{color:red}</style></head><body>
               <div style="display: none; max-height: 0;">Invisible Preheader Spam</div>
               <h1>Bestellung #42</h1>
-              <p>Hallo <b>Marius</b>, dein Paket ist unterwegs.</p>
+              <p>Hallo <b>Jonas</b>, dein Paket ist unterwegs.</p>
               <blockquote>Vorherige Nachricht vom Support</blockquote>
               <ul><li>Item A</li><li>Item B</li></ul>
               <table>
@@ -2623,14 +2623,14 @@ mod tests {
               <div id="appendonsend"></div>
               <hr/>
               <div id="divRplyFwdMsg">
-                <b>Von:</b> Kathrin &lt;k@firma.de&gt;<br/>
+                <b>Von:</b> Kathrin &lt;k@firma.example&gt;<br/>
                 <b>Gesendet:</b> Freitag, 18. Dezember 2026 10:15<br/>
                 <b>Betreff:</b> Teams-Meeting
               </div>
               <div>
                 <p class="MsoNormal">Hattest du seinerzeit nicht Teams eingerichtet?</p>
                 <div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm">
-                  <p><b>Von:</b> Marius<br/><b>Gesendet:</b> Donnerstag</p>
+                  <p><b>Von:</b> Jonas<br/><b>Gesendet:</b> Donnerstag</p>
                 </div>
                 <p>Alte Antwort von gestern.</p>
               </div>
@@ -2831,10 +2831,10 @@ mod tests {
 
     #[test]
     fn converts_composed_markdown_to_email_html() {
-        let md = "Hallo **Marius**,\n\nhier ist *kursiv* und `cargo test`.\n\n> Ein Zitat\n\n- Punkt 1\n- Punkt 2";
+        let md = "Hallo **Jonas**,\n\nhier ist *kursiv* und `cargo test`.\n\n> Ein Zitat\n\n- Punkt 1\n- Punkt 2";
         assert!(has_markdown_formatting(md));
         let html = markdown_to_email_html(md);
-        assert!(html.contains("<strong>Marius</strong>"));
+        assert!(html.contains("<strong>Jonas</strong>"));
         assert!(html.contains("<em>kursiv</em>"));
         assert!(html.contains("cargo test</code>"));
         assert!(html.contains("<blockquote"));

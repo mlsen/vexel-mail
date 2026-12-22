@@ -590,7 +590,7 @@ mod tests {
     fn parses_plain_rfc822_message() {
         let raw = concat!(
             "From: Anna Weber <anna@example.de>\r\n",
-            "To: ml@firma.de\r\n",
+            "To: jb@firma.example\r\n",
             "Subject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe_aus_Hamburg?=\r\n",
             "Date: Thu, 18 Dec 2026 16:30:00 +0100\r\n",
             "Content-Type: text/plain; charset=utf-8\r\n",
@@ -602,7 +602,7 @@ mod tests {
         assert_eq!(parsed.sender_email, "anna@example.de");
         assert_eq!(parsed.subject, "Grüße aus Hamburg");
         assert!(parsed.body_text.contains("Das ist ein Test."));
-        assert_eq!(parsed.recipients, vec!["ml@firma.de"]);
+        assert_eq!(parsed.recipients, vec!["jb@firma.example"]);
     }
 
     #[test]

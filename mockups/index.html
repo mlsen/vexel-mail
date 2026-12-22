@@ -1475,7 +1475,7 @@
         </div>
         <div class="compose-field">
           <label>Von</label>
-          <span class="mono" style="font-size:11.5px; color:var(--text-primary);">ml@firma.de</span>
+          <span class="mono" style="font-size:11.5px; color:var(--text-primary);">jb@firma.example</span>
           <span class="proto-chip proto-m365">M365</span>
         </div>
         <div class="compose-field">
@@ -1506,7 +1506,7 @@
       {
         id: 1,
         sender: "Anna Weber",
-        email: "a.weber@acme-corp.de",
+        email: "a.weber@acme-corp.example",
         initials: "AW",
         avatarBg: "var(--accent-soft)",
         avatarColor: "var(--accent)",
@@ -1557,7 +1557,7 @@
       {
         id: 3,
         sender: "Lukas Hartmann",
-        email: "lukas@mailbox.org",
+        email: "lukas@example.org",
         initials: "LH",
         avatarBg: "var(--info-soft)",
         avatarColor: "var(--info)",
@@ -1697,11 +1697,11 @@
         <div>
           <div class="side-section-title"><span>Konten</span><span class="mono">3</span></div>
           <button class="side-item ${state.accountFilter === 'm365' ? 'active' : ''}" data-acc="m365">
-            <span class="side-item-left"><span class="acc-dot acc-m365"></span><span class="side-item-label">ml@firma.de</span></span>
+            <span class="side-item-left"><span class="acc-dot acc-m365"></span><span class="side-item-label">jb@firma.example</span></span>
             <span class="proto-chip proto-m365">M365</span>
           </button>
           <button class="side-item ${state.accountFilter === 'imap' ? 'active' : ''}" data-acc="imap">
-            <span class="side-item-left"><span class="acc-dot acc-imap"></span><span class="side-item-label">privat@mailbox.org</span></span>
+            <span class="side-item-left"><span class="acc-dot acc-imap"></span><span class="side-item-label">privat@example.org</span></span>
             <span class="proto-chip proto-imap">IMAP</span>
           </button>
           <button class="side-item ${state.accountFilter === 'onprem' ? 'active' : ''}" data-acc="onprem">
@@ -1775,7 +1775,7 @@
               <div class="avatar" style="background:${mail.avatarBg}; color:${mail.avatarColor};">${mail.initials}</div>
               <div>
                 <div class="sender-name">${mail.sender} <span class="proto-chip proto-${mail.account}" style="margin-left:4px;">${mail.accountLabel}</span></div>
-                <div class="sender-addr mono">${mail.email} → ml@firma.de</div>
+                <div class="sender-addr mono">${mail.email} → jb@firma.example</div>
               </div>
             </div>
             <span class="mono" style="font-size:11px; color:var(--text-muted);">${mail.time}</span>

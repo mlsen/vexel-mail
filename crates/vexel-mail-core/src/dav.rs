@@ -2726,7 +2726,7 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
 
     #[test]
     fn contact_edits_patch_the_stored_vcard() {
-        let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u1\r\nFN:Anna Weber\r\nN:Weber;Anna;;;\r\nEMAIL;TYPE=WORK:anna@x.de\r\nEMAIL;TYPE=HOME:anna@home.de\r\nTEL;TYPE=WORK:+49 30 1\r\nORG:ACME GmbH;IT\r\nPHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\nBDAY:1980-01-02\r\nEND:VCARD\r\n";
+        let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u1\r\nFN:Anna Weber\r\nN:Weber;Anna;;;\r\nEMAIL;TYPE=WORK:anna@x.de\r\nEMAIL;TYPE=HOME:anna@home.example\r\nTEL;TYPE=WORK:+49 30 1\r\nORG:ACME GmbH;IT\r\nPHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\nBDAY:1980-01-02\r\nEND:VCARD\r\n";
         let orig = Contact {
             id: "c".into(),
             account_id: "a".into(),
@@ -2741,7 +2741,7 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
         };
         let edited = Contact {
             display_name: "Anna Maria Weber".into(),
-            email: "anna@acme.de".into(),
+            email: "anna@acme.example".into(),
             company: "ACME; AG".into(),
             notes: "Zeile 1\nZeile 2".into(),
             ..orig.clone()
@@ -2749,8 +2749,8 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
         let out = patch_vcard(vcf, "u1", &orig, &edited);
         assert!(out.contains("FN:Anna Maria Weber\r\n"));
         assert!(out.contains("N:Weber;Anna Maria;;;\r\n"));
-        assert!(out.contains("EMAIL;TYPE=WORK:anna@acme.de\r\n"));
-        assert!(out.contains("EMAIL;TYPE=HOME:anna@home.de\r\n"));
+        assert!(out.contains("EMAIL;TYPE=WORK:anna@acme.example\r\n"));
+        assert!(out.contains("EMAIL;TYPE=HOME:anna@home.example\r\n"));
         assert!(out.contains("TEL;TYPE=WORK:+49 30 1\r\n"));
         assert!(out.contains("ORG:ACME\\; AG;IT\r\n"));
         assert!(out.contains("PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n"));
@@ -2775,7 +2775,7 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
             account_id: "a".into(),
             remote_id: String::new(),
             display_name: "Anna Weber".into(),
-            email: "anna@acme.de".into(),
+            email: "anna@acme.example".into(),
             phone: "+49 30 555".into(),
             company: "ACME; GmbH".into(),
             job_title: "Architect".into(),
@@ -2786,7 +2786,7 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
         let parsed = parse_vcards(&vcf);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].full_name, "Anna Weber");
-        assert_eq!(parsed[0].emails, vec!["anna@acme.de"]);
+        assert_eq!(parsed[0].emails, vec!["anna@acme.example"]);
         assert_eq!(parsed[0].phones, vec!["+49 30 555"]);
         assert_eq!(parsed[0].title, "Architect");
         assert_eq!(parsed[0].note, "Zeile 1\nZeile 2");

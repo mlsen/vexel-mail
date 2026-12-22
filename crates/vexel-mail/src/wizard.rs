@@ -18,7 +18,7 @@ pub enum WizardStep {
 }
 
 /// Name for the sidebar when the address is all there is: the provider ("Gmail"), else the
-/// domain ("firma.de" → "Firma").
+/// domain ("firma.example" → "Firma").
 pub fn default_label(email: &str, discovery: Option<&Discovery>) -> String {
     if let Some(p) = discovery.and_then(|d| d.provider.as_deref()) {
         if p != "Microsoft 365" && p != "Google Workspace" {
@@ -881,12 +881,12 @@ mod tests {
     fn labels_come_from_provider_or_domain() {
         let gmail = vexel_mail_core::discover::discover_known("a@gmail.com");
         assert_eq!(default_label("a@gmail.com", gmail.as_ref()), "Gmail");
-        assert_eq!(default_label("ml@firma.de", None), "Firma");
+        assert_eq!(default_label("jb@firma.example", None), "Firma");
         let m365 =
             vexel_mail_core::discover::classify_mx(
                 &["firma-de.mail.protection.outlook.com".into()],
             );
-        assert_eq!(default_label("ml@firma.de", m365.as_ref()), "Firma");
+        assert_eq!(default_label("jb@firma.example", m365.as_ref()), "Firma");
     }
 
     #[test]

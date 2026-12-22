@@ -1307,7 +1307,7 @@ mod subject_tests {
     fn plausible_recipients() {
         for ok in [
             "a@b.de",
-            " Anna Weber <a.weber@acme-corp.de> ",
+            " Anna Weber <a.weber@acme-corp.example> ",
             "root@localhost",
         ] {
             assert!(is_plausible_recipient(ok), "{ok}");

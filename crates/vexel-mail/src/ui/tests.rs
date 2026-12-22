@@ -18,8 +18,8 @@ fn contact(name: &str, email: &str) -> Contact {
 #[test]
 fn autocomplete_prefers_word_starts_and_skips_taken_addresses() {
     let contacts = vec![
-        contact("Lukas Hartmann", "lukas@mailbox.org"),
-        contact("Anna Weber", "a.weber@acme-corp.de"),
+        contact("Lukas Hartmann", "lukas@example.org"),
+        contact("Anna Weber", "a.weber@acme-corp.example"),
     ];
     let names = |raw: &str| -> Vec<String> {
         autocomplete_matches(&contacts, raw)
@@ -28,9 +28,9 @@ fn autocomplete_prefers_word_starts_and_skips_taken_addresses() {
             .collect()
     };
     assert_eq!(names("ann"), ["Anna Weber", "Lukas Hartmann"]);
-    assert_eq!(names("lukas@mailbox.org, ann"), ["Anna Weber"]);
+    assert_eq!(names("lukas@example.org, ann"), ["Anna Weber"]);
     assert!(names("a").is_empty());
-    assert!(names("lukas@mailbox.org").is_empty());
+    assert!(names("lukas@example.org").is_empty());
 }
 
 #[test]
@@ -553,8 +553,8 @@ fn compose_state_reply_reply_all_forward_and_pristine() {
     let accounts = store.list_accounts().unwrap();
     let work = &accounts[0];
     let mut msg = store.get_message("msg-1").unwrap().unwrap();
-    msg.reply_to = vec!["support@acme-corp.de".into()];
-    msg.recipients = vec![work.email.clone(), "bob@acme-corp.de".into()];
+    msg.reply_to = vec!["support@acme-corp.example".into()];
+    msg.recipients = vec![work.email.clone(), "bob@acme-corp.example".into()];
 
     let mut compose = ComposeState::new();
     compose.open_new(Some(work), Some("Viele Grüße"));
@@ -568,14 +568,14 @@ fn compose_state_reply_reply_all_forward_and_pristine() {
     // Reply honours Reply-To over From
     compose.open_reply(&msg, Some(work), None);
     compose.mark_pristine();
-    assert_eq!(compose.to.text(), "support@acme-corp.de");
+    assert_eq!(compose.to.text(), "support@acme-corp.example");
     assert!(compose.subject.text().starts_with("Re: "));
     assert!(compose.is_unchanged());
 
     // Reply-all includes other recipients in CC, excluding own account email
     compose.open_reply_all(&msg, Some(work), None);
-    assert_eq!(compose.to.text(), "support@acme-corp.de");
-    assert!(compose.cc.text().contains("bob@acme-corp.de"));
+    assert_eq!(compose.to.text(), "support@acme-corp.example");
+    assert!(compose.cc.text().contains("bob@acme-corp.example"));
     assert!(!compose.cc.text().contains(&work.email));
 
     // Forward prefixes Fwd: and clears To

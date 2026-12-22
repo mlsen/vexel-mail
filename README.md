@@ -84,7 +84,7 @@ cargo build --release -p vexel-mail
 
 # Direkt aus einem mailto:-Link starten. Läuft schon ein Fenster, öffnet es das Verfassen-Fenster
 # und kommt nach vorn; es gibt immer nur ein Fenster pro Postfach-Cache
-./target/release/vexel-mail "mailto:name@firma.de?subject=Hallo&body=Moin!"
+./target/release/vexel-mail "mailto:name@firma.example?subject=Hallo&body=Moin!"
 
 # Konten per CLI verwalten
 vexel-mail account add --email name@mailbox.org
