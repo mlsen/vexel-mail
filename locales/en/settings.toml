@@ -122,6 +122,8 @@ print = "Print"
 compose = "COMPOSE"
 send = "Send"
 close_draft = "Close, saving the draft"
+format = "Bold / italic / code (Markdown)"
+undo_typing = "Undo / redo typing"
 
 # Key names in the shortcut list.
 [mail.settings.keys]

@@ -12,7 +12,7 @@ overview = "OVERVIEW"
 today = "Today"
 upcoming = "Upcoming"
 next_7_days = "Next 7 days"
-empty = "No events in this period.\n\nClick “+ Event” above or connect Exchange 365 with the Calendars.ReadWrite scope."
+empty = "No events in this period.\n\nCreate one with “+ Event”. Calendars come from Microsoft 365 or CalDAV (Settings › Accounts)."
 agenda_title.one = "Agenda ({count} event)"
 agenda_title.other = "Agenda ({count} events)"
 location = "Location: {location}"
@@ -96,7 +96,7 @@ location_placeholder = "Room or online link"
 attendees = "Attendees"
 attendees_placeholder = "optional: a@b.com, c@d.com"
 notes = "Notes"
-notes_placeholder = "Agenda / description..."
+notes_placeholder = "Agenda / description…"
 
 # "New contact" dialog.
 [mail.views.contact_form]

@@ -1548,7 +1548,7 @@ impl MailRenderer {
             if msg.list_unsubscribe.is_some() && msg.folder_role != FolderRole::Spam {
                 actions.push((
                     t("mail.ui.reader.unsubscribe"),
-                    68.0,
+                    78.0,
                     5,
                     UiHit::Unsubscribe,
                     c_info,

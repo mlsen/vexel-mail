@@ -113,7 +113,7 @@ delete = "Löschen"
 flag = "Markieren"
 read_unread = "Gelesen / ungelesen"
 spam = "Spam"
-find_in_mail = "Im geöffneten Mail suchen (sonst: Suchen)"
+find_in_mail = "In der geöffneten Mail suchen (sonst: Suchen)"
 copy = "Markierten Text kopieren"
 view_source = "Quelltext anzeigen"
 select_all = "Alle auswählen"
@@ -122,6 +122,8 @@ print = "Drucken"
 compose = "VERFASSEN"
 send = "Senden"
 close_draft = "Schließen, Entwurf wird gespeichert"
+format = "Fett / kursiv / Code (Markdown)"
+undo_typing = "Eingabe rückgängig / wiederholen"
 
 # Key names in the shortcut list.
 [mail.settings.keys]

@@ -371,6 +371,11 @@ fn shortcuts() -> Vec<(String, Vec<(String, String)>)> {
             vec![
                 (ctrl("Enter"), t("mail.settings.shortcuts.send")),
                 row("Esc", t("mail.settings.shortcuts.close_draft")),
+                (ctrl("B / I / E"), t("mail.settings.shortcuts.format")),
+                (
+                    format!("{}  ·  {}", ctrl("Z"), ctrl("Y")),
+                    t("mail.settings.shortcuts.undo_typing"),
+                ),
             ],
         ),
     ]
