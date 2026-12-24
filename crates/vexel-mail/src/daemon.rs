@@ -142,9 +142,9 @@ pub(crate) fn run_background_daemon() -> i32 {
             for ev in w.poll_events() {
                 use crate::worker::WorkerEvent;
                 match ev {
-                    WorkerEvent::SyncFinished { fetched, .. } => {
-                        if fetched > 0 && cfg.notify_new_mail && !window_open {
-                            notifier.show(&tn("mail.app.notify.new_mail", fetched));
+                    WorkerEvent::SyncFinished { new_mail, .. } => {
+                        if new_mail > 0 && cfg.notify_new_mail && !window_open {
+                            notifier.show(&tn("mail.app.notify.new_mail", new_mail));
                         }
                     }
                     WorkerEvent::OutboxHeld { subject, error } => {

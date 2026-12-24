@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::backend::{prune_vanished_folders, sync_limit_for_role, SyncSummary};
+use crate::backend::{mail_arrives_in, prune_vanished_folders, sync_limit_for_role, SyncSummary};
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
 use crate::graph_auth::ensure_valid_access_token;
@@ -500,6 +500,7 @@ impl GraphBackend {
                         total.fetched += s.fetched;
                     }
                     total.updated += s.updated;
+                    total.new_mail += s.new_mail;
                 }
                 Err(err) => {
                     warn!(
@@ -663,11 +664,13 @@ impl GraphBackend {
                     } else {
                         gm
                     };
+                    let unread = !gm.is_read.unwrap_or(true);
                     self.store_graph_message(store, attachments_dir, folder, gm)?;
                     if is_existing {
                         summary.updated += 1;
                     } else {
                         summary.fetched += 1;
+                        summary.new_mail += usize::from(unread && mail_arrives_in(folder.role));
                     }
                 }
                 if let Some(dl) = page.delta_link {
@@ -811,6 +814,7 @@ impl GraphBackend {
                 summary.updated += 1;
             } else {
                 summary.fetched += 1;
+                summary.new_mail += usize::from(unread && mail_arrives_in(folder.role));
             }
         }
 

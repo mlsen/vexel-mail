@@ -162,7 +162,8 @@ pub enum WorkerEvent {
     SyncStarted(String),
     SyncFinished {
         summary: String,
-        fetched: usize,
+        /// Unread mails that have just arrived, for the notification.
+        new_mail: usize,
     },
     MailSent(String),
     AutoReplyLoaded {
@@ -555,6 +556,7 @@ fn run_worker_loop(
     let attachments_dir = attachments_dir.to_path_buf();
     let mut pending: VecDeque<WorkerCmd> = VecDeque::new();
     let mut uploaded = UploadedDrafts::new(&attachments_dir);
+    let mut moved_in = MovedIn::default();
 
     loop {
         if pending.is_empty() {
@@ -601,7 +603,7 @@ fn run_worker_loop(
                 if syncable.is_empty() {
                     emit(WorkerEvent::SyncFinished {
                         summary: t("mail.worker.sync.nothing_to_sync"),
-                        fetched: 0,
+                        new_mail: 0,
                     });
                     continue;
                 }
@@ -611,6 +613,7 @@ fn run_worker_loop(
                 )));
                 let mut total_fetched = 0usize;
                 let mut total_updated = 0usize;
+                let mut new_mail = 0usize;
                 let mut had_err = false;
                 for acc in &syncable {
                     let res = match acc.protocol {
@@ -624,6 +627,7 @@ fn run_worker_loop(
                         Ok(s) => {
                             total_fetched += s.fetched;
                             total_updated += s.updated;
+                            new_mail += moved_in.settle_account(&acc.id, s.new_mail);
                         }
                         Err(err) => {
                             had_err = true;
@@ -652,7 +656,7 @@ fn run_worker_loop(
                             total_fetched,
                             &[("updated", &total_updated.to_string())],
                         ),
-                        fetched: total_fetched,
+                        new_mail,
                     });
                 } else {
                     // The error stays in the status line, but the accounts that did sync
@@ -694,7 +698,7 @@ fn run_worker_loop(
                                 s.fetched,
                                 &[("email", &acc.email), ("updated", &s.updated.to_string())],
                             ),
-                            fetched: s.fetched,
+                            new_mail: moved_in.settle_account(&acc.id, s.new_mail),
                         });
                     }
                     Err(err) => {
@@ -733,7 +737,7 @@ fn run_worker_loop(
                                 s.fetched,
                                 &[("folder", &folder.display_name())],
                             ),
-                            fetched: s.fetched,
+                            new_mail: moved_in.settle_folder(&folder.id, s.new_mail),
                         });
                     }
                     Err(err) => {
@@ -783,10 +787,10 @@ fn run_worker_loop(
                 if total == 0 && !failed {
                     emit(WorkerEvent::OlderExhausted(folder_ids));
                 }
-                // `fetched: 0`: old mail must not trigger a "new mail" notification.
+                // `new_mail: 0`: old mail must not trigger a notification.
                 emit(WorkerEvent::SyncFinished {
                     summary: tn("mail.worker.sync.older_done", total),
-                    fetched: 0,
+                    new_mail: 0,
                 });
             }
 
@@ -814,7 +818,7 @@ fn run_worker_loop(
                 }
                 emit(WorkerEvent::SyncFinished {
                     summary: tnf("mail.worker.search.done", total, &[("query", &query)]),
-                    fetched: 0,
+                    new_mail: 0,
                 });
             }
 
@@ -1261,6 +1265,11 @@ fn run_worker_loop(
                             // The server assigned new UIDs in the target folder: drop the
                             // stale rows and fetch the moved mails from there.
                             for mv in &list {
+                                if let Ok(Some(mail)) = store.get_message(&mv.message_id) {
+                                    if mail.unread {
+                                        moved_in.add(&mv.to_folder_id, &acc.id);
+                                    }
+                                }
                                 let _ = store.delete_message(&mv.message_id);
                             }
                             if let Some(first) = list.first() {
@@ -1525,7 +1534,7 @@ fn run_worker_loop(
                 };
                 emit(WorkerEvent::SyncFinished {
                     summary,
-                    fetched: 0,
+                    new_mail: 0,
                 });
             }
 
@@ -2552,6 +2561,40 @@ impl UploadedDrafts {
     }
 }
 
+/// Unread mails moved on an IMAP server from here, per target folder. The next sync finds them
+/// there under new ids, but they are not new to the user.
+#[derive(Default)]
+struct MovedIn {
+    /// Folder id → account id and number of mails.
+    by_folder: HashMap<String, (String, usize)>,
+}
+
+impl MovedIn {
+    fn add(&mut self, folder_id: &str, account_id: &str) {
+        self.by_folder
+            .entry(folder_id.to_string())
+            .or_insert_with(|| (account_id.to_string(), 0))
+            .1 += 1;
+    }
+
+    /// How many of the `found` mails a sync of the folder brought are really new.
+    fn settle_folder(&mut self, folder_id: &str, found: usize) -> usize {
+        let moved = self.by_folder.remove(folder_id).map_or(0, |(_, n)| n);
+        found.saturating_sub(moved)
+    }
+
+    /// The same for a sync of all folders of an account.
+    fn settle_account(&mut self, account_id: &str, found: usize) -> usize {
+        let mut moved = 0;
+        self.by_folder.retain(|_, (account, n)| {
+            let other = account != account_id;
+            moved += if other { 0 } else { *n };
+            other
+        });
+        found.saturating_sub(moved)
+    }
+}
+
 /// Applies the configured local `MailRule`s to mails that arrived unread in an inbox since
 /// the last pass: each mail is looked at once, so a mail the user marks unread again or moves
 /// back is left alone. The first enabled rule that matches a mail applies (later ones are not
@@ -2853,6 +2896,22 @@ mod tests {
 
         worker.shutdown_after_queued(Duration::from_secs(20));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mails_moved_here_are_not_announced_as_new() {
+        let mut moved = MovedIn::default();
+        moved.add("a:projects", "a");
+        moved.add("a:projects", "a");
+        moved.add("b:projects", "b");
+        // Two were moved there, a third one has arrived.
+        assert_eq!(moved.settle_folder("a:projects", 3), 1);
+        assert_eq!(moved.settle_folder("a:projects", 1), 1);
+        moved.add("a:inbox", "a");
+        assert_eq!(moved.settle_account("a", 1), 0);
+        assert_eq!(moved.settle_account("a", 1), 1);
+        assert_eq!(moved.settle_account("b", 0), 0);
+        assert_eq!(moved.settle_account("b", 2), 2);
     }
 
     /// The program ends right after the server took the mail: it is not in the outbox to be

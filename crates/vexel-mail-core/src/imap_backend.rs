@@ -17,7 +17,7 @@ use native_tls::{TlsConnector, TlsStream};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::backend::{prune_vanished_folders, sync_limit_for_role, SyncSummary};
+use crate::backend::{mail_arrives_in, prune_vanished_folders, sync_limit_for_role, SyncSummary};
 use crate::config::{AccountConfig, ImapAuthMode, TlsMode};
 use crate::error::{CoreError, Result};
 use crate::i18n::{t, tf, tnf};
@@ -370,6 +370,7 @@ impl ImapBackend {
                         total.fetched += s.fetched;
                     }
                     total.updated += s.updated;
+                    total.new_mail += s.new_mail;
                     // With new mail left for the next round the folder is not up to date yet.
                     if let Some(key) = new_status_key.filter(|_| complete) {
                         store.set_folder_status_key(&folder.id, &key)?;
@@ -616,8 +617,16 @@ impl ImapBackend {
         let complete = missing_uids.len() <= round;
         missing_uids.truncate(round);
 
-        summary.fetched +=
+        let stored =
             self.fetch_and_store(session, store, attachments_dir, folder, &missing_uids)?;
+        summary.fetched += stored.len();
+        if mail_arrives_in(folder.role) {
+            let is_new = |uid: &u32| !existing.contains_key(&uid.to_string());
+            summary.new_mail += stored
+                .iter()
+                .filter(|(u, unread)| *unread && is_new(u))
+                .count();
+        }
         // Only now: UIDNEXT says up to where all mail was fetched, so after a failure (or with
         // mails left over) the next round has to start from the old one.
         if complete {
@@ -799,7 +808,8 @@ impl ImapBackend {
     }
 
     /// Downloads the full mails `uids` of the selected `folder` (BODY.PEEK, \\Seen untouched)
-    /// and stores them with their attachments. Returns how many were stored.
+    /// and stores them with their attachments. Returns the UIDs of those stored and whether
+    /// they are unread.
     fn fetch_and_store<T: Read + Write>(
         &self,
         session: &mut imap::Session<T>,
@@ -807,8 +817,8 @@ impl ImapBackend {
         attachments_dir: &Path,
         folder: &Folder,
         uids: &[u32],
-    ) -> Result<usize> {
-        let mut fetched = 0usize;
+    ) -> Result<Vec<(u32, bool)>> {
+        let mut stored = Vec::new();
         for chunk in uids.chunks(12) {
             let uid_set = chunk
                 .iter()
@@ -897,11 +907,11 @@ impl ImapBackend {
                     raw_headers: parsed.raw_headers,
                 };
                 store.upsert_message_linked(&msg, links.as_ref())?;
-                fetched += 1;
+                stored.push((uid, unread));
             }
         }
 
-        Ok(fetched)
+        Ok(stored)
     }
 
     /// Loads up to `count` more mails of `folder`: the newest ones that are not cached yet.
@@ -940,10 +950,10 @@ impl ImapBackend {
             .collect();
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.truncate(count);
-        let fetched = self.fetch_and_store(session, store, attachments_dir, folder, &uids)?;
+        let stored = self.fetch_and_store(session, store, attachments_dir, folder, &uids)?;
         Ok(SyncSummary {
-            fetched,
-            updated: 0,
+            fetched: stored.len(),
+            ..Default::default()
         })
     }
 
@@ -988,7 +998,7 @@ impl ImapBackend {
         let mut session = self.connect()?;
         let mut total = SyncSummary::default();
         for folder in &folders {
-            let res = (|| -> Result<usize> {
+            let res = (|| -> Result<Vec<(u32, bool)>> {
                 session.examine(&folder.remote_name).map_err(|e| {
                     CoreError::Backend(format!("IMAP EXAMINE {}: {e}", folder.remote_name))
                 })?;
@@ -1005,14 +1015,14 @@ impl ImapBackend {
                 uids.sort_unstable_by(|a, b| b.cmp(a));
                 uids.truncate(per_folder);
                 if uids.is_empty() {
-                    return Ok(0);
+                    return Ok(Vec::new());
                 }
                 // fetch_and_store needs a read-write SELECT only for flags; EXAMINE suffices
                 // because BODY.PEEK never sets \\Seen.
                 self.fetch_and_store(&mut session, store, attachments_dir, folder, &uids)
             })();
             match res {
-                Ok(n) => total.fetched += n,
+                Ok(stored) => total.fetched += stored.len(),
                 Err(err) => {
                     warn!(folder = %folder.remote_name, error = %err, "IMAP server search failed")
                 }
@@ -3173,6 +3183,7 @@ mod tests {
             ]
         );
         assert_eq!((summary.fetched, summary.updated), (1, 1));
+        assert_eq!(summary.new_mail, 1);
         let flags = cached_flags(&store, &folder);
         assert!(flags.contains(&("8".into(), false, true)));
         assert!(flags.contains(&("11".into(), true, false)));
@@ -3185,6 +3196,36 @@ mod tests {
                 flags_synced_at: store.folder_flag_sync(&folder.id).unwrap().flags_synced_at,
             }
         );
+    }
+
+    #[test]
+    fn only_unread_mail_where_mail_arrives_counts_as_new() {
+        let new_in = |role: FolderRole, flags: &str| {
+            let (backend, store, inbox) = cached_inbox(&[1]);
+            let folder = Folder { role, ..inbox };
+            store.upsert_folder(&folder).unwrap();
+            let (summary, _) = sync_against(
+                &backend,
+                &store,
+                &folder,
+                PLAIN,
+                vec![
+                    "* 2 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 3] ok\r\n".to_string(),
+                    format!(
+                        "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n* 2 FETCH (UID 2 FLAGS ({flags}))\r\n"
+                    ),
+                    bodies(&[2]).replace("FLAGS ()", &format!("FLAGS ({flags})")),
+                ],
+            );
+            assert_eq!(summary.fetched, 1);
+            summary.new_mail
+        };
+        assert_eq!(new_in(FolderRole::Inbox, ""), 1);
+        assert_eq!(new_in(FolderRole::Custom, ""), 1);
+        // Read on the phone before it got here; sent from here; a draft saved here.
+        assert_eq!(new_in(FolderRole::Inbox, "\\Seen"), 0);
+        assert_eq!(new_in(FolderRole::Sent, ""), 0);
+        assert_eq!(new_in(FolderRole::Drafts, ""), 0);
     }
 
     /// The answer to a `UID FETCH … BODY.PEEK[]` for `uids`, one small unread mail each.

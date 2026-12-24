@@ -6,6 +6,14 @@ use crate::store::MailStore;
 pub struct SyncSummary {
     pub fetched: usize,
     pub updated: usize,
+    /// Fetched mails to tell the user about: unread, and in a folder where mail arrives.
+    pub new_mail: usize,
+}
+
+/// Whether unread mail that turns up in such a folder is new to the user. Not what he wrote
+/// himself, and neither junk nor what someone has put away.
+pub(crate) fn mail_arrives_in(role: FolderRole) -> bool {
+    matches!(role, FolderRole::Inbox | FolderRole::Custom)
 }
 
 /// How many of the newest mails of a folder the regular sync keeps current.

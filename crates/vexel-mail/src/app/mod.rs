@@ -614,7 +614,7 @@ impl MailApp {
                     self.syncing = true;
                     self.set_status(msg);
                 }
-                WorkerEvent::SyncFinished { summary, fetched } => {
+                WorkerEvent::SyncFinished { summary, new_mail } => {
                     self.syncing = false;
                     let now = Local::now();
                     self.last_sync = Some(format_time(now.hour(), now.minute()));
@@ -629,8 +629,8 @@ impl MailApp {
                         self.next_outbox_flush = Instant::now() + OUTBOX_RETRY_INTERVAL;
                     }
                     self.set_status(summary);
-                    if fetched > 0 && self.notify_new_mail {
-                        let body = tn("mail.app.notify.new_mail", fetched);
+                    if new_mail > 0 && self.notify_new_mail {
+                        let body = tn("mail.app.notify.new_mail", new_mail);
                         send_desktop_notification(
                             &t("mail.common.app_name"),
                             &t("mail.app.notify.new_mail_title"),
