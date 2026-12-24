@@ -1987,17 +1987,17 @@ impl MailApp {
             .unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
         let parsed = vexel_mail_core::parse_vcards(&raw);
         // Importing the same file twice must not double the address book.
-        let mut known: HashSet<String> = self
-            .contacts
-            .iter()
-            .map(|c| {
-                if c.email.trim().is_empty() {
-                    c.display_name.trim().to_lowercase()
-                } else {
-                    c.email.trim().to_lowercase()
-                }
-            })
-            .collect();
+        // `contacts` holds only what the search in the view finds.
+        let mut known = match self.store.contact_keys() {
+            Ok(known) => known,
+            Err(err) => {
+                self.set_status(tf(
+                    "mail.worker.contact.error",
+                    &[("err", &err.to_string())],
+                ));
+                return;
+            }
+        };
         let mut skipped = 0usize;
         let account_id = self
             .accounts
@@ -2010,12 +2010,7 @@ impl MailApp {
             if vc.full_name.trim().is_empty() && email.trim().is_empty() {
                 continue;
             }
-            let key = if email.trim().is_empty() {
-                vc.full_name.trim().to_lowercase()
-            } else {
-                email.trim().to_lowercase()
-            };
-            if !known.insert(key) {
+            if !known.insert(vexel_mail_core::store::contact_key(&vc.full_name, &email)) {
                 skipped += 1;
                 continue;
             }

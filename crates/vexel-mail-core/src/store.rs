@@ -88,6 +88,18 @@ pub struct DavCollection {
     pub window_from: Option<DateTime<Utc>>,
 }
 
+/// What tells whether two contacts are the same when importing: the address, without one the
+/// name.
+pub fn contact_key(display_name: &str, email: &str) -> String {
+    let email = email.trim();
+    let key = if email.is_empty() {
+        display_name.trim()
+    } else {
+        email
+    };
+    key.to_lowercase()
+}
+
 /// A read or flagged state the user has set and the server does not have yet (`None`: nothing to
 /// send). The mail is named by its place on the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2435,6 +2447,18 @@ impl MailStore {
         Ok(())
     }
 
+    /// [`contact_key`] of every contact there is ([`Self::list_contacts`] stops at some point).
+    pub fn contact_keys(&self) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT display_name, email FROM contacts")?;
+        let rows = stmt.query_map([], |r| {
+            let (name, email): (String, String) = (r.get(0)?, r.get(1)?);
+            Ok(contact_key(&name, &email))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn list_contacts(&self, query: &str) -> Result<Vec<Contact>> {
         let mut stmt = self.conn.prepare(
             r#"
@@ -4094,6 +4118,29 @@ pub(crate) mod tests {
         assert!(harvested >= 1);
         let contacts = store.list_contacts("lukas").unwrap();
         assert!(!contacts.is_empty());
+    }
+
+    #[test]
+    fn an_import_knows_every_contact_there_is() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_mailbox(&store).unwrap();
+        store.harvest_contacts_from_messages().unwrap();
+        let some = store.list_contacts("lukas").unwrap().remove(0);
+        for i in 0..2005 {
+            let ct = Contact {
+                id: format!("ct-{i}"),
+                display_name: format!("Person {i}"),
+                email: String::new(),
+                ..some.clone()
+            };
+            store.upsert_contact(&ct).unwrap();
+        }
+        let known = store.contact_keys().unwrap();
+        assert!(known.contains(&contact_key(
+            "X",
+            &format!(" {} ", some.email.to_uppercase())
+        )));
+        assert!((0..2005).all(|i| known.contains(&contact_key(&format!("PERSON {i} "), ""))));
     }
 
     #[test]
