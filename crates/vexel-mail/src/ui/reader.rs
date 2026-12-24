@@ -2294,7 +2294,8 @@ fn layout_rich_block(
             )
         }
         RichBlock::Image { url, alt } => {
-            if !remote_images_allowed {
+            // Blocked images show what they are, if the mail says so.
+            if !remote_images_allowed && alt.is_empty() {
                 return (
                     0.0,
                     0.0,
@@ -2310,7 +2311,7 @@ fn layout_rich_block(
                     },
                 );
             }
-            let h = match remote_images.get(url) {
+            let h = match remote_images.get(url).filter(|_| remote_images_allowed) {
                 Some(crate::images::ImageEntry::Ready(img)) if img.width > 0 && img.height > 0 => {
                     let max_w = (body_max_w as f32).max(80.0);
                     let max_h = 420.0 * s;
@@ -2737,14 +2738,10 @@ fn draw_rich_block(
             Some((rect, url.clone()))
         }
         RichBlock::Image { url, alt } => {
-            if !remote_images_allowed
-                || block_h <= 0.0
-                || ry + block_h <= clip_top
-                || ry >= clip_bottom
-            {
+            if block_h <= 0.0 || ry + block_h <= clip_top || ry >= clip_bottom {
                 return None;
             }
-            match remote_images.get(url) {
+            match remote_images.get(url).filter(|_| remote_images_allowed) {
                 Some(crate::images::ImageEntry::Ready(img)) if img.width > 0 && img.height > 0 => {
                     let max_h = 420.0 * s;
                     let scale = (max_w / img.width as f32)
@@ -2816,6 +2813,7 @@ fn draw_rich_block(
                                     format!("🖼 {alt}")
                                 }
                             }
+                            _ if !remote_images_allowed => format!("🖼 {alt}"),
                             _ => t("mail.ui.reader.image_loading"),
                         };
                         text.draw_ellipsized(

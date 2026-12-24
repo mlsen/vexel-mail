@@ -81,6 +81,37 @@ pub fn parse_html_blocks(raw_html: &str) -> Vec<RichBlock> {
     parse_html_blocks_quoted(raw_html).0
 }
 
+/// What a table cell holds, in reading order.
+enum CellPart {
+    Text(String),
+    /// A [`RichBlock::Image`].
+    Image(RichBlock),
+}
+
+/// The texts of a row's cells (given with their cell's number); cells without one are left out.
+fn row_cells(parts: &[(usize, CellPart)]) -> Vec<String> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for (no, part) in parts {
+        let CellPart::Text(text) = part else {
+            continue;
+        };
+        match out.last_mut().filter(|(last, _)| last == no) {
+            Some((_, cell)) => {
+                cell.push('\n');
+                cell.push_str(text);
+            }
+            None => out.push((*no, text.clone())),
+        }
+    }
+    out.into_iter().map(|(_, text)| text).collect()
+}
+
+fn push_image(out: &mut Vec<RichBlock>, image: RichBlock) {
+    if out.len() < MAX_BLOCKS {
+        out.push(image);
+    }
+}
+
 /// [`parse_html_blocks`] with the quoted flag of every block (see
 /// [`parse_message_blocks_quoted`]).
 fn parse_html_blocks_quoted(raw_html: &str) -> (Vec<RichBlock>, Vec<bool>) {
@@ -119,7 +150,8 @@ fn parse_html_blocks_quoted(raw_html: &str) -> (Vec<RichBlock>, Vec<bool>) {
     // Table row accumulator (only emitted as TableRow when 2..=4 concise cells exist)
     let mut in_tr = false;
     let mut in_td = false;
-    let mut tr_cells: Vec<String> = Vec::new();
+    let mut tr_parts: Vec<(usize, CellPart)> = Vec::new();
+    let mut cell_no = 0usize;
     let mut td_buf = String::new();
 
     let flush_current = |out: &mut Vec<RichBlock>,
@@ -558,13 +590,19 @@ fn parse_html_blocks_quoted(raw_html: &str) -> (Vec<RichBlock>, Vec<bool>) {
                                 if in_td {
                                     let cell = clean_inline_text(&td_buf);
                                     if !cell.is_empty() {
-                                        tr_cells.push(cell);
+                                        tr_parts.push((cell_no, CellPart::Text(cell)));
                                     }
                                     td_buf.clear();
                                     in_td = false;
                                 }
-                                for cell in tr_cells.drain(..) {
-                                    cur_text.push_str(&cell);
+                                for (_, part) in tr_parts.drain(..) {
+                                    match part {
+                                        CellPart::Text(cell) => cur_text.push_str(&cell),
+                                        CellPart::Image(image) => {
+                                            push_image(&mut out, image);
+                                            continue;
+                                        }
+                                    }
                                     flush_current(
                                         &mut out,
                                         &mut cur_text,
@@ -580,24 +618,29 @@ fn parse_html_blocks_quoted(raw_html: &str) -> (Vec<RichBlock>, Vec<bool>) {
                                 }
                             }
                             in_tr = true;
-                            tr_cells.clear();
+                            tr_parts.clear();
                         } else {
                             if in_td {
                                 let cell = clean_inline_text(&td_buf);
                                 if !cell.is_empty() {
-                                    tr_cells.push(cell);
+                                    tr_parts.push((cell_no, CellPart::Text(cell)));
                                 }
                                 td_buf.clear();
                                 in_td = false;
                             }
                             // Treat 2..=4 concise cells as a real data table row;
                             // single-cell layout tables flow as normal paragraphs.
-                            if tr_cells.len() >= 2
-                                && tr_cells.len() <= 4
-                                && tr_cells.iter().all(|c| c.len() <= 120)
+                            let cells = row_cells(&tr_parts);
+                            if (2..=4).contains(&cells.len())
+                                && cells.iter().all(|c| c.len() <= 120)
                             {
+                                for (_, part) in tr_parts.drain(..) {
+                                    if let CellPart::Image(image) = part {
+                                        push_image(&mut out, image);
+                                    }
+                                }
                                 let cells =
-                                    tr_cells.drain(..).map(|c| c.replace('\n', " · ")).collect();
+                                    cells.into_iter().map(|c| c.replace('\n', " · ")).collect();
                                 push_block(&mut out, RichBlock::TableRow { cells });
                                 // Also emit any links found inside that row
                                 for (label, url) in pending_links.drain(..) {
@@ -615,8 +658,14 @@ fn parse_html_blocks_quoted(raw_html: &str) -> (Vec<RichBlock>, Vec<bool>) {
                                     );
                                 }
                             } else {
-                                for cell in tr_cells.drain(..) {
-                                    cur_text.push_str(&cell);
+                                for (_, part) in tr_parts.drain(..) {
+                                    match part {
+                                        CellPart::Text(cell) => cur_text.push_str(&cell),
+                                        CellPart::Image(image) => {
+                                            push_image(&mut out, image);
+                                            continue;
+                                        }
+                                    }
                                     let all_bold = para_has_bold && !para_has_non_bold;
                                     flush_current(
                                         &mut out,
@@ -643,15 +692,16 @@ fn parse_html_blocks_quoted(raw_html: &str) -> (Vec<RichBlock>, Vec<bool>) {
                                 if in_td {
                                     let cell = clean_inline_text(&td_buf);
                                     if !cell.is_empty() {
-                                        tr_cells.push(cell);
+                                        tr_parts.push((cell_no, CellPart::Text(cell)));
                                     }
                                     td_buf.clear();
                                 }
+                                cell_no += 1;
                                 in_td = true;
                             } else if in_td {
                                 let cell = clean_inline_text(&td_buf);
                                 if !cell.is_empty() {
-                                    tr_cells.push(cell);
+                                    tr_parts.push((cell_no, CellPart::Text(cell)));
                                 }
                                 td_buf.clear();
                                 in_td = false;
@@ -693,13 +743,14 @@ fn parse_html_blocks_quoted(raw_html: &str) -> (Vec<RichBlock>, Vec<bool>) {
                             let image_blocks = out
                                 .iter()
                                 .filter(|b| matches!(b, RichBlock::Image { .. }))
-                                .count();
+                                .count()
+                                + tr_parts
+                                    .iter()
+                                    .filter(|(_, p)| matches!(p, CellPart::Image(_)))
+                                    .count();
                             // Icons and emoji images sit in the text (as their alt text); an
-                            // image block would split the sentence, or the table cell, apart.
-                            if remote
-                                && (in_td
-                                    || is_inline_icon(attrs)
-                                    || image_blocks >= MAX_IMAGE_BLOCKS)
+                            // image block would split the sentence apart.
+                            if remote && (is_inline_icon(attrs) || image_blocks >= MAX_IMAGE_BLOCKS)
                             {
                                 if !alt_clean.is_empty() && active_link_url.is_none() {
                                     let target = if in_td { &mut td_buf } else { &mut cur_text };
@@ -708,6 +759,17 @@ fn parse_html_blocks_quoted(raw_html: &str) -> (Vec<RichBlock>, Vec<bool>) {
                                     }
                                     target.push_str(&alt_clean);
                                 }
+                            } else if remote && in_td {
+                                let text = clean_inline_text(&td_buf);
+                                if !text.is_empty() {
+                                    tr_parts.push((cell_no, CellPart::Text(text)));
+                                }
+                                td_buf.clear();
+                                let image = RichBlock::Image {
+                                    url,
+                                    alt: alt_clean,
+                                };
+                                tr_parts.push((cell_no, CellPart::Image(image)));
                             } else if remote {
                                 let all_bold = para_has_bold && !para_has_non_bold;
                                 flush_current(
@@ -724,12 +786,13 @@ fn parse_html_blocks_quoted(raw_html: &str) -> (Vec<RichBlock>, Vec<bool>) {
                                 );
                                 para_has_bold = false;
                                 para_has_non_bold = false;
-                                if out.len() < MAX_BLOCKS {
-                                    out.push(RichBlock::Image {
+                                push_image(
+                                    &mut out,
+                                    RichBlock::Image {
                                         url,
                                         alt: alt_clean,
-                                    });
-                                }
+                                    },
+                                );
                             }
                         }
                     }
@@ -1334,7 +1397,7 @@ pub fn count_external_images(raw_html: &str) -> usize {
     count
 }
 
-/// Declared at most icon size (`width`/`height` attributes, px).
+/// Declared at most icon size (`width`/`height` attributes, px), or a mere line or spacer.
 fn is_inline_icon(attrs: &str) -> bool {
     let px = |name: &str| {
         extract_attr(attrs, name)
@@ -1342,7 +1405,7 @@ fn is_inline_icon(attrs: &str) -> bool {
             .and_then(|v| v.parse::<f32>().ok())
     };
     match (px("width"), px("height")) {
-        (Some(w), Some(h)) => w <= 40.0 && h <= 40.0,
+        (Some(w), Some(h)) => (w <= 40.0 && h <= 40.0) || w <= 8.0 || h <= 8.0,
         (Some(d), None) | (None, Some(d)) => d <= 24.0,
         (None, None) => false,
     }
@@ -3423,6 +3486,50 @@ mod image_block_tests {
         assert!(blocks.iter().any(
             |b| matches!(b, RichBlock::Paragraph { text, .. } if text.contains("Hallo 🙂 Welt"))
         ));
+    }
+
+    #[test]
+    fn images_in_table_cells_are_shown() {
+        let kinds = |html: &str| -> Vec<String> {
+            parse_message_blocks(Some(html), "")
+                .iter()
+                .map(|b| match b {
+                    RichBlock::Image { url, alt } => {
+                        format!("img {} {alt}", url.rsplit('/').next().unwrap())
+                    }
+                    RichBlock::Paragraph { text, .. } => format!("p {text}"),
+                    RichBlock::TableRow { cells } => format!("row {}", cells.join("|")),
+                    RichBlock::Link { label, .. } => format!("a {label}"),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        // A newsletter: nested layout tables, the picture between two texts.
+        assert_eq!(
+            kinds(
+                r#"<table><tr><td><table><tr><td><img src="https://x/top.jpg" width="600" height="300" alt="Angebot"></td></tr><tr><td><p>Hallo</p><img src="https://x/mid.jpg" alt=""><p>Bis bald</p></td></tr></table></td></tr></table>"#
+            ),
+            [
+                "img top.jpg Angebot",
+                "p Hallo",
+                "img mid.jpg ",
+                "p Bis bald"
+            ]
+        );
+        // Two pictures next to each other are no data row made of their alt texts.
+        assert_eq!(
+            kinds(
+                r#"<table><tr><td><img src="https://x/a.jpg" alt="Hose"></td><td><img src="https://x/b.jpg" alt="Hemd"></td></tr></table>"#
+            ),
+            ["img a.jpg Hose", "img b.jpg Hemd"]
+        );
+        // A real table keeps its rows, icons and spacers stay text.
+        assert_eq!(
+            kinds(
+                r#"<table><tr><td><img src="https://x/t.jpg" width="80"></td><td>Hose</td><td>19 €</td></tr><tr><td><img src="https://x/ok.png" width="16" height="16" alt="ok"></td><td>Hemd</td><td><img src="https://x/gap.gif" width="600" height="5">9 €</td></tr></table>"#
+            ),
+            ["img t.jpg ", "row Hose|19 €", "row ok|Hemd|9 €"]
+        );
     }
 
     #[test]
