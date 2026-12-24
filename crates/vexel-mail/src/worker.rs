@@ -1765,11 +1765,7 @@ fn run_worker_loop(
             }
 
             WorkerCmd::SaveContact(ct) => {
-                let original = store
-                    .list_contacts("")
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|c| c.id == ct.id);
+                let original = store.contact_by_id(&ct.id).unwrap_or_default();
                 let on_server = matches!(ct.source, ContactSource::Graph | ContactSource::CardDav)
                     && !ct.remote_id.is_empty();
                 let acc = accounts.iter().find(|a| a.id == ct.account_id).cloned();
@@ -1846,11 +1842,7 @@ fn run_worker_loop(
             }
 
             WorkerCmd::DeleteContact(id) => {
-                let existing = store
-                    .list_contacts("")
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|c| c.id == id);
+                let existing = store.contact_by_id(&id).unwrap_or_default();
                 let mut remote: vexel_mail_core::Result<()> = Ok(());
                 if let Some(ct) = existing.as_ref().filter(|c| !c.remote_id.is_empty()) {
                     if let Some(acc) = accounts.iter().find(|a| a.id == ct.account_id) {

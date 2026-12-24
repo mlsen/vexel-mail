@@ -125,6 +125,23 @@ pub struct FolderFlagSync {
     pub flags_synced_at: Option<i64>,
 }
 
+/// `id, account_id, remote_id, display_name, email, phone, company, job_title, notes, source`
+fn contact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Contact> {
+    let source: String = row.get(9)?;
+    Ok(Contact {
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        remote_id: row.get(2)?,
+        display_name: row.get(3)?,
+        email: row.get(4)?,
+        phone: row.get(5)?,
+        company: row.get(6)?,
+        job_title: row.get(7)?,
+        notes: row.get(8)?,
+        source: ContactSource::from_db_str(&source),
+    })
+}
+
 impl MailStore {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -2471,21 +2488,7 @@ impl MailStore {
                 LOWER(email)
             "#,
         )?;
-        let rows = stmt.query_map([], |row| {
-            let src_s: String = row.get(9)?;
-            Ok(Contact {
-                id: row.get(0)?,
-                account_id: row.get(1)?,
-                remote_id: row.get(2)?,
-                display_name: row.get(3)?,
-                email: row.get(4)?,
-                phone: row.get(5)?,
-                company: row.get(6)?,
-                job_title: row.get(7)?,
-                notes: row.get(8)?,
-                source: ContactSource::from_db_str(&src_s),
-            })
-        })?;
+        let rows = stmt.query_map([], contact_from_row)?;
         // Filter first, then cap: limiting in SQL before filtering made contacts beyond the
         // first 400 unfindable by search and autocomplete.
         let needle = query.trim().to_lowercase();
@@ -2505,6 +2508,20 @@ impl MailStore {
             }
         }
         Ok(out)
+    }
+
+    /// One contact, however many there are ([`Self::list_contacts`] ends at 2000).
+    pub fn contact_by_id(&self, contact_id: &str) -> Result<Option<Contact>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, account_id, remote_id, display_name, email, phone,
+                        company, job_title, notes, source
+                 FROM contacts WHERE id = ?1",
+                params![contact_id],
+                contact_from_row,
+            )
+            .optional()?)
     }
 
     /// Removes a contact. Its address is not collected from mails again
@@ -4141,6 +4158,33 @@ pub(crate) mod tests {
             &format!(" {} ", some.email.to_uppercase())
         )));
         assert!((0..2005).all(|i| known.contains(&contact_key(&format!("PERSON {i} "), ""))));
+    }
+
+    #[test]
+    fn a_contact_after_the_first_2000_is_found_by_its_id() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_mailbox(&store).unwrap();
+        let account = store.list_accounts().unwrap().remove(0);
+        for i in 0..2005 {
+            let contact = Contact {
+                id: format!("c{i:04}"),
+                account_id: account.id.clone(),
+                remote_id: format!("r{i:04}"),
+                display_name: format!("Person {i:04}"),
+                email: format!("p{i}@example.org"),
+                phone: String::new(),
+                company: String::new(),
+                job_title: String::new(),
+                notes: String::new(),
+                source: ContactSource::CardDav,
+            };
+            store.upsert_contact(&contact).unwrap();
+        }
+        let listed = store.list_contacts("").unwrap();
+        assert!(listed.iter().all(|c| c.id != "c2004"));
+        let found = store.contact_by_id("c2004").unwrap().unwrap();
+        assert_eq!(found.remote_id, "r2004");
+        assert!(store.contact_by_id("c9999").unwrap().is_none());
     }
 
     #[test]
