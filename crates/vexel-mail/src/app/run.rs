@@ -381,6 +381,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
 
         if app.appearance.changed() {
             app.sync_theme_from_wm();
+            app.sync_language_from_wm();
         }
 
         app.update_title();

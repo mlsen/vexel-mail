@@ -84,6 +84,7 @@ pub(crate) fn run_background_daemon() -> i32 {
         spawn_daemon_worker(&cfg)
     };
     let mut notifier = Notifier::default();
+    let mut appearance = vexel_ui::AppearanceWatcher::new();
     info!("vexel-mail background daemon started");
 
     let now = Instant::now();
@@ -93,6 +94,10 @@ pub(crate) fn run_background_daemon() -> i32 {
     let mut next_config_check = now + Duration::from_secs(10);
 
     while !DAEMON_STOP.load(Ordering::SeqCst) {
+        // The notifications come in the language set in the VEXEL settings.
+        if appearance.changed() && crate::theme::follow_desktop_language() {
+            info!("language changed");
+        }
         if Instant::now() >= next_config_check {
             next_config_check = Instant::now() + Duration::from_secs(10);
             let current = config_stamp();

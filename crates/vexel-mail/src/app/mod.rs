@@ -1133,6 +1133,24 @@ impl MailApp {
         }
     }
 
+    /// The language was changed in the VEXEL settings: everything is shown in it from now on.
+    pub(crate) fn sync_language_from_wm(&mut self) {
+        if !crate::theme::follow_desktop_language() {
+            return;
+        }
+        self.renderer.forget_layouts();
+        self.reload_from_store();
+        // The spelling follows, unless a language was chosen for it.
+        let chosen = AppConfig::load_or_default().spell_lang;
+        let lang = crate::spell::default_lang(chosen.as_deref());
+        if lang != self.spell_lang {
+            self.spell_lang = lang;
+            self.spell = None;
+            self.spell_error_shown = false;
+        }
+        self.dirty = true;
+    }
+
     pub(crate) fn can_draw_now(&self) -> bool {
         if !self.configured {
             return false;

@@ -18,6 +18,17 @@ pub fn load_builtin_theme(id: &str) -> Option<Theme> {
     Theme::from_toml_str(raw).ok()
 }
 
+/// Takes over the language set in the VEXEL settings; true if it is another one than before.
+/// Without VEXEL's window manager nothing changes.
+pub fn follow_desktop_language() -> bool {
+    use vexel_mail_core::i18n::{current_locale, set_locale};
+    let before = current_locale();
+    match vexel_ui::query_wm_locale() {
+        Some(wm) if wm.active != before => set_locale(&wm.active) != before,
+        _ => false,
+    }
+}
+
 pub fn default_fallback_theme() -> Theme {
     load_builtin_theme("frappe").expect("embedded catppuccin-frappe theme must parse")
 }

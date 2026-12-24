@@ -629,6 +629,11 @@ pub struct MailRenderer {
 }
 
 impl MailRenderer {
+    /// Lays the open mail out anew: its cached layout contains texts in the old language.
+    pub fn forget_layouts(&mut self) {
+        self.reader_cache = None;
+    }
+
     pub fn new() -> Self {
         Self {
             hits: Vec::with_capacity(96),
