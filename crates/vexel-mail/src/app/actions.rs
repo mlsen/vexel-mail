@@ -32,8 +32,8 @@ use super::{
     continued_draft, datetime_field_text, due_reminders, local_to_utc, parse_local_date,
     parse_local_datetime, quick_reply_draft, reminder_text, remove_compose_autosave,
     run_native_file_picker, take_from_outbox, write_compose_autosave, write_private_preview,
-    FailedDraft, MailApp, PendingSend, PickerResult, UndoBatch, COMPOSE_AUTOSAVE_INTERVAL,
-    FULL_SYNC_INTERVAL, OUTBOX_RETRY_INTERVAL, UNDO_WINDOW,
+    FailedDraft, MailApp, PendingSend, PickerResult, UndoBatch, UnsavedEdit,
+    COMPOSE_AUTOSAVE_INTERVAL, FULL_SYNC_INTERVAL, OUTBOX_RETRY_INTERVAL, UNDO_WINDOW,
 };
 
 impl MailApp {
@@ -479,6 +479,30 @@ impl MailApp {
                 .set_text(datetime_field_text(at.with_timezone(&Local).naive_local()));
         }
         self.focus = FocusTarget::ComposeBody;
+        self.dirty = true;
+    }
+
+    /// Opens the dialog again for a change the server did not take, with what was typed.
+    pub(crate) fn reopen_unsaved_edit(&mut self) {
+        if self.any_modal_open() || !self.failed_drafts.is_empty() {
+            return;
+        }
+        match self.unsaved_edits.pop_front() {
+            Some(UnsavedEdit::Event {
+                original,
+                draft,
+                error,
+            }) => {
+                self.event_modal.open_unsaved(&original, &draft, error);
+                self.focus = FocusTarget::EventTitle;
+            }
+            Some(UnsavedEdit::Contact { contact, error }) => {
+                self.contact_modal.open_edit(&contact);
+                self.contact_modal.error_msg = Some(error);
+                self.focus = FocusTarget::ContactName;
+            }
+            None => return,
+        }
         self.dirty = true;
     }
 

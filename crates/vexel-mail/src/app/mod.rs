@@ -218,6 +218,9 @@ pub(crate) struct MailApp {
     thread_members: HashMap<String, Vec<String>>,
     /// Mails to reopen in compose as soon as it is free.
     failed_drafts: std::collections::VecDeque<FailedDraft>,
+    /// Changes to events and contacts the server did not take, to be opened again as soon as
+    /// no other dialog is open.
+    unsaved_edits: std::collections::VecDeque<UnsavedEdit>,
     /// The mailto link the program was started with, while a restored mail is in the way.
     waiting_mailto: Option<vexel_mail_core::MailtoIntent>,
     /// Last crash-protection snapshot of the open compose window (time, content hash).
@@ -336,6 +339,19 @@ pub(crate) struct MailApp {
     repeatable_key: Option<Keysym>,
     pointer_pos: (f32, f32),
     hovered_hit: Option<UiHit>,
+}
+
+/// See [`MailApp::unsaved_edits`].
+enum UnsavedEdit {
+    Event {
+        original: Box<CalendarEvent>,
+        draft: Box<vexel_mail_core::NewEventDraft>,
+        error: String,
+    },
+    Contact {
+        contact: Box<Contact>,
+        error: String,
+    },
 }
 
 impl MailApp {
@@ -782,6 +798,25 @@ impl MailApp {
                         .auto_reply
                         .loading_failed(&account_id, &error);
                     self.set_status(error);
+                }
+                WorkerEvent::EventNotSaved {
+                    original,
+                    draft,
+                    error,
+                } => {
+                    self.syncing = false;
+                    self.set_status(error.clone());
+                    self.unsaved_edits.push_back(UnsavedEdit::Event {
+                        original,
+                        draft,
+                        error,
+                    });
+                }
+                WorkerEvent::ContactNotSaved { contact, error } => {
+                    self.syncing = false;
+                    self.set_status(error.clone());
+                    self.unsaved_edits
+                        .push_back(UnsavedEdit::Contact { contact, error });
                 }
                 WorkerEvent::WorkerFailed(err) => {
                     self.syncing = false;

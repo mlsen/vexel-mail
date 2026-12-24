@@ -199,6 +199,40 @@ fn an_event_until_midnight_can_be_saved_as_it_is() {
     assert_eq!(event_end(day, true, ten), day.and_time(ten));
 }
 
+/// The dialog comes back as it was sent off, and saving again still changes the same event.
+#[test]
+fn an_event_the_server_refused_is_opened_with_what_was_typed() {
+    use vexel_mail_core::{NewEventDraft, RecurrenceRule};
+    let now = chrono::Utc::now();
+    let original = event_soon(now);
+    let day = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+    let draft = NewEventDraft {
+        account_id: "a".into(),
+        title: "Review (neu)".into(),
+        start_at: super::local_to_utc(day.and_hms_opt(9, 15, 0).unwrap()),
+        end_at: super::local_to_utc(day.and_hms_opt(10, 45, 0).unwrap()),
+        location: "Raum A1".into(),
+        attendees: vec!["anna@example.org".into(), "ben@example.org".into()],
+        body: "Unterlagen mitbringen".into(),
+        body_appends: true,
+        recurrence: RecurrenceRule::None,
+        all_day: false,
+    };
+    let mut modal = crate::views::NewEventModalState::new();
+    modal.open_unsaved(&original, &draft, "keine Verbindung".into());
+    assert!(modal.open);
+    assert_eq!(modal.editing.as_ref(), Some(&original));
+    assert_eq!(modal.title.text(), "Review (neu)");
+    assert_eq!(parse_local_date(modal.date.text()), Some(day));
+    assert_eq!(modal.start_time.text(), "09:15");
+    assert_eq!(modal.end_time.text(), "10:45");
+    assert_eq!(modal.location.text(), "Raum A1");
+    assert_eq!(modal.attendees.text(), "anna@example.org, ben@example.org");
+    assert_eq!(modal.notes.text(), "Unterlagen mitbringen");
+    assert!(modal.notes_append);
+    assert_eq!(modal.error_msg.as_deref(), Some("keine Verbindung"));
+}
+
 #[test]
 fn reminder_texts() {
     use vexel_mail_core::CalendarEvent;

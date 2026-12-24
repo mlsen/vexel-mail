@@ -206,6 +206,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         thread_counts: HashMap::new(),
         thread_members: HashMap::new(),
         failed_drafts: Default::default(),
+        unsaved_edits: Default::default(),
         waiting_mailto: None,
         compose_autosave: None,
         compose_goal_x: None,
@@ -344,6 +345,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         app.drain_worker_events();
         app.poll_instance_requests();
         app.restore_failed_draft();
+        app.reopen_unsaved_edit();
         app.tick_undo();
         app.tick_pending_send();
         app.open_waiting_mailto();

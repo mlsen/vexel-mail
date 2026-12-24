@@ -196,6 +196,18 @@ pub enum WorkerEvent {
         account_id: String,
         error: String,
     },
+    /// The server did not take a changed event: the input comes back so that the dialog can
+    /// be opened with it again.
+    EventNotSaved {
+        original: Box<CalendarEvent>,
+        draft: Box<NewEventDraft>,
+        error: String,
+    },
+    /// The same for a changed contact.
+    ContactNotSaved {
+        contact: Box<Contact>,
+        error: String,
+    },
     /// The worker itself broke: whatever was being done will not be answered.
     WorkerFailed(String),
     StoreChanged,
@@ -1675,10 +1687,14 @@ fn run_worker_loop(
                     }
                     Err(err) => {
                         warn!(event = %original.id, error = %err, "event update failed");
-                        emit(WorkerEvent::Error(tf(
-                            "mail.worker.calendar.update_failed",
-                            &[("title", &original.title), ("err", &err.to_string())],
-                        )));
+                        emit(WorkerEvent::EventNotSaved {
+                            error: tf(
+                                "mail.worker.calendar.update_failed",
+                                &[("title", &original.title), ("err", &err.to_string())],
+                            ),
+                            original: Box::new(original),
+                            draft: Box::new(draft),
+                        });
                     }
                 }
             }
@@ -1795,10 +1811,13 @@ fn run_worker_loop(
                     // A server contact is left as the server has it.
                     Some(Err(err)) if on_server => {
                         warn!(contact = %ct.id, error = %err, "contact update failed");
-                        emit(WorkerEvent::Error(tf(
-                            "mail.worker.contact.server_failed",
-                            &[("name", &name), ("err", &err.to_string())],
-                        )));
+                        emit(WorkerEvent::ContactNotSaved {
+                            contact: Box::new(ct),
+                            error: tf(
+                                "mail.worker.contact.server_failed",
+                                &[("name", &name), ("err", &err.to_string())],
+                            ),
+                        });
                         continue;
                     }
                     Some(Err(err)) => {

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use vexel_mail_core::i18n::{first_day_of_week, format_date, month_name, t, tf, tn, weekday_short};
 use vexel_mail_core::{
-    format_display_date, Account, CalendarEvent, EventResponseStatus, RecurrenceRule,
+    format_display_date, Account, CalendarEvent, EventResponseStatus, NewEventDraft, RecurrenceRule,
 };
 use vexel_ui::{
     Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle, UiRect,
@@ -153,6 +153,24 @@ impl NewEventModalState {
         self.recurrence = RecurrenceRule::None;
         self.error_msg = None;
         self.open = true;
+    }
+
+    /// Opens the dialog again with what was typed, after saving it to `original` failed.
+    pub fn open_unsaved(&mut self, original: &CalendarEvent, draft: &NewEventDraft, error: String) {
+        self.open_edit(&CalendarEvent {
+            title: draft.title.clone(),
+            start_at: draft.start_at,
+            end_at: draft.end_at,
+            is_all_day: draft.all_day,
+            location: draft.location.clone(),
+            ..original.clone()
+        });
+        self.editing = Some(original.clone());
+        self.attendees.set_text(draft.attendees.join(", "));
+        self.notes.set_text(&draft.body);
+        self.notes_append = draft.body_appends;
+        self.recurrence = draft.recurrence;
+        self.error_msg = Some(error);
     }
 }
 
