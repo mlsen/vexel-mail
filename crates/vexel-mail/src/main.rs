@@ -4,6 +4,7 @@ mod daemon;
 mod frame;
 mod images;
 mod instance;
+mod notify;
 mod picker;
 mod print;
 mod save;

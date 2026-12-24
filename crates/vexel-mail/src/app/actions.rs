@@ -13,7 +13,7 @@ use vexel_mail_core::{
     AppConfig, AutoReplySettings, AutoReplyStatus, Contact, ContactSource, Folder, FolderRole,
     FolderSelection, Message, NewEventDraft, OutgoingDraft, ProtocolKind,
 };
-use vexel_ui::{send_desktop_notification, ui_layout_scale, write_clipboard_text, TextInput};
+use vexel_ui::{ui_layout_scale, write_clipboard_text, TextInput};
 
 use crate::cli::{parse_host_port, slugify_account_id};
 use crate::print;
@@ -1529,6 +1529,7 @@ impl MailApp {
             &self.events
         };
         let (due, next) = due_reminders(events, self.reminder_default, utc_now);
+        let mut texts = Vec::new();
         let mut shown = None;
         for ev in due {
             // Claimed before notifying: the daemon may be checking the same reminder.
@@ -1539,8 +1540,11 @@ impl MailApp {
             {
                 continue;
             }
-            let (summary, body) = reminder_text(ev, utc_now);
-            send_desktop_notification(&t("mail.common.app_name"), &summary, &body);
+            texts.push(reminder_text(ev, utc_now));
+        }
+        for (summary, body) in texts {
+            let to_front = self.bring_to_front_on_click();
+            self.notifier.show(&summary, &body, to_front);
             shown = Some(summary);
         }
         self.next_reminder = next;

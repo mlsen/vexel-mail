@@ -177,7 +177,7 @@ pub fn gui_running(db_path: &Path) -> bool {
 }
 
 /// Sends `request` to the window running for `db_path`; true once it has taken it.
-fn hand_off(db_path: &Path, request: &Handoff) -> bool {
+pub fn hand_off(db_path: &Path, request: &Handoff) -> bool {
     let Ok(mut stream) = UnixStream::connect(socket_path(db_path)) else {
         return false;
     };

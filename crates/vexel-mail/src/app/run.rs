@@ -172,6 +172,8 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         store,
         worker,
         waker,
+        db_path,
+        notifier: Default::default(),
         instance_rx,
         activation: ActivationState::bind(&globals, &qh).ok(),
         syncing: !active_accounts.is_empty(),

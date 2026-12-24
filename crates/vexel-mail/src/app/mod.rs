@@ -37,8 +37,8 @@ use vexel_mail_core::{
 };
 use vexel_protocol::Theme;
 use vexel_ui::{
-    send_desktop_notification, ui_layout_scale, write_clipboard_text, AppearanceWatcher, Canvas,
-    KeyRepeater, SurfaceScale, TextEngine, TextInput,
+    ui_layout_scale, write_clipboard_text, AppearanceWatcher, Canvas, KeyRepeater, SurfaceScale,
+    TextEngine, TextInput,
 };
 use wayland_client::{
     protocol::{wl_keyboard, wl_seat, wl_shm},
@@ -164,6 +164,8 @@ pub(crate) struct MailApp {
     store: MailStore,
     worker: SyncWorker,
     waker: Option<Waker>,
+    db_path: std::path::PathBuf,
+    notifier: crate::notify::Notifier,
     /// Requests of later starts of the program (a mailto link, "come to the front").
     instance_rx: Option<std::sync::mpsc::Receiver<crate::instance::Handoff>>,
     /// xdg-activation, to come to the front with the token such a start brings along.
@@ -356,8 +358,22 @@ enum UnsavedEdit {
 
 impl MailApp {
     /// Closes the window (everything of it is dropped) and leaves the worker.
-    pub(super) fn into_worker(self) -> SyncWorker {
+    pub(super) fn into_worker(mut self) -> SyncWorker {
+        self.notifier.close_new_mail();
         self.worker
+    }
+
+    /// What a click on a notification of this window does: the same as a second start, which
+    /// hands its activation token to the running window.
+    pub(super) fn bring_to_front_on_click(&self) -> impl FnOnce(Option<String>) + Send + 'static {
+        let db_path = self.db_path.clone();
+        move |activation_token| {
+            let request = crate::instance::Handoff {
+                mailto: None,
+                activation_token,
+            };
+            crate::instance::hand_off(&db_path, &request);
+        }
     }
 
     pub(super) fn any_modal_open(&self) -> bool {
@@ -650,11 +666,8 @@ impl MailApp {
                     self.set_status(summary);
                     if new_mail > 0 && self.notify_new_mail {
                         let body = tn("mail.app.notify.new_mail", new_mail);
-                        send_desktop_notification(
-                            &t("mail.common.app_name"),
-                            &t("mail.app.notify.new_mail_title"),
-                            &body,
-                        );
+                        let to_front = self.bring_to_front_on_click();
+                        self.notifier.new_mail(&body, to_front);
                     }
                 }
                 WorkerEvent::MailSent(msg) => {
