@@ -64,6 +64,14 @@ impl AutoReplyModalState {
             error_msg: None,
         }
     }
+
+    /// The settings of `account_id` could not be loaded.
+    pub fn loading_failed(&mut self, account_id: &str, err: &str) {
+        if self.open && self.loading && self.account_id == account_id {
+            self.loading = false;
+            self.error_msg = Some(err.to_string());
+        }
+    }
 }
 
 /// "Ordner verwalten": create, rename and delete an account's own folders.

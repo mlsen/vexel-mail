@@ -187,7 +187,17 @@ pub enum WorkerEvent {
         summary: String,
     },
     AccountRemoved(String),
+    /// Something failed; the text goes to the status line. What an open dialog is waiting for
+    /// has its own events below, so that a sync failing meanwhile does not end it.
     Error(String),
+    /// The account being added could not be reached, signed in to or saved.
+    AddAccountFailed(String),
+    AutoReplyLoadFailed {
+        account_id: String,
+        error: String,
+    },
+    /// The worker itself broke: whatever was being done will not be answered.
+    WorkerFailed(String),
     StoreChanged,
     /// A saved event got a new cache id (its server key changed with the edit).
     EventIdChanged {
@@ -278,7 +288,7 @@ impl SyncWorker {
                         break;
                     }
                     warn!("sync worker panicked, restarting");
-                    let _ = evt_tx.send(WorkerEvent::Error(t("mail.worker.restarted")));
+                    let _ = evt_tx.send(WorkerEvent::WorkerFailed(t("mail.worker.restarted")));
                     if let Some(w) = &waker_clone {
                         w.wake();
                     }
@@ -572,7 +582,9 @@ fn run_worker_loop(
     };
 
     let Ok(store) = MailStore::open(db_path) else {
-        emit(WorkerEvent::Error(t("mail.worker.cache_open_failed")));
+        emit(WorkerEvent::WorkerFailed(t(
+            "mail.worker.cache_open_failed",
+        )));
         return;
     };
     let secrets = CredentialStore::new();
@@ -1061,10 +1073,13 @@ fn run_worker_loop(
                         account_id,
                         settings,
                     }),
-                    Err(err) => emit(WorkerEvent::Error(tf(
-                        "mail.worker.auto_reply.load_failed",
-                        &[("err", &err.to_string())],
-                    ))),
+                    Err(err) => emit(WorkerEvent::AutoReplyLoadFailed {
+                        account_id,
+                        error: tf(
+                            "mail.worker.auto_reply.load_failed",
+                            &[("err", &err.to_string())],
+                        ),
+                    }),
                 }
             }
 
@@ -1310,7 +1325,7 @@ fn run_worker_loop(
                             Ok(SecretStorageKind::SecretService) => "Secret Service",
                             Ok(SecretStorageKind::LocalProtectedFile) => "secrets.toml (0600)",
                             Err(err) => {
-                                emit(WorkerEvent::Error(tf(
+                                emit(WorkerEvent::AddAccountFailed(tf(
                                     "mail.worker.account.password_save_failed",
                                     &[("err", &err.to_string())],
                                 )));
@@ -1322,7 +1337,7 @@ fn run_worker_loop(
                             app_cfg.save_default()
                         });
                         if let Err(err) = saved {
-                            emit(WorkerEvent::Error(tf(
+                            emit(WorkerEvent::AddAccountFailed(tf(
                                 "mail.worker.account.config_save_failed",
                                 &[("err", &err.to_string())],
                             )));
@@ -1357,7 +1372,7 @@ fn run_worker_loop(
                             error = %err,
                             "IMAP account test failed"
                         );
-                        emit(WorkerEvent::Error(tf(
+                        emit(WorkerEvent::AddAccountFailed(tf(
                             "mail.worker.account.connection_failed",
                             &[("err", &err.to_string())],
                         )));
@@ -1406,7 +1421,7 @@ fn run_worker_loop(
                     Ok(p) => p,
                     Err(err) => {
                         warn!(error = %err, "M365 device code request failed");
-                        emit(WorkerEvent::Error(format!("{err}")));
+                        emit(WorkerEvent::AddAccountFailed(format!("{err}")));
                         continue;
                     }
                 };
@@ -1455,7 +1470,7 @@ fn run_worker_loop(
                 }
                 Err(err) => {
                     warn!(error = %err, "M365 login failed");
-                    emit(WorkerEvent::Error(tf(
+                    emit(WorkerEvent::AddAccountFailed(tf(
                         "mail.worker.m365.login_failed",
                         &[("err", &err)],
                     )));
@@ -2023,7 +2038,7 @@ fn finish_m365_login(
     let profile = match fetch_profile(&bundle.access_token) {
         Ok(p) => p,
         Err(err) => {
-            emit(WorkerEvent::Error(tf(
+            emit(WorkerEvent::AddAccountFailed(tf(
                 "mail.worker.m365.profile_failed",
                 &[("err", &err.to_string())],
             )));
@@ -2035,7 +2050,7 @@ fn finish_m365_login(
         Ok(SecretStorageKind::SecretService) => "Secret Service",
         Ok(SecretStorageKind::LocalProtectedFile) => "secrets.toml (0600)",
         Err(err) => {
-            emit(WorkerEvent::Error(tf(
+            emit(WorkerEvent::AddAccountFailed(tf(
                 "mail.worker.m365.token_save_failed",
                 &[("err", &err.to_string())],
             )));
@@ -2055,7 +2070,7 @@ fn finish_m365_login(
         app_cfg.save_default()
     });
     if let Err(err) = saved {
-        emit(WorkerEvent::Error(tf(
+        emit(WorkerEvent::AddAccountFailed(tf(
             "mail.worker.account.config_save_failed",
             &[("err", &err.to_string())],
         )));
@@ -2761,6 +2776,61 @@ mod tests {
             host: String::new(),
             enabled: true,
         }
+    }
+
+    /// What a dialog waits for comes back under its own name, not as "some error": a sync that
+    /// fails meanwhile must not end a login.
+    #[test]
+    fn a_dialogs_failure_is_told_apart_from_other_errors() {
+        let dir = std::env::temp_dir().join(format!("vexel-dialog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("cache.db");
+        MailStore::open(&db).unwrap();
+        let worker = SyncWorker::spawn(db, dir.join("att"), Vec::new(), 50, None);
+        worker.send(WorkerCmd::LoadAutoReply {
+            account_id: "gone".into(),
+        });
+        let failed = wait_for(&worker, |ev| match ev {
+            WorkerEvent::AutoReplyLoadFailed { account_id, .. } => Some(account_id),
+            WorkerEvent::Error(err) => panic!("{err}"),
+            _ => None,
+        });
+        assert_eq!(failed, "gone");
+
+        // Nothing listens on this port of this machine.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let host = "127.0.0.1";
+        let mail = "test@example.org";
+        let cfg = AccountConfig::new_imap("new", "Test", mail, host, port, host, port);
+        worker.send(WorkerCmd::AddImapAccount {
+            cfg,
+            password: "secret".into(),
+        });
+        let err = wait_for(&worker, |ev| match ev {
+            WorkerEvent::AddAccountFailed(err) => Some(err),
+            WorkerEvent::Error(err) => panic!("{err}"),
+            _ => None,
+        });
+
+        let mut modal = crate::ui::AccountModalState::new();
+        modal.adding_failed(&err);
+        assert!(modal.error_msg.is_none(), "closed meanwhile");
+        modal.open_fresh();
+        modal.busy = true;
+        modal.adding_failed(&err);
+        assert!(!modal.busy && modal.error_msg.is_some());
+        modal.auto_reply.open = true;
+        modal.auto_reply.loading = true;
+        modal.auto_reply.account_id = "other".into();
+        modal.auto_reply.loading_failed("gone", "x");
+        assert!(modal.auto_reply.loading, "another account's settings");
+        modal.auto_reply.loading_failed("other", "x");
+        assert!(!modal.auto_reply.loading);
+        worker.shutdown_after_queued(Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The mail of the undo-send window leaves the outbox only once it is sent; a mail the

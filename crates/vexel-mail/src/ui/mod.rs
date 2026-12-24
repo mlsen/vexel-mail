@@ -505,6 +505,19 @@ impl AccountModalState {
         self.error_msg = None;
         self.open = true;
     }
+
+    /// Connecting or signing in failed: the open wizard says why and can be used again.
+    pub fn adding_failed(&mut self, err: &str) {
+        if !self.open {
+            return;
+        }
+        self.m365_prompt = None;
+        self.busy = false;
+        self.error_msg = Some(crate::wizard::explain_error(err, self));
+        if crate::app::points_at_server_addresses(err) {
+            self.advanced = true;
+        }
+    }
 }
 
 pub struct MailRenderInput<'a> {

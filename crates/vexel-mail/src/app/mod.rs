@@ -62,7 +62,7 @@ use crate::views::{
     MoveFolderModalState, NewContactModalState, NewEventModalState, SourceModalState,
 };
 use crate::waker::{Waker, WallTimer};
-use crate::wizard::{default_label, explain_error, WizardStep};
+use crate::wizard::{default_label, WizardStep};
 use crate::worker::{SyncWorker, WorkerCmd, WorkerEvent, OUTBOX_CLAIM_LEASE};
 
 /// Smallest window the views are laid out for, in logical pixels (without the title strip
@@ -766,18 +766,28 @@ impl MailApp {
                 }
                 WorkerEvent::Error(err) => {
                     self.syncing = false;
-                    if self.account_modal.auto_reply.open && self.account_modal.auto_reply.loading {
-                        self.account_modal.auto_reply.loading = false;
-                        self.account_modal.auto_reply.error_msg = Some(err.clone());
-                    }
-                    if self.account_modal.open {
-                        self.account_modal.m365_prompt = None;
-                        self.account_modal.busy = false;
-                        let msg = explain_error(&err, &self.account_modal);
-                        if points_at_server_addresses(&err) {
-                            self.account_modal.advanced = true;
-                        }
-                        self.account_modal.error_msg = Some(msg);
+                    self.set_status(err);
+                }
+                WorkerEvent::AddAccountFailed(err) => {
+                    self.syncing = false;
+                    self.account_modal.adding_failed(&err);
+                    self.set_status(err);
+                }
+                WorkerEvent::AutoReplyLoadFailed { account_id, error } => {
+                    self.syncing = false;
+                    self.account_modal
+                        .auto_reply
+                        .loading_failed(&account_id, &error);
+                    self.set_status(error);
+                }
+                WorkerEvent::WorkerFailed(err) => {
+                    self.syncing = false;
+                    let modal = &mut self.account_modal;
+                    let account_id = modal.auto_reply.account_id.clone();
+                    modal.auto_reply.loading_failed(&account_id, &err);
+                    // A login in the browser runs on its own thread and is not affected.
+                    if modal.busy && modal.m365_prompt.is_none() {
+                        modal.adding_failed(&err);
                     }
                     self.set_status(err);
                 }
