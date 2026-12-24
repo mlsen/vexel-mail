@@ -677,6 +677,47 @@ impl GraphBackend {
         self.sync_folder_recent(store, attachments_dir, folder, max_messages)
     }
 
+    /// Message-ID and References (space-joined) of a mail, for an answer to it.
+    fn thread_headers(
+        &self,
+        remote_id: &str,
+    ) -> std::result::Result<Option<(String, String)>, GraphError> {
+        #[derive(Deserialize)]
+        struct Header {
+            name: String,
+            value: String,
+        }
+        #[derive(Deserialize)]
+        struct Headers {
+            #[serde(rename = "internetMessageId", default)]
+            message_id: Option<String>,
+            /// Missing for mails that never went over the internet (our own drafts).
+            #[serde(rename = "internetMessageHeaders", default)]
+            headers: Vec<Header>,
+        }
+        let base = self.base.as_str();
+        let mail: Headers = graph_get_json_status(
+            &format!(
+                "{base}/me/messages/{remote_id}?$select=internetMessageId,internetMessageHeaders"
+            ),
+            &self.access_token,
+        )?;
+        let one_line = |v: &str| v.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut raw = String::new();
+        if let Some(id) = &mail.message_id {
+            raw.push_str(&format!("Message-ID: {}\r\n", one_line(id)));
+        }
+        for h in &mail.headers {
+            if h.name.eq_ignore_ascii_case("References")
+                || h.name.eq_ignore_ascii_case("In-Reply-To")
+            {
+                raw.push_str(&format!("{}: {}\r\n", h.name, one_line(&h.value)));
+            }
+        }
+        raw.push_str("\r\n");
+        Ok(crate::mime::parse_thread_headers(raw.as_bytes()))
+    }
+
     fn fetch_message(&self, remote_id: &str) -> std::result::Result<GraphMessage, GraphError> {
         let base = self.base.as_str();
         graph_get_json_status(
@@ -1201,7 +1242,7 @@ impl GraphBackend {
         }
         if draft.sign || draft.encrypt {
             // Graph can't sign/encrypt; it sends a ready-made MIME message as is.
-            return self.send_mime(draft);
+            return self.send_mime(draft, reply_to_remote.filter(|id| !id.is_empty()));
         }
         let (mut msg_obj, attachments) = draft_payload(draft, false)?;
         if let Some(remote_id) = reply_to_remote.filter(|id| !id.is_empty()) {
@@ -1235,10 +1276,25 @@ impl GraphBackend {
     }
 
     /// Sends `draft` as a MIME message built here (OpenPGP / S/MIME): `POST /me/sendMail`
-    /// with the base64 MIME text; Exchange keeps a copy in Sent Items.
-    fn send_mime(&self, draft: &OutgoingDraft) -> Result<()> {
+    /// with the base64 MIME text; Exchange keeps a copy in Sent Items. `reply_to_remote` is
+    /// the Graph id of the mail being answered.
+    fn send_mime(&self, draft: &OutgoingDraft, reply_to_remote: Option<&str>) -> Result<()> {
         let base = self.base.as_str();
-        let email = crate::imap_backend::build_mime_message(&self.cfg, draft, None, false)?;
+        let thread = reply_to_remote.and_then(|id| match self.thread_headers(id) {
+            Ok(thread) => thread,
+            Err(err) => {
+                warn!(error = %err.message, "mail being answered not readable, sending as new mail");
+                None
+            }
+        });
+        let email = crate::imap_backend::build_mime_message(
+            &self.cfg,
+            draft,
+            thread
+                .as_ref()
+                .map(|(id, refs)| (id.as_str(), refs.as_str())),
+            false,
+        )?;
         let b64 = BASE64_STD.encode(email.formatted());
         if b64.len() > GRAPH_MAX_REQUEST {
             return Err(CoreError::Backend(t("mail.core.graph.protected_too_large")));
@@ -2139,7 +2195,12 @@ struct GraphZonedTime {
 /// Graph `recurrence` of a new series (no end), anchored in `zone` when given.
 fn graph_recurrence_json(draft: &NewEventDraft, zone: Option<&str>) -> Option<serde_json::Value> {
     use chrono::Datelike;
-    let start = draft.start_at.date_naive();
+    // The day the event starts on where `zone` applies, as in [`graph_event_times`].
+    let start = if zone.is_some() && !draft.all_day {
+        draft.start_at.with_timezone(&chrono::Local).date_naive()
+    } else {
+        draft.start_at.date_naive()
+    };
     let day_name = match start.weekday() {
         chrono::Weekday::Mon => "monday",
         chrono::Weekday::Tue => "tuesday",
@@ -3041,6 +3102,75 @@ mod tests {
         assert_eq!((&link.filename[..], &link.local_path), ("Plan.xlsx", &None));
         assert!(store.attachments_missing(&folder.id).unwrap().is_empty());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reply_sent_as_mime_belongs_to_its_conversation() {
+        use crate::http::tests::answer;
+        let draft = OutgoingDraft {
+            account_id: "m".into(),
+            to: vec!["anna@example.com".into()],
+            subject: "Re: Plan".into(),
+            body_text: "ok".into(),
+            ..Default::default()
+        };
+        let sent = |answers: Vec<String>| {
+            let (base, server) = crate::http::tests::serve(answers);
+            backend_at(base).send_mime(&draft, Some("A1")).unwrap();
+            let seen = server.join().unwrap();
+            assert_eq!(
+                request_lines(&seen)[0],
+                "GET /me/messages/A1?$select=internetMessageId,internetMessageHeaders"
+            );
+            let body = seen[1].split("\r\n\r\n").nth(1).unwrap();
+            String::from_utf8(BASE64_STD.decode(body).unwrap()).unwrap()
+        };
+        let mail = sent(vec![
+            json_answer(
+                r#"{"internetMessageId":"<two@x.de>","internetMessageHeaders":[{"name":"References","value":"<one@x.de>\r\n <mid@x.de>"},{"name":"Subject","value":"Plan"}]}"#,
+            ),
+            answer("202 Accepted", "", ""),
+        ]);
+        assert!(mail.contains("In-Reply-To: <two@x.de>\r\n"), "{mail}");
+        assert!(mail.contains("References: <one@x.de> <mid@x.de> <two@x.de>\r\n"));
+        // The original is gone: the answer still goes out.
+        let mail = sent(vec![
+            answer("404 Not Found", "", "{}"),
+            answer("202 Accepted", "", ""),
+        ]);
+        assert!(!mail.contains("In-Reply-To"));
+    }
+
+    #[test]
+    fn a_series_starts_on_the_day_its_first_event_does() {
+        let monday = Utc.with_ymd_and_hms(2026, 1, 5, 0, 30, 0).unwrap();
+        for hour in 0..24 {
+            let mut draft = NewEventDraft {
+                account_id: "m".into(),
+                title: "Team".into(),
+                start_at: monday + chrono::Duration::hours(hour),
+                end_at: monday + chrono::Duration::hours(hour + 1),
+                location: String::new(),
+                attendees: Vec::new(),
+                body: String::new(),
+                recurrence: RecurrenceRule::Weekly,
+                all_day: false,
+            };
+            for zone in [Some("Europe/Berlin"), None] {
+                for all_day in [false, true] {
+                    draft.all_day = all_day;
+                    let (start, _) = graph_event_times(&draft, zone);
+                    let first = start["dateTime"].as_str().unwrap();
+                    let rec = graph_recurrence_json(&draft, zone).unwrap();
+                    assert_eq!(rec["range"]["startDate"], first[..10]);
+                    let day = chrono::NaiveDate::parse_from_str(&first[..10], "%Y-%m-%d").unwrap();
+                    assert_eq!(
+                        rec["pattern"]["daysOfWeek"][0],
+                        day.format("%A").to_string().to_lowercase()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
