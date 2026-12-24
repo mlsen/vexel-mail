@@ -1800,6 +1800,8 @@ fn run_worker_loop(
                     _ => None,
                 };
                 let name = ct.display_name.clone();
+                // On the server the change is safe; without it the dialog has the only copy.
+                let only_here = !matches!(remote, Some(Ok(_)));
                 let outcome = match remote {
                     Some(Ok(saved)) => {
                         // A local or harvested contact now lives on the server: one entry.
@@ -1841,10 +1843,17 @@ fn run_worker_loop(
                         emit(WorkerEvent::StoreChanged);
                         emit(WorkerEvent::Info(msg));
                     }
-                    Err(err) => emit(WorkerEvent::Error(tf(
-                        "mail.worker.contact.error",
-                        &[("err", &err.to_string())],
-                    ))),
+                    Err(err) => {
+                        let error = tf("mail.worker.contact.error", &[("err", &err.to_string())]);
+                        emit(if only_here {
+                            WorkerEvent::ContactNotSaved {
+                                contact: Box::new(ct),
+                                error,
+                            }
+                        } else {
+                            WorkerEvent::Error(error)
+                        });
+                    }
                 }
             }
 
@@ -2992,6 +3001,19 @@ mod tests {
             _ => None,
         });
         assert_eq!(*back, contact);
+        // Also one that could not even be stored here (its account is gone).
+        let homeless = Contact {
+            account_id: "gone".into(),
+            remote_id: String::new(),
+            source: ContactSource::Local,
+            ..contact
+        };
+        worker.send(WorkerCmd::SaveContact(homeless.clone()));
+        let back = wait_for(&worker, |ev| match ev {
+            WorkerEvent::ContactNotSaved { contact, .. } => Some(contact),
+            _ => None,
+        });
+        assert_eq!(*back, homeless);
 
         // A mail waiting in the outbox is tried again quietly.
         let draft = OutgoingDraft {
