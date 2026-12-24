@@ -232,8 +232,7 @@ impl MailApp {
     /// worker then takes it to the server. The window stays open if it cannot be stored.
     pub(super) fn request_close_compose(&mut self) {
         let draft = self.compose_to_draft();
-        let keep =
-            draft.has_content() && !draft.account_id.is_empty() && !self.compose.is_unchanged();
+        let keep = self.compose.has_unsaved(&draft) && !draft.account_id.is_empty();
         if keep {
             match self.store.record_local_draft(&draft) {
                 Ok(saved) => self.worker.send(WorkerCmd::SaveDraft {
@@ -287,7 +286,9 @@ impl MailApp {
     }
 
     /// Writes the open compose window to disk every few seconds while it changes, so a crash
-    /// or a killed session doesn't lose a long mail; restored on the next start.
+    /// or a killed session doesn't lose a long mail; restored on the next start. A mail in
+    /// which nothing was typed, or everything deleted, is not worth restoring: then an earlier
+    /// snapshot goes too.
     pub(crate) fn autosave_compose(&mut self) {
         if !self.compose.open {
             return;
@@ -309,10 +310,12 @@ impl MailApp {
         };
         let unchanged = self.compose_autosave.is_some_and(|(_, prev)| prev == hash);
         self.compose_autosave = Some((Instant::now(), hash));
-        if unchanged || !draft.has_content() {
+        if unchanged {
             return;
         }
-        if let Err(err) = write_compose_autosave(&draft) {
+        if !self.compose.has_unsaved(&draft) {
+            remove_compose_autosave();
+        } else if let Err(err) = write_compose_autosave(&draft) {
             warn!(error = %err, "compose autosave failed");
         }
     }

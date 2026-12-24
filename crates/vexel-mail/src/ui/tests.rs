@@ -202,6 +202,29 @@ fn another_sender_brings_its_own_signature() {
     assert_eq!(c.body.text(), before);
 }
 
+/// Neither an untouched reply nor an emptied mail is saved or restored; a mail that could not
+/// be sent always is.
+#[test]
+fn only_what_the_user_wrote_is_unsaved() {
+    let draft = |to: &str| vexel_mail_core::OutgoingDraft {
+        to: (!to.is_empty()).then(|| to.into()).into_iter().collect(),
+        ..Default::default()
+    };
+    let mut compose = ComposeState::new();
+    compose.open_new(None, None);
+    compose.to.set_text("anna@example.org");
+    compose.mark_pristine();
+    assert!(!compose.has_unsaved(&draft("anna@example.org")));
+    compose.body.insert_str("Hallo");
+    assert!(compose.has_unsaved(&draft("anna@example.org")));
+    compose.to.clear();
+    compose.body.clear();
+    assert!(!compose.has_unsaved(&draft("")));
+    let failed = draft("anna@example.org");
+    compose.restore_draft(&failed, None);
+    assert!(compose.has_unsaved(&failed));
+}
+
 /// Encryption that is on stays visible for an account without it, to switch it off.
 #[test]
 fn encryption_can_be_switched_off_for_an_account_without_it() {

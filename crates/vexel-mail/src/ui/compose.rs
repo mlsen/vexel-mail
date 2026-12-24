@@ -843,6 +843,11 @@ impl ComposeState {
         self.pristine == Some(self.fingerprint())
     }
 
+    /// Whether `draft`, the current content, holds anything the user wrote that would be lost.
+    pub fn has_unsaved(&self, draft: &OutgoingDraft) -> bool {
+        draft.has_content() && !self.is_unchanged()
+    }
+
     pub fn set_account(&mut self, acc: &Account) {
         self.account_id = acc.id.clone();
         self.account_email = acc.email.clone();
