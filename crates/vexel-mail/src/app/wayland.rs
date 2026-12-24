@@ -587,6 +587,10 @@ impl PointerHandler for MailApp {
                         self.dirty |= self.renderer.scroll_compose_body(px, py, delta);
                         continue;
                     }
+                    if self.renderer.scroll_sidebar(px, py, delta) {
+                        self.dirty = true;
+                        continue;
+                    }
                     if self.renderer.list_viewport.contains(px, py) {
                         match self.mode {
                             AppMode::Mail => {

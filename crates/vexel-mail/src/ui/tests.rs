@@ -2609,6 +2609,23 @@ fn write_png(canvas: &Canvas, path: &std::path::Path) {
     writer.write_image_data(canvas.as_rgba_bytes()).unwrap();
 }
 
+/// A mailbox with 60 folders of the user's own (`many-0` …) in the first account.
+fn mailbox_with_many_folders() -> Fixture {
+    let mut fx = Fixture::mailbox();
+    let account_id = fx.accounts[0].id.clone();
+    for i in 0..60 {
+        fx.folders.push(Folder {
+            id: format!("many-{i}"),
+            account_id: account_id.clone(),
+            name: format!("Projekt {i}"),
+            role: vexel_mail_core::FolderRole::Custom,
+            remote_name: format!("Projekt {i}"),
+            ..fx.folders[0].clone()
+        });
+    }
+    fx
+}
+
 /// Frames of the fixture mailbox as PNG files, to look at a layout without a Wayland session:
 /// `VEXEL_MAIL_SHOTS=/some/dir cargo test -p vexel-mail shots_ -- --ignored`.
 #[test]
@@ -2633,6 +2650,13 @@ fn shots_of_the_views() {
         input.cal_view_mode = CalendarViewMode::Week;
         stage.render(&input);
         write_png(&stage.canvas, &dir.join(format!("Week-{w}x{h}.png")));
+        let many = mailbox_with_many_folders();
+        let mut stage = Stage::new(w, h);
+        for name in ["Folders-top", "Folders-end"] {
+            stage.render(&many.input());
+            write_png(&stage.canvas, &dir.join(format!("{name}-{w}x{h}.png")));
+            stage.renderer.scroll_sidebar(20.0, 200.0, 1e6);
+        }
         // A reply chain, its quoted tail folded and shown.
         let mut reply = Fixture::mailbox();
         let mut msg = reply.selected.clone().unwrap();
@@ -2662,4 +2686,35 @@ fn shots_of_the_views() {
         stage.render(&fx.input());
         write_png(&stage.canvas, &dir.join(format!("Settings-{w}x{h}.png")));
     }
+}
+
+#[test]
+fn folders_below_the_window_edge_are_reached_by_scrolling() {
+    let fx = mailbox_with_many_folders();
+    let last = UiHit::SelectFolder(FolderSelection::CustomFolder {
+        account_id: fx.accounts[0].id.clone(),
+        folder_id: "many-59".into(),
+    });
+    let first = UiHit::SelectFolder(FolderSelection::UnifiedInbox);
+    let mut stage = Stage::new(900, 600);
+    let input = fx.input();
+    stage.render(&input);
+    let find = |stage: &Stage, hit: &UiHit| {
+        let hits = &stage.renderer.hits;
+        hits.iter().find(|(_, h)| h == hit).map(|(r, _)| *r)
+    };
+    let inbox = find(&stage, &first).unwrap();
+    assert!(find(&stage, &last).is_none());
+    // Beside the folder list the wheel is for something else.
+    assert!(!stage.renderer.scroll_sidebar(500.0, 300.0, 1e6));
+    assert!(stage.renderer.scroll_sidebar(inbox.x, inbox.y, 1e6));
+    stage.render(&input);
+    let row = find(&stage, &last).expect("the last folder can be clicked");
+    let bottom = 600.0 - 25.0;
+    assert!(row.h > 20.0 && row.y + row.h < bottom && row.y + row.h > bottom - 20.0);
+    // Nothing of what is scrolled away can be clicked through the toolbar.
+    assert!(find(&stage, &first).is_none());
+    stage.renderer.scroll_sidebar(inbox.x, inbox.y, -1e6);
+    stage.render(&input);
+    assert_eq!(find(&stage, &first).map(|r| r.y), Some(inbox.y));
 }

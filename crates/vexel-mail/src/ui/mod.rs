@@ -577,6 +577,9 @@ pub struct MailRenderInput<'a> {
 
 pub struct MailRenderer {
     hits: Vec<(UiRect, UiHit)>,
+    sidebar_viewport: UiRect,
+    sidebar_scroll: f32,
+    sidebar_max_scroll: f32,
     pub list_viewport: UiRect,
     pub reader_viewport: UiRect,
     pub sidebar_splitter: UiRect,
@@ -616,6 +619,9 @@ impl MailRenderer {
     pub fn new() -> Self {
         Self {
             hits: Vec::with_capacity(96),
+            sidebar_viewport: UiRect::default(),
+            sidebar_scroll: 0.0,
+            sidebar_max_scroll: 0.0,
             list_viewport: UiRect::default(),
             reader_viewport: UiRect::default(),
             sidebar_splitter: UiRect::default(),
@@ -729,6 +735,7 @@ impl MailRenderer {
         } else {
             self.sidebar_splitter = UiRect::default();
             self.list_splitter = UiRect::default();
+            self.sidebar_viewport = UiRect::default();
         }
 
         let pal = ViewPalette {

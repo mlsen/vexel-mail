@@ -1,11 +1,16 @@
 use vexel_mail_core::i18n::t;
 use vexel_mail_core::{Folder, FolderRole, FolderSelection, ProtocolKind};
-use vexel_ui::{Canvas, TextAlign, TextEngine, TextStyle, UiRect};
+use vexel_ui::{Canvas, ScrollbarMetrics, TextAlign, TextEngine, TextStyle, UiRect};
 
 use super::{
-    account_color, badge_label, badge_width, draw_section_label, CachedText, MailRenderInput,
-    MailRenderer, RenderCtx, UiHit,
+    account_color, badge_label, badge_width, clip_hits_to, draw_section_label, CachedText,
+    MailRenderInput, MailRenderer, RenderCtx, UiHit,
 };
+
+/// "All inboxes" to "Trash".
+const UNIFIED_ROWS: usize = 6;
+/// Height of a section label with the gap below it (`draw_section_label`).
+const SECTION_LABEL_H: f32 = 20.0;
 
 impl MailRenderer {
     pub(super) fn render_sidebar(
@@ -16,6 +21,7 @@ impl MailRenderer {
         ctx: &RenderCtx<'_>,
     ) {
         let RenderCtx {
+            theme,
             s,
             body_y,
             body_h,
@@ -41,10 +47,43 @@ impl MailRenderer {
         canvas.fill_rect(0.0, body_y, sidebar_w, body_h, c_titlebar);
         canvas.fill_rect(sidebar_w - 1.0, body_y, 1.0, body_h, c_border_soft);
 
-        let mut sy = body_y + 10.0 * s;
         let sx = 8.0 * s;
         let sw = sidebar_w - 16.0 * s;
         let row_h = if input.compact { 25.0 * s } else { 28.0 * s };
+        let row_step = row_h + 2.0 * s;
+
+        // What does not fit is reached by scrolling; the toolbar and the status bar are drawn
+        // later and cover the rows that stick out.
+        let custom_folders: Vec<&Folder> = input
+            .folders
+            .iter()
+            // Junk is listed too: it is synced, and false positives must be findable.
+            .filter(|f| matches!(f.role, FolderRole::Custom | FolderRole::Spam))
+            .collect();
+        let any_remote = input
+            .accounts
+            .iter()
+            .any(|a| matches!(a.protocol, ProtocolKind::Imap | ProtocolKind::Exchange365));
+        let show_folders = !custom_folders.is_empty() || any_remote;
+        let sections = if show_folders { 3.0 } else { 2.0 };
+        let rows = UNIFIED_ROWS
+            + usize::from(!input.outbox.is_empty())
+            + input.accounts.len()
+            + custom_folders.len();
+        let content_h =
+            sections * (10.0 * s + SECTION_LABEL_H * s) + rows as f32 * row_step + 8.0 * s;
+        let viewport = UiRect::new(0.0, body_y, sidebar_w - 1.0, body_h);
+        self.sidebar_viewport = viewport;
+        self.sidebar_max_scroll = (content_h - body_h).max(0.0);
+        self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, self.sidebar_max_scroll);
+        let hits_start = self.hits.len();
+        let (mx, my) = if viewport.contains(mx, my) {
+            (mx, my)
+        } else {
+            (-1.0, -1.0)
+        };
+
+        let mut sy = body_y + 10.0 * s - self.sidebar_scroll;
 
         sy = draw_section_label(
             canvas,
@@ -58,7 +97,7 @@ impl MailRenderer {
             s,
         );
 
-        let unified_items: &[(String, FolderSelection, Option<usize>, bool)] = &[
+        let unified_items: [(String, FolderSelection, Option<usize>, bool); UNIFIED_ROWS] = [
             (
                 t("mail.folder.all_inboxes"),
                 FolderSelection::UnifiedInbox,
@@ -99,7 +138,7 @@ impl MailRenderer {
 
         for (label, sel, badge, accent_badge) in unified_items {
             let rect = UiRect::new(sx, sy, sw, row_h);
-            let active = input.selection == sel;
+            let active = *input.selection == sel;
             let hovered = rect.contains(mx, my);
             if active {
                 canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.0 * s, c_accent_soft);
@@ -111,7 +150,7 @@ impl MailRenderer {
             });
             text.draw_ellipsized(
                 canvas,
-                label,
+                &label,
                 (rect.x + 8.0 * s) as i32,
                 rect.y as i32,
                 (rect.w - 14.0 * s - badge_w) as i32,
@@ -126,7 +165,7 @@ impl MailRenderer {
             );
             if let Some(count) = badge {
                 let bh = 16.0 * s;
-                let label = badge_label(*count as u64);
+                let label = badge_label(count as u64);
                 let bw = badge_width(&label, 22.0, s);
                 let bx = rect.x + rect.w - bw - 6.0 * s;
                 let by = rect.y + (rect.h - bh) * 0.5;
@@ -136,7 +175,7 @@ impl MailRenderer {
                     bw,
                     bh,
                     bh * 0.5,
-                    if *accent_badge {
+                    if accent_badge {
                         c_accent_soft
                     } else {
                         c_surface
@@ -154,13 +193,13 @@ impl MailRenderer {
                         monospace: true,
                         size: 10.0 * s,
                         bold: true,
-                        color: if *accent_badge { c_accent } else { c_text_sec },
+                        color: if accent_badge { c_accent } else { c_text_sec },
                         align: TextAlign::Center,
                     },
                 );
             }
-            self.hits.push((rect, UiHit::SelectFolder(sel.clone())));
-            sy += row_h + 2.0 * s;
+            self.hits.push((rect, UiHit::SelectFolder(sel)));
+            sy += row_step;
         }
 
         // Outbox: only while mails are waiting for a connection.
@@ -207,7 +246,7 @@ impl MailRenderer {
                 },
             );
             self.hits.push((rect, UiHit::OpenOutbox));
-            sy += row_h + 2.0 * s;
+            sy += row_step;
         }
 
         sy += 10.0 * s;
@@ -299,21 +338,11 @@ impl MailRenderer {
             }
 
             self.hits.push((rect, UiHit::SelectFolder(sel)));
-            sy += row_h + 2.0 * s;
+            sy += row_step;
         }
 
         // Custom Folders
-        let custom_folders: Vec<&Folder> = input
-            .folders
-            .iter()
-            // Junk is listed too: it is synced, and false positives must be findable.
-            .filter(|f| matches!(f.role, FolderRole::Custom | FolderRole::Spam))
-            .collect();
-        let any_remote = input
-            .accounts
-            .iter()
-            .any(|a| matches!(a.protocol, ProtocolKind::Imap | ProtocolKind::Exchange365));
-        if (!custom_folders.is_empty() || any_remote) && sy + 40.0 * s < body_y + body_h {
+        if show_folders {
             sy += 10.0 * s;
             let label_y = sy;
             sy = draw_section_label(
@@ -350,8 +379,9 @@ impl MailRenderer {
                 self.hits.push((mr, UiHit::ManageFolders));
             }
             for folder in custom_folders {
-                if sy + row_h > body_y + body_h - 6.0 * s {
-                    break;
+                if sy + row_h < body_y || sy > body_y + body_h {
+                    sy += row_step;
+                    continue;
                 }
                 let sel = FolderSelection::CustomFolder {
                     account_id: folder.account_id.clone(),
@@ -421,8 +451,31 @@ impl MailRenderer {
                     );
                 }
                 self.hits.push((rect, UiHit::SelectFolder(sel)));
-                sy += row_h + 2.0 * s;
+                sy += row_step;
             }
         }
+
+        if let Some(sb) = ScrollbarMetrics::compute(
+            sidebar_w - 8.0 * s,
+            body_y + 4.0 * s,
+            5.0 * s,
+            body_h - 8.0 * s,
+            content_h as usize,
+            body_h as usize,
+            self.sidebar_scroll as usize,
+            24.0 * s,
+        ) {
+            sb.render(canvas, false, false, theme);
+        }
+        clip_hits_to(&mut self.hits, hits_start, viewport);
+    }
+
+    /// Mouse wheel at `(px, py)`: scrolls the folder list under it. Returns whether it is there.
+    pub fn scroll_sidebar(&mut self, px: f32, py: f32, delta: f32) -> bool {
+        let over = self.sidebar_viewport.contains(px, py);
+        if over {
+            self.sidebar_scroll = (self.sidebar_scroll + delta).clamp(0.0, self.sidebar_max_scroll);
+        }
+        over
     }
 }
