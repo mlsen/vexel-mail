@@ -125,6 +125,41 @@ pub struct FolderFlagSync {
     pub flags_synced_at: Option<i64>,
 }
 
+/// Deletes the directories in `base` that `unused` picks by their name, unless they changed
+/// within `min_age`. Returns how many went.
+fn remove_old_dirs(
+    base: &Path,
+    min_age: std::time::Duration,
+    unused: impl Fn(&str) -> bool,
+) -> Result<usize> {
+    let entries = match fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if !is_dir || !unused(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let old_enough = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= min_age));
+        if !old_enough {
+            continue;
+        }
+        match fs::remove_dir_all(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                tracing::warn!(dir = %entry.path().display(), error = %err, "could not remove old attachments")
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// `id, account_id, remote_id, display_name, email, phone, company, job_title, notes, source`
 fn contact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Contact> {
     let source: String = row.get(9)?;
@@ -1021,16 +1056,12 @@ impl MailStore {
         in_use: &[String],
         min_age: std::time::Duration,
     ) -> Result<usize> {
-        let texts = |sql: &str| -> Result<Vec<String>> {
-            let mut stmt = self.conn.prepare(sql)?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
-            Ok(rows.collect::<std::result::Result<_, _>>()?)
-        };
-        let mut used: HashSet<String> = texts("SELECT id FROM messages")?
+        let mut used: HashSet<String> = self
+            .texts("SELECT id FROM messages")?
             .iter()
             .map(|id| sanitize_filename(id))
             .collect();
-        for path in texts("SELECT local_path FROM attachments WHERE local_path IS NOT NULL")? {
+        for path in self.attachment_paths()? {
             if let Some(dir) = Path::new(&path)
                 .strip_prefix(attachments_dir)
                 .ok()
@@ -1039,48 +1070,56 @@ impl MailStore {
                 used.insert(dir.as_os_str().to_string_lossy().into_owned());
             }
         }
-        let mut drafts = texts("SELECT draft_json FROM outbox")?;
-        drafts.extend(texts(
-            "SELECT body_text FROM messages WHERE remote_uid LIKE 'LOCAL-%'",
-        )?);
-        drafts.extend(texts(
-            "SELECT draft_json FROM messages WHERE draft_json IS NOT NULL",
-        )?);
+        let mut drafts = self.draft_texts()?;
         drafts.extend_from_slice(in_use);
 
         let prefix = account_id.map(|id| sanitize_filename(&format!("{id}:")));
-        let entries = match fs::read_dir(attachments_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(err.into()),
-        };
-        let mut removed = 0;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let ours = entry.file_type().is_ok_and(|t| t.is_dir())
-                && match &prefix {
-                    Some(prefix) => name.starts_with(prefix.as_str()),
-                    // Every id has its account in front.
-                    None => name.contains(':'),
-                };
-            if !ours || used.contains(&name) || drafts.iter().any(|text| text.contains(&name)) {
-                continue;
-            }
-            let old_enough = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= min_age));
-            if !old_enough {
-                continue;
-            }
-            match fs::remove_dir_all(entry.path()) {
-                Ok(()) => removed += 1,
-                Err(err) => {
-                    tracing::warn!(dir = %entry.path().display(), error = %err, "could not remove old attachments")
-                }
-            }
-        }
-        Ok(removed)
+        remove_old_dirs(attachments_dir, min_age, |name| {
+            let ours = match &prefix {
+                Some(prefix) => name.starts_with(prefix.as_str()),
+                // Every id has its account in front.
+                None => name.contains(':'),
+            };
+            ours && !used.contains(name) && !drafts.iter().any(|text| text.contains(name))
+        })
+    }
+
+    /// Deletes the copies of attachments (`outbox_dir/outbox-…/`) of mails that are no longer in
+    /// the outbox: taken back for editing, or sent while the program was being ended. What a
+    /// draft or a stored mail still uses stays; `in_use` and `min_age` are those of
+    /// [`Self::remove_unused_attachments`].
+    pub fn remove_unused_outbox_files(
+        &self,
+        outbox_dir: &Path,
+        in_use: &[String],
+        min_age: std::time::Duration,
+    ) -> Result<usize> {
+        let mut used = self.texts("SELECT id FROM outbox")?;
+        used.extend(self.draft_texts()?);
+        used.extend(self.attachment_paths()?);
+        used.extend_from_slice(in_use);
+        remove_old_dirs(outbox_dir, min_age, |name| {
+            name.starts_with("outbox-") && !used.iter().any(|text| text.contains(name))
+        })
+    }
+
+    fn texts(&self, sql: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    fn attachment_paths(&self) -> Result<Vec<String>> {
+        self.texts("SELECT local_path FROM attachments WHERE local_path IS NOT NULL")
+    }
+
+    /// Everything that may name the files of a draft kept here or of a mail in the outbox.
+    fn draft_texts(&self) -> Result<Vec<String>> {
+        let mut drafts = self.texts("SELECT draft_json FROM outbox")?;
+        drafts
+            .extend(self.texts("SELECT body_text FROM messages WHERE remote_uid LIKE 'LOCAL-%'")?);
+        drafts.extend(self.texts("SELECT draft_json FROM messages WHERE draft_json IS NOT NULL")?);
+        Ok(drafts)
     }
 
     pub fn delete_message(&self, message_id: &str) -> Result<()> {
@@ -4064,6 +4103,47 @@ pub(crate) mod tests {
         assert_eq!(sweep(Some(&account), &[], 0), 3);
         let there: Vec<bool> = ids.iter().map(|id| file_of(id).exists()).collect();
         assert_eq!(there, [false, false, false, true, false]);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn copies_of_attachments_go_with_their_outbox_mail() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_mailbox(&store).unwrap();
+        let account = store.list_accounts().unwrap().remove(0);
+        let base = std::env::temp_dir().join(format!("vexel-outbox-{}", Uuid::new_v4()));
+        let draft_with = |dir: &str| {
+            let file = base.join(dir).join("0").join("a.pdf");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"%PDF").unwrap();
+            OutgoingDraft {
+                account_id: account.id.clone(),
+                subject: "Weiter".into(),
+                attachments: vec![file.to_string_lossy().into_owned()],
+                ..Default::default()
+            }
+        };
+        draft_with("outbox-gone");
+        store
+            .outbox_add("outbox-waiting", &draft_with("outbox-waiting"), "")
+            .unwrap();
+        // Taken back and saved as a draft, or still open in the window.
+        store
+            .record_local_draft(&draft_with("outbox-draft"))
+            .unwrap();
+        let window = [serde_json::to_string(&draft_with("outbox-window")).unwrap()];
+        draft_with("something else");
+
+        let sweep = |secs| {
+            let min_age = std::time::Duration::from_secs(secs);
+            store
+                .remove_unused_outbox_files(&base, &window, min_age)
+                .unwrap()
+        };
+        assert_eq!(sweep(3600), 0, "just written");
+        assert_eq!(sweep(0), 1);
+        assert!(!base.join("outbox-gone").exists());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 4);
         let _ = fs::remove_dir_all(base);
     }
 

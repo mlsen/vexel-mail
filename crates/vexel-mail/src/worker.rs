@@ -377,8 +377,12 @@ fn clean_up_attachments(db_path: &Path, attachments_dir: &Path, in_use: &[String
     {
         return;
     }
+    let min_age = Duration::from_secs(3600);
     let removed = MailStore::open(db_path).and_then(|store| {
-        store.remove_unused_attachments(attachments_dir, None, in_use, Duration::from_secs(3600))
+        let outbox = attachments_dir.with_file_name("outbox");
+        let copies = store.remove_unused_outbox_files(&outbox, in_use, min_age)?;
+        let own = store.remove_unused_attachments(attachments_dir, None, in_use, min_age)?;
+        Ok(copies + own)
     });
     match removed {
         Ok(0) => {}
