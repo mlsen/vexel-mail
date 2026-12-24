@@ -67,7 +67,7 @@ pub struct ReaderFindMatch {
 
 pub(super) struct CachedReaderBlock {
     y_off: f32,
-    height: f32,
+    pub(super) height: f32,
     join_top: bool,
     join_bottom: bool,
     block: RichBlock,
@@ -79,6 +79,8 @@ pub(super) struct CachedReaderBlock {
     font_size: f32,
     bold: bool,
     monospace: bool,
+    /// The lines of each cell of a table row.
+    pub(super) cells: Vec<Vec<(usize, usize)>>,
     /// Part of the sender's signature: drawn in a quieter colour.
     pub(super) dim: bool,
 }
@@ -641,6 +643,7 @@ impl MailRenderer {
                         font_size: layout_meta.font_size,
                         bold: layout_meta.bold,
                         monospace: layout_meta.monospace,
+                        cells: layout_meta.cells,
                         dim: signature.as_ref().is_some_and(|sig| sig.contains(&idx)),
                     });
                     cur_y += block_h + gap_after;
@@ -2055,7 +2058,12 @@ struct BlockTextLayout {
     font_size: f32,
     bold: bool,
     monospace: bool,
+    /// The lines of each cell of a table row.
+    cells: Vec<Vec<(usize, usize)>>,
 }
+
+/// Height of a table row whose cells need one line each (unscaled).
+const TABLE_ROW_H: f32 = 28.0;
 
 fn clamp_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
@@ -2161,6 +2169,7 @@ fn layout_rich_block(
                     font_size: size,
                     bold: true,
                     monospace: false,
+                    cells: Vec::new(),
                 },
             )
         }
@@ -2187,6 +2196,7 @@ fn layout_rich_block(
                     font_size: size,
                     bold: *bold,
                     monospace: false,
+                    cells: Vec::new(),
                 },
             )
         }
@@ -2215,6 +2225,7 @@ fn layout_rich_block(
                     font_size: size,
                     bold: false,
                     monospace: false,
+                    cells: Vec::new(),
                 },
             )
         }
@@ -2241,6 +2252,7 @@ fn layout_rich_block(
                     font_size: size,
                     bold: false,
                     monospace: false,
+                    cells: Vec::new(),
                 },
             )
         }
@@ -2268,6 +2280,7 @@ fn layout_rich_block(
                     font_size: size,
                     bold: false,
                     monospace: true,
+                    cells: Vec::new(),
                 },
             )
         }
@@ -2290,6 +2303,7 @@ fn layout_rich_block(
                     font_size: 11.8 * s,
                     bold: false,
                     monospace: false,
+                    cells: Vec::new(),
                 },
             )
         }
@@ -2308,6 +2322,7 @@ fn layout_rich_block(
                         font_size: 11.0 * s,
                         bold: false,
                         monospace: false,
+                        cells: Vec::new(),
                     },
                 );
             }
@@ -2338,11 +2353,30 @@ fn layout_rich_block(
                     font_size: 11.0 * s,
                     bold: false,
                     monospace: false,
+                    cells: Vec::new(),
                 },
             )
         }
         RichBlock::TableRow { cells } => {
-            let h = 28.0 * s;
+            let size = 11.5 * s;
+            let line_h = (size * 1.42).round().max(1.0);
+            let inner_w = (body_max_w as f32 / cells.len().max(1) as f32 - 16.0 * s).max(20.0);
+            let wrapped: Vec<Vec<(usize, usize)>> = cells
+                .iter()
+                .enumerate()
+                .map(|(idx, cell)| {
+                    let style = TextStyle {
+                        font_family: ui_font,
+                        size,
+                        bold: idx == 0,
+                        ..TextStyle::default()
+                    };
+                    wrap_multiline_segments(text, cell, inner_w, style)
+                })
+                .collect();
+            // As high as its highest cell.
+            let rows = wrapped.iter().map(Vec::len).max().unwrap_or(0).max(1);
+            let h = TABLE_ROW_H * s + (rows - 1) as f32 * line_h;
             let joined = cells.join("  ");
             let lines = if joined.is_empty() {
                 Vec::new()
@@ -2354,13 +2388,15 @@ fn layout_rich_block(
                 4.0 * s,
                 BlockTextLayout {
                     plain_text: joined,
+                    // Selected and found as a whole.
                     lines,
                     x_off: 8.0 * s,
                     y_text_off: 0.0,
                     line_h: h,
-                    font_size: 11.5 * s,
+                    font_size: size,
                     bold: false,
                     monospace: false,
+                    cells: wrapped,
                 },
             )
         }
@@ -2376,6 +2412,7 @@ fn layout_rich_block(
                 font_size: 12.0 * s,
                 bold: false,
                 monospace: false,
+                cells: Vec::new(),
             },
         ),
     }
@@ -2836,9 +2873,12 @@ fn draw_rich_block(
             None
         }
         RichBlock::TableRow { cells } => {
-            if ry < clip_top || ry + block_h > clip_bottom || cells.is_empty() {
+            let vis_y0 = ry.max(clip_top);
+            let vis_y1 = (ry + block_h).min(clip_bottom);
+            if vis_y1 <= vis_y0 || cells.is_empty() {
                 return None;
             }
+            let vis_h = vis_y1 - vis_y0;
             let bg = if !find_matches.is_empty() {
                 c_warn.with_alpha(65)
             } else if sel_range.is_some() {
@@ -2846,30 +2886,40 @@ fn draw_rich_block(
             } else {
                 c_surface.with_alpha(150)
             };
-            canvas.fill_rounded_rect(rx, ry, max_w, block_h, 5.0 * s, bg);
-            canvas.stroke_rounded_rect(rx, ry, max_w, block_h, 5.0 * s, 1.0, c_border_soft);
-            let cols = cells.len() as f32;
-            let col_w = max_w / cols;
-            for (idx, cell) in cells.iter().enumerate() {
+            canvas.fill_rounded_rect(rx, vis_y0, max_w, vis_h, 5.0 * s, bg);
+            canvas.stroke_rounded_rect(rx, vis_y0, max_w, vis_h, 5.0 * s, 1.0, c_border_soft);
+            let size = entry.font_size;
+            let line_h = (size * 1.42).round().max(1.0);
+            let text_y = ry + (TABLE_ROW_H * s - line_h) * 0.5;
+            let col_w = max_w / cells.len() as f32;
+            for (idx, (cell, lines)) in cells.iter().zip(&entry.cells).enumerate() {
                 let cx = rx + (idx as f32) * col_w;
                 if idx > 0 {
-                    canvas.fill_rect(cx, ry + 5.0 * s, 1.0, block_h - 10.0 * s, c_border_soft);
+                    let y0 = (ry + 5.0 * s).max(clip_top);
+                    let y1 = (ry + block_h - 5.0 * s).min(clip_bottom);
+                    canvas.fill_rect(cx, y0, 1.0, (y1 - y0).max(0.0), c_border_soft);
                 }
-                text.draw_ellipsized(
-                    canvas,
-                    cell,
-                    (cx + 8.0 * s) as i32,
-                    ry as i32,
-                    (col_w - 16.0 * s).max(20.0) as i32,
-                    block_h as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 11.5 * s,
-                        bold: idx == 0,
-                        color: if idx == 0 { c_text } else { c_text_sec },
-                        ..TextStyle::default()
-                    },
-                );
+                for (li, &(ls, le)) in lines.iter().enumerate() {
+                    let ly = text_y + li as f32 * line_h;
+                    if ly + line_h <= clip_top || ly >= clip_bottom {
+                        continue;
+                    }
+                    text.draw_line(
+                        canvas,
+                        &cell[ls..le],
+                        (cx + 8.0 * s) as i32,
+                        ly as i32,
+                        (col_w - 16.0 * s).max(20.0) as i32,
+                        line_h as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size,
+                            bold: idx == 0,
+                            color: if idx == 0 { c_text } else { c_text_sec },
+                            ..TextStyle::default()
+                        },
+                    );
+                }
             }
             None
         }

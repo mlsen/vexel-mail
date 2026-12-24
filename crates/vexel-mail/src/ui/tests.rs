@@ -1848,6 +1848,52 @@ impl Stage {
 
 /// Frame times for the heavy cases; run with
 /// `cargo test -p vexel-mail bench_ -- --ignored --nocapture`.
+const TABLE_CELLS: [&str; 4] = [
+    "1",
+    "Wartungsvertrag für die Heizungsanlage im Nebengebäude, zweites Halbjahr 2026",
+    "2 Stück",
+    "1.190,00 EUR",
+];
+
+fn mail_with_a_table() -> Fixture {
+    let mut fx = Fixture::mailbox();
+    let mut msg = fx.selected.clone().unwrap();
+    let cells: String = TABLE_CELLS
+        .iter()
+        .map(|c| format!("<td>{c}</td>"))
+        .collect();
+    msg.body_html = Some(format!(
+        "<p>Ihre Rechnung</p><table><tr><td>Pos.</td><td>Leistung</td><td>Menge</td>\
+         <td>Preis</td></tr><tr>{cells}</tr></table><p>Vielen Dank</p>"
+    ));
+    msg.invite = None;
+    fx.selected = Some(msg);
+    fx
+}
+
+#[test]
+fn a_long_table_cell_is_wrapped_and_its_row_grows() {
+    let mut stage = Stage::new(900, 600);
+    stage.render(&mail_with_a_table().input());
+    let cache = stage.renderer.reader_cache.as_ref().unwrap();
+    let rows: Vec<_> = cache
+        .blocks
+        .iter()
+        .filter(|b| !b.cells.is_empty())
+        .collect();
+    let [head, row] = rows[..] else {
+        panic!("{} table rows", rows.len());
+    };
+    assert!(head.cells.iter().all(|lines| lines.len() == 1));
+    assert!(row.cells[1].len() > 1);
+    assert!(row.height > head.height);
+    for (cell, lines) in TABLE_CELLS.iter().zip(&row.cells) {
+        // Long words may be broken; nothing is left out.
+        let shown: String = lines.iter().map(|&(a, b)| &cell[a..b]).collect();
+        assert_eq!(shown.replace(' ', ""), cell.replace(' ', ""));
+    }
+}
+
 #[test]
 #[ignore = "prints timings, asserts nothing"]
 fn bench_frames() {
@@ -2657,6 +2703,9 @@ fn shots_of_the_views() {
             write_png(&stage.canvas, &dir.join(format!("{name}-{w}x{h}.png")));
             stage.renderer.scroll_sidebar(20.0, 200.0, 1e6);
         }
+        let mut stage = Stage::new(w, h);
+        stage.render(&mail_with_a_table().input());
+        write_png(&stage.canvas, &dir.join(format!("Table-{w}x{h}.png")));
         // A reply chain, its quoted tail folded and shown.
         let mut reply = Fixture::mailbox();
         let mut msg = reply.selected.clone().unwrap();
