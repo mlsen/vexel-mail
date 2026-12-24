@@ -120,11 +120,8 @@ fn local_datetimes_parse() {
     assert_eq!(parse_local_datetime("morgen"), None);
 }
 
-#[test]
-fn reminder_texts() {
-    use vexel_mail_core::{CalendarEvent, EventResponseStatus};
-    let now = chrono::Utc::now();
-    let ev = CalendarEvent {
+fn event_soon(now: chrono::DateTime<chrono::Utc>) -> vexel_mail_core::CalendarEvent {
+    vexel_mail_core::CalendarEvent {
         id: "e".into(),
         account_id: "a".into(),
         remote_id: String::new(),
@@ -135,11 +132,57 @@ fn reminder_texts() {
         organizer_name: String::new(),
         organizer_email: String::new(),
         is_all_day: false,
-        response_status: EventResponseStatus::Accepted,
+        response_status: vexel_mail_core::EventResponseStatus::Accepted,
         body_preview: String::new(),
         meeting_url: None,
         reminder_minutes: None,
+    }
+}
+
+#[test]
+fn the_calendar_selects_what_comes_next_and_after_a_delete_the_neighbour() {
+    use super::kept_event_selection;
+    use std::collections::HashSet;
+    let now = chrono::Utc::now();
+    let event = |id: &str, account: &str, days: i64| vexel_mail_core::CalendarEvent {
+        id: id.into(),
+        account_id: account.into(),
+        start_at: now + chrono::Duration::days(days),
+        end_at: now + chrono::Duration::days(days) + chrono::Duration::hours(1),
+        ..event_soon(now)
     };
+    let all = [
+        event("old", "a", -40),
+        event("yesterday", "a", -1),
+        event("now", "a", 0),
+        event("tomorrow", "b", 1),
+    ];
+    let none = HashSet::new();
+    let pick = |selected: Option<&str>, events: &[_], hidden: &HashSet<String>| {
+        kept_event_selection(selected.map(String::from), &all, events, hidden, now).unwrap()
+    };
+    assert_eq!(pick(None, &all, &none), "now");
+    assert_eq!(pick(Some("old"), &all, &none), "old");
+    let without = |id: &str| {
+        all.iter()
+            .filter(|e| e.id != id)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pick(Some("yesterday"), &without("yesterday"), &none), "now");
+    assert_eq!(pick(Some("tomorrow"), &without("tomorrow"), &none), "now");
+    let hidden = HashSet::from(["b".to_string()]);
+    assert_eq!(pick(Some("tomorrow"), &all, &hidden), "now");
+    // Only past ones: the latest.
+    assert_eq!(pick(None, &all[..2], &none), "yesterday");
+    assert!(kept_event_selection(Some("x".into()), &all, &[], &none, now).is_none());
+}
+
+#[test]
+fn reminder_texts() {
+    use vexel_mail_core::CalendarEvent;
+    let now = chrono::Utc::now();
+    let ev = event_soon(now);
     vexel_mail_core::i18n::set_locale("de");
     let (summary, body) = reminder_text(&ev, now);
     assert_eq!(summary, "In 15 Minuten: Review");

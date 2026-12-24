@@ -552,7 +552,7 @@ impl MailApp {
         }
 
         let search_q = self.search_input.text();
-        self.events = self
+        let events = self
             .store
             .list_events(if self.mode == AppMode::Calendar {
                 search_q
@@ -563,8 +563,11 @@ impl MailApp {
         self.selected_event_id = kept_event_selection(
             self.selected_event_id.take(),
             &self.events,
+            &events,
             &self.hidden_calendar_accounts,
+            Utc::now(),
         );
+        self.events = events;
         self.reminders_stale = true;
 
         self.contacts = self
@@ -1043,12 +1046,14 @@ impl MailApp {
         }
     }
 
-    /// Keeps the selected event, or picks the first visible one when it is gone or hidden.
+    /// Keeps the selected event, or picks another visible one when it is gone or hidden.
     pub(crate) fn keep_event_selection_visible(&mut self) {
         self.selected_event_id = kept_event_selection(
             self.selected_event_id.take(),
             &self.events,
+            &self.events,
             &self.hidden_calendar_accounts,
+            Utc::now(),
         );
     }
 
@@ -1615,17 +1620,32 @@ pub(crate) fn visible_events<'a>(
     events.iter().filter(|e| !hidden.contains(&e.account_id))
 }
 
-/// `selected` while it is a visible event, else the first visible one.
+/// `selected` while it is a visible event. When it is gone, its neighbour in `before` (the
+/// events as they were listed until now); without a selection, what is on now or comes next.
 fn kept_event_selection(
     selected: Option<String>,
+    before: &[CalendarEvent],
     events: &[CalendarEvent],
     hidden: &HashSet<String>,
+    now: chrono::DateTime<Utc>,
 ) -> Option<String> {
-    let mut visible = visible_events(events, hidden);
-    match selected {
-        Some(id) if visible_events(events, hidden).any(|e| e.id == id) => Some(id),
-        _ => visible.next().map(|e| e.id.clone()),
-    }
+    let visible: HashSet<&str> = visible_events(events, hidden)
+        .map(|e| e.id.as_str())
+        .collect();
+    let old_place = match selected {
+        Some(id) if visible.contains(id.as_str()) => return Some(id),
+        Some(id) => before.iter().position(|e| e.id == id),
+        None => None,
+    };
+    let neighbour = old_place.and_then(|at| {
+        let after = before[at..].iter();
+        let mut near = after.chain(before[..at].iter().rev());
+        near.find(|e| visible.contains(e.id.as_str()))
+    });
+    neighbour
+        .or_else(|| visible_events(events, hidden).find(|e| e.end_at > now))
+        .or_else(|| visible_events(events, hidden).last())
+        .map(|e| e.id.clone())
 }
 
 /// See [`MailApp::is_remote_images_allowed`].

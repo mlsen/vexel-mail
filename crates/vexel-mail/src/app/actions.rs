@@ -2672,6 +2672,14 @@ impl MailApp {
                     self.cal_month = today.month();
                     self.cal_scroll_target = Some(today);
                     self.cal_picked_day = None;
+                    // The list opens at today: so do the details, unless something still to
+                    // come was selected before.
+                    let now = Utc::now();
+                    let over =
+                        |id: &String| self.events.iter().any(|e| e.id == *id && e.end_at <= now);
+                    if self.selected_event_id.as_ref().is_some_and(over) {
+                        self.selected_event_id = None;
+                    }
                 }
                 self.swap_search_for_mode(m);
                 self.mode = m;
