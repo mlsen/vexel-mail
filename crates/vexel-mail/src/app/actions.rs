@@ -238,10 +238,17 @@ impl MailApp {
         let keep = self.compose.has_unsaved(&draft) && !draft.account_id.is_empty();
         if keep {
             match self.store.record_local_draft(&draft) {
-                Ok(saved) => self.worker.send(WorkerCmd::SaveDraft {
-                    draft,
-                    local_id: saved.id,
-                }),
+                Ok(saved) => {
+                    // The continued draft has a new id: it stays the selected one, so that the
+                    // next key does not go to its neighbour.
+                    if draft.draft_id.is_some() && draft.draft_id == self.selected_id {
+                        self.selected_id = Some(saved.id.clone());
+                    }
+                    self.worker.send(WorkerCmd::SaveDraft {
+                        draft,
+                        local_id: saved.id,
+                    });
+                }
                 Err(err) => {
                     self.set_status(tf(
                         "mail.worker.draft.save_failed",
