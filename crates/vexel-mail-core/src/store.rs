@@ -1084,7 +1084,7 @@ impl MailStore {
         })
     }
 
-    /// Deletes the copies of attachments (`outbox_dir/outbox-…/`) of mails that are no longer in
+    /// Deletes the copies of attachments (`outbox_dir/<outbox id>/`) of mails that are no longer in
     /// the outbox: taken back for editing, or sent while the program was being ended. What a
     /// draft or a stored mail still uses stays; `in_use` and `min_age` are those of
     /// [`Self::remove_unused_attachments`].
@@ -1099,7 +1099,11 @@ impl MailStore {
         used.extend(self.attachment_paths()?);
         used.extend_from_slice(in_use);
         remove_old_dirs(outbox_dir, min_age, |name| {
-            name.starts_with("outbox-") && !used.iter().any(|text| text.contains(name))
+            // Waiting for a connection, for its send time or for the end of the undo window.
+            let ours = ["outbox-", "sched-", "undo-"]
+                .iter()
+                .any(|kind| name.starts_with(kind));
+            ours && !used.iter().any(|text| text.contains(name))
         })
     }
 
@@ -4124,6 +4128,7 @@ pub(crate) mod tests {
             }
         };
         draft_with("outbox-gone");
+        draft_with("sched-gone");
         store
             .outbox_add("outbox-waiting", &draft_with("outbox-waiting"), "")
             .unwrap();
@@ -4141,7 +4146,7 @@ pub(crate) mod tests {
                 .unwrap()
         };
         assert_eq!(sweep(3600), 0, "just written");
-        assert_eq!(sweep(0), 1);
+        assert_eq!(sweep(0), 2);
         assert!(!base.join("outbox-gone").exists());
         assert_eq!(fs::read_dir(&base).unwrap().count(), 4);
         let _ = fs::remove_dir_all(base);
