@@ -312,6 +312,10 @@ impl MailStore {
             "ALTER TABLE messages ADD COLUMN attachment_failures INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // All fields of a draft (see `drafts`).
+        let _ = self
+            .conn
+            .execute("ALTER TABLE messages ADD COLUMN draft_json TEXT", []);
         let _ = self
             .conn
             .execute("ALTER TABLE events ADD COLUMN reminder_minutes INTEGER", []);
@@ -376,6 +380,7 @@ impl MailStore {
         );
         // Which conversation each mail belongs to (see `threads`).
         self.conn.execute_batch(crate::threads::SCHEMA)?;
+        self.conn.execute_batch(crate::drafts::SCHEMA)?;
         // CalDAV/CardDAV sync state: the change tag of every collection and the ETag of
         // every object in it, so a sync only downloads what changed. The events and
         // contacts of one object are found by its href (`remote_id` is `<href>#<key>`).
@@ -935,6 +940,9 @@ impl MailStore {
         drafts.extend(texts(
             "SELECT body_text FROM messages WHERE remote_uid LIKE 'LOCAL-%'",
         )?);
+        drafts.extend(texts(
+            "SELECT draft_json FROM messages WHERE draft_json IS NOT NULL",
+        )?);
         drafts.extend_from_slice(in_use);
 
         let prefix = account_id.map(|id| sanitize_filename(&format!("{id}:")));
@@ -974,6 +982,14 @@ impl MailStore {
 
     pub fn delete_message(&self, message_id: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM draft_notes WHERE (account_id, key) IN (
+                SELECT account_id, remote_uid FROM messages WHERE id = ?1
+                UNION ALL
+                SELECT m.account_id, h.rfc_message_id FROM messages m
+                JOIN message_thread_headers h ON h.message_id = m.id WHERE m.id = ?1)",
+            params![message_id],
+        )?;
         tx.execute(
             "DELETE FROM messages_fts WHERE rowid = (SELECT fts_rowid FROM messages WHERE id = ?1)",
             params![message_id],
@@ -2545,9 +2561,13 @@ impl MailStore {
             raw_headers: None,
         };
         self.upsert_message(&msg)?;
+        if role == FolderRole::Drafts {
+            self.set_draft_fields(&msg.id, draft)?;
+        }
         // Our reply belongs to the mail it answers, whatever its subject became.
-        if let Some(orig) = draft.in_reply_to.as_deref() {
-            crate::threads::join(&self.conn, &msg.id, orig)?;
+        if let Some(orig) = draft.in_reply_to.clone() {
+            let orig = self.local_reply_ref(&msg.account_id, orig)?;
+            crate::threads::join(&self.conn, &msg.id, &orig)?;
         }
         Ok(msg)
     }

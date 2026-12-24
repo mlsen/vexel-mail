@@ -803,20 +803,31 @@ fn run_worker_loop(
                     // quoting it) must not be put on the server in plain text.
                     _ if draft.encrypt => None,
                     (Some(acc), Some(folder)) => match acc.protocol {
-                        ProtocolKind::Imap => Some(
-                            ImapBackend::from_config(acc, &secrets)
-                                .and_then(|b| b.save_draft(&draft, &folder.remote_name)),
-                        ),
-                        ProtocolKind::Exchange365 => Some(
-                            GraphBackend::from_config(acc, &secrets)
-                                .and_then(|b| b.save_draft(&draft)),
-                        ),
+                        ProtocolKind::Imap => {
+                            Some(ImapBackend::from_config(acc, &secrets).and_then(|b| {
+                                let thread = replied_thread(&store, &acc.id, Some(&b), &draft);
+                                b.save_draft(
+                                    &draft,
+                                    &folder.remote_name,
+                                    thread.as_ref().map(|(m, r)| (m.as_str(), r.as_str())),
+                                )
+                            }))
+                        }
+                        ProtocolKind::Exchange365 => {
+                            Some(GraphBackend::from_config(acc, &secrets).and_then(|b| {
+                                let reply_to = replied_remote_id(&store, &acc.id, &draft);
+                                b.save_draft(&draft, reply_to.as_deref())
+                            }))
+                        }
                         ProtocolKind::ExchangeOnPrem => None,
                     },
                     _ => None,
                 };
                 let saved = match remote {
-                    Some(Ok(())) => {
+                    Some(Ok(key)) => {
+                        if let Err(err) = store.note_server_draft(&draft.account_id, &key, &draft) {
+                            warn!(error = %err, "could not note the saved draft");
+                        }
                         if let (Some(acc), Some(folder)) = (&acc, drafts_folder) {
                             let _ = self_cmd_tx.send(WorkerCmd::SyncFolder {
                                 account_id: acc.id.clone(),
@@ -2116,24 +2127,7 @@ fn send_draft_now(
             )));
             let sent_remote = sent_folder.as_ref().map(|f| f.remote_name.clone());
             let backend = ImapBackend::from_config(&acc, secrets);
-            let thread = draft.in_reply_to.as_deref().and_then(|id| {
-                store.thread_headers(id).ok().flatten().or_else(|| {
-                    // Cached before thread headers were stored: fetch them once.
-                    let b = backend.as_ref().ok()?;
-                    let orig = store.get_message(id).ok().flatten()?;
-                    if orig.account_id != acc.id || is_local_only_uid(&orig.remote_uid) {
-                        return None;
-                    }
-                    let folder = store.folder_by_id(&orig.folder_id).ok().flatten()?;
-                    let ids = b
-                        .fetch_thread_headers(&folder.remote_name, &orig.remote_uid)
-                        .map_err(|err| warn!(%err, "thread header backfill failed"))
-                        .ok()
-                        .flatten()?;
-                    let _ = store.set_thread_headers(id, &ids.0, &ids.1);
-                    Some(ids)
-                })
-            });
+            let thread = replied_thread(store, &acc.id, backend.as_ref().ok(), draft);
             (
                 backend.and_then(|b| {
                     b.send_smtp(
@@ -2150,12 +2144,7 @@ fn send_draft_now(
                 "mail.worker.send.m365",
                 &[("email", &acc.email)],
             )));
-            let reply_to = draft
-                .in_reply_to
-                .as_deref()
-                .and_then(|id| store.get_message(id).ok().flatten())
-                .filter(|m| m.account_id == acc.id && !is_local_only_uid(&m.remote_uid))
-                .map(|m| m.remote_uid);
+            let reply_to = replied_remote_id(store, &acc.id, draft);
             (
                 // Graph stores the copy itself (saveToSentItems / reply send).
                 GraphBackend::from_config(&acc, secrets)
@@ -2194,6 +2183,38 @@ fn send_draft_now(
         }
         Err(err) => Err(describe_error(&err.to_string())),
     }
+}
+
+/// `(Message-ID, References)` of the mail an IMAP draft answers.
+fn replied_thread(
+    store: &MailStore,
+    account_id: &str,
+    backend: Option<&ImapBackend>,
+    draft: &OutgoingDraft,
+) -> Option<(String, String)> {
+    let id = draft.in_reply_to.as_deref()?;
+    store.thread_headers(id).ok().flatten().or_else(|| {
+        // Cached before thread headers were stored: fetch them once.
+        let orig = store.get_message(id).ok().flatten()?;
+        if orig.account_id != account_id || is_local_only_uid(&orig.remote_uid) {
+            return None;
+        }
+        let folder = store.folder_by_id(&orig.folder_id).ok().flatten()?;
+        let ids = backend?
+            .fetch_thread_headers(&folder.remote_name, &orig.remote_uid)
+            .map_err(|err| warn!(%err, "thread header backfill failed"))
+            .ok()
+            .flatten()?;
+        let _ = store.set_thread_headers(id, &ids.0, &ids.1);
+        Some(ids)
+    })
+}
+
+/// The server's id of the mail a draft answers (Microsoft 365).
+fn replied_remote_id(store: &MailStore, account_id: &str, draft: &OutgoingDraft) -> Option<String> {
+    let orig = store.get_message(draft.in_reply_to.as_deref()?).ok()??;
+    (orig.account_id == account_id && !is_local_only_uid(&orig.remote_uid))
+        .then_some(orig.remote_uid)
 }
 
 /// An invitation response as the status messages name it.

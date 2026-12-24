@@ -28,7 +28,7 @@ use crate::store::MailStore;
 use crate::threads::ThreadLinks;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
-const MESSAGE_SELECT: &str = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,replyTo,receivedDateTime,isRead,flag,hasAttachments,internetMessageId,conversationId";
+const MESSAGE_SELECT: &str = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,bccRecipients,replyTo,receivedDateTime,isRead,flag,hasAttachments,internetMessageId,conversationId";
 
 #[derive(Debug, Clone)]
 pub struct GraphProfile {
@@ -168,6 +168,9 @@ struct GraphMessage {
     to_recipients: Vec<GraphRecipient>,
     #[serde(rename = "ccRecipients", default)]
     cc_recipients: Vec<GraphRecipient>,
+    /// Only given for our own mails; `None` if it was not asked for (an old delta link).
+    #[serde(rename = "bccRecipients", default)]
+    bcc_recipients: Option<Vec<GraphRecipient>>,
     #[serde(rename = "replyTo", default)]
     reply_to: Vec<GraphRecipient>,
     #[serde(rename = "receivedDateTime", default)]
@@ -217,6 +220,8 @@ impl GraphMessage {
             && self.from.is_none()
             && self.to_recipients.is_empty()
             && self.cc_recipients.is_empty()
+            && self.bcc_recipients.is_none()
+            && self.reply_to.is_empty()
             && self.received_date_time.is_none()
             && self.has_attachments.is_none()
     }
@@ -975,8 +980,14 @@ impl GraphBackend {
         store: &MailStore,
         attachments_dir: &Path,
         folder: &Folder,
-        gm: GraphMessage,
+        mut gm: GraphMessage,
     ) -> Result<()> {
+        let is_draft = folder.role == FolderRole::Drafts;
+        if is_draft && gm.bcc_recipients.is_none() {
+            if let Ok(full) = self.fetch_message(&gm.id) {
+                gm = full;
+            }
+        }
         let msg_id = graph_message_id(&self.cfg.id, &gm.id);
         let received_at = gm.received().unwrap_or_else(Utc::now);
         let links = graph_thread_links(
@@ -997,18 +1008,27 @@ impl GraphBackend {
             })
             .unwrap_or_else(|| (t("mail.core.unknown_sender"), "unknown@invalid".into()));
 
-        let reply_to: Vec<String> = gm
-            .reply_to
-            .into_iter()
-            .filter_map(|r| r.email_address.and_then(|a| a.address))
-            .collect();
+        let addresses = |list: Vec<GraphRecipient>| -> Vec<String> {
+            list.into_iter()
+                .filter_map(|r| r.email_address.and_then(|a| a.address))
+                .collect()
+        };
+        let reply_to = addresses(gm.reply_to);
+        let to = addresses(gm.to_recipients);
+        let cc = addresses(gm.cc_recipients);
         // To + Cc: "Allen antworten" needs both.
-        let recipients: Vec<String> = gm
-            .to_recipients
-            .into_iter()
-            .chain(gm.cc_recipients)
-            .filter_map(|r| r.email_address.and_then(|a| a.address))
-            .collect();
+        let recipients: Vec<String> = to.iter().chain(&cc).cloned().collect();
+        // Without the Bcc list the draft is not known in full.
+        let draft_fields = gm
+            .bcc_recipients
+            .filter(|_| is_draft)
+            .map(|bcc| OutgoingDraft {
+                to,
+                cc,
+                bcc: addresses(bcc),
+                reply_to: reply_to.first().cloned(),
+                ..Default::default()
+            });
 
         let subject = gm
             .subject
@@ -1094,6 +1114,9 @@ impl GraphBackend {
             raw_headers: None,
         };
         store.upsert_message_linked(&msg, links.as_ref())?;
+        if let Some(fields) = &draft_fields {
+            store.set_draft_fields(&msg.id, fields)?;
+        }
         if attachments_failed {
             store.attachments_failed(&msg.id)?;
         }
@@ -1240,12 +1263,13 @@ impl GraphBackend {
         if draft.to.is_empty() {
             return Err(CoreError::Backend(t("mail.core.no_recipient")));
         }
+        let replied = self.replied_mail(draft, reply_to_remote);
         if draft.sign || draft.encrypt {
             // Graph can't sign/encrypt; it sends a ready-made MIME message as is.
-            return self.send_mime(draft, reply_to_remote.filter(|id| !id.is_empty()));
+            return self.send_mime(draft, replied.as_deref());
         }
         let (mut msg_obj, attachments) = draft_payload(draft, false)?;
-        if let Some(remote_id) = reply_to_remote.filter(|id| !id.is_empty()) {
+        if let Some(remote_id) = &replied {
             match self.send_as_reply(remote_id, &msg_obj, &attachments) {
                 Ok(()) => {
                     info!(account = %self.cfg.id, to = ?draft.to, "Exchange 365 reply sent");
@@ -1323,10 +1347,62 @@ impl GraphBackend {
     }
 
     /// Creates `draft` in the mailbox's Drafts folder (`POST /me/messages`), attachments
-    /// included, so it can be continued here or in Outlook.
-    pub fn save_draft(&self, draft: &OutgoingDraft) -> Result<()> {
+    /// included, so it can be continued here or in Outlook. An answer (`reply_to_remote`: the
+    /// Graph id of the mail being answered) is created as one. Returns the draft's id, for
+    /// [`MailStore::note_server_draft`].
+    pub fn save_draft(
+        &self,
+        draft: &OutgoingDraft,
+        reply_to_remote: Option<&str>,
+    ) -> Result<String> {
         let (msg_obj, attachments) = draft_payload(draft, true)?;
-        self.create_draft(&msg_obj, &attachments).map(|_| ())
+        if let Some(remote_id) = self.replied_mail(draft, reply_to_remote) {
+            match self.create_reply(&remote_id, &msg_obj) {
+                Ok(id) => return self.attach_all(&id, &attachments).map(|()| id),
+                Err(err) => warn!(%err, "createReply failed, saving as a new mail"),
+            }
+        }
+        self.create_draft(&msg_obj, &attachments)
+    }
+
+    /// Creates the draft of an answer to `remote_id` and returns its id; Exchange connects
+    /// the two.
+    fn create_reply(&self, remote_id: &str, msg_obj: &serde_json::Value) -> Result<String> {
+        let base = self.base.as_str();
+        let created: CreatedMessage = graph_post_json_returning(
+            &format!("{base}/me/messages/{remote_id}/createReply"),
+            &self.access_token,
+            &json!({ "message": msg_obj }),
+        )?;
+        Ok(created.id)
+    }
+
+    /// The Graph id of the mail `draft` answers: `known`, or looked up when the draft only
+    /// has its Message-ID.
+    fn replied_mail(&self, draft: &OutgoingDraft, known: Option<&str>) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Found {
+            #[serde(default)]
+            value: Vec<CreatedMessage>,
+        }
+        if let Some(id) = known.filter(|id| !id.is_empty()) {
+            return Some(id.to_string());
+        }
+        let message_id = draft
+            .in_reply_to
+            .as_deref()
+            .filter(|id| id.starts_with('<'))?;
+        let base = self.base.as_str();
+        let filter = format!("internetMessageId eq '{}'", message_id.replace('\'', "''"));
+        let filter: String = url::form_urlencoded::byte_serialize(filter.as_bytes()).collect();
+        let filter = filter.replace('+', "%20");
+        let found: Found = graph_get_json(
+            &format!("{base}/me/messages?$select=id&$filter={filter}"),
+            &self.access_token,
+        )
+        .map_err(|err| warn!(%err, "mail being answered not found"))
+        .ok()?;
+        found.value.into_iter().next().map(|m| m.id)
     }
 
     /// Creates a mail in Drafts with its attachments and returns its id. Nothing half-built
@@ -1415,15 +1491,11 @@ impl GraphBackend {
         msg_obj: &serde_json::Value,
         attachments: &[GraphUpload],
     ) -> std::result::Result<(), ReplyError> {
-        let base = self.base.as_str();
-        let created: CreatedMessage = graph_post_json_returning(
-            &format!("{base}/me/messages/{remote_id}/createReply"),
-            &self.access_token,
-            &json!({ "message": msg_obj }),
-        )
-        .map_err(ReplyError::NoDraft)?;
-        self.attach_all(&created.id, attachments)
-            .and_then(|()| self.send_created(&created.id))
+        let id = self
+            .create_reply(remote_id, msg_obj)
+            .map_err(ReplyError::NoDraft)?;
+        self.attach_all(&id, attachments)
+            .and_then(|()| self.send_created(&id))
             .map_err(ReplyError::Failed)
     }
 
@@ -3174,6 +3246,77 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_on_the_server_comes_back_with_its_recipients_and_reply() {
+        use crate::http::tests::answer;
+        let dir = std::env::temp_dir();
+        let (store, mut folder) = graph_inbox();
+        folder.role = FolderRole::Drafts;
+        store.upsert_folder(&folder).unwrap();
+        let addr = |a: &str| format!(r#"[{{"emailAddress":{{"address":"{a}"}}}}]"#);
+        let old =
+            mail_json("D1", 12).replacen('{', &format!(r#"{{"replyTo":{},"#, addr("team@x.de")), 1);
+        let full = old.replacen(
+            '{',
+            &format!(r#"{{"bccRecipients":{},"#, addr("bcc@x.de")),
+            1,
+        );
+        let (base, server) = crate::http::tests::serve(vec![
+            // The mail being answered is not cached: found by its Message-ID.
+            json_answer(r#"{"value":[{"id":"O1"}]}"#),
+            json_answer(r#"{"id":"D1"}"#),
+            // A delta link from before Bcc was asked for.
+            json_answer(&full),
+            // The original is gone: saved all the same.
+            json_answer(r#"{"value":[]}"#),
+            json_answer(r#"{"id":"D2"}"#),
+            answer("500 Internal Server Error", "", ""),
+        ]);
+        let backend = backend_at(base);
+        let draft = OutgoingDraft {
+            account_id: "m".into(),
+            to: vec!["me@example.org".into()],
+            bcc: vec!["bcc@x.de".into()],
+            in_reply_to: Some("<o'1@x.de>".into()),
+            sign: true,
+            ..Default::default()
+        };
+        let key = backend.save_draft(&draft, None).unwrap();
+        assert_eq!(key, "D1");
+        store.note_server_draft("m", &key, &draft).unwrap();
+        let gm: GraphMessage = serde_json::from_str(&old).unwrap();
+        backend
+            .store_graph_message(&store, &dir, &folder, gm)
+            .unwrap();
+        let id = graph_message_id("m", "D1");
+        let back = store.saved_draft(&id).unwrap().unwrap();
+        assert_eq!(back.to, ["me@example.org"]);
+        assert_eq!(back.bcc, ["bcc@x.de"]);
+        assert_eq!(back.reply_to.as_deref(), Some("team@x.de"));
+        assert_eq!(back.in_reply_to.as_deref(), Some("<o'1@x.de>"));
+        assert!(back.sign);
+        assert_eq!(backend.save_draft(&draft, None).unwrap(), "D2");
+        // Without an answer about Bcc the draft is stored, and our note fills in.
+        let gm: GraphMessage = serde_json::from_str(&old.replace("\"D1\"", "\"D3\"")).unwrap();
+        store.note_server_draft("m", "D3", &draft).unwrap();
+        backend
+            .store_graph_message(&store, &dir, &folder, gm)
+            .unwrap();
+        let back = store
+            .saved_draft(&graph_message_id("m", "D3"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(back.bcc, ["bcc@x.de"]);
+        let seen = server.join().unwrap();
+        let lines = request_lines(&seen);
+        assert_eq!(
+            lines[0],
+            "GET /me/messages?$select=id&$filter=internetMessageId%20eq%20%27%3Co%27%271%40x.de%3E%27"
+        );
+        assert_eq!(lines[1], "POST /me/messages/O1/createReply");
+        assert_eq!(lines[4], "POST /me/messages");
+    }
+
+    #[test]
     fn a_large_attachment_goes_up_in_pieces() {
         use crate::http::tests::answer;
         let size = GRAPH_UPLOAD_PIECE + 1000;
@@ -3231,7 +3374,7 @@ mod tests {
             answer("403 Forbidden", "", r#"{"error":{"message":"no"}}"#),
             answer("204 No Content", "", ""),
         ]);
-        assert!(backend_at(base).save_draft(&draft).is_err());
+        assert!(backend_at(base).save_draft(&draft, None).is_err());
         assert_eq!(
             request_lines(&server.join().unwrap())[2],
             "DELETE /me/messages/D1"

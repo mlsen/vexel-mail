@@ -450,8 +450,12 @@ impl MailStore {
         Ok(())
     }
 
-    /// `(Message-ID, References)` of a stored mail, if known.
+    /// `(Message-ID, References)` of a stored mail, if known. A mail that is not stored can be
+    /// named by its Message-ID in angle brackets (see [`Self::saved_draft`]).
     pub fn thread_headers(&self, message_id: &str) -> Result<Option<(String, String)>> {
+        if let Some(rfc_id) = crate::drafts::rfc_id(message_id) {
+            return Ok(Some((rfc_id.to_string(), String::new())));
+        }
         Ok(self
             .conn
             .query_row(

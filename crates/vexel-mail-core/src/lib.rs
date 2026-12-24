@@ -3,6 +3,7 @@ pub mod config;
 pub mod crypto;
 pub mod dav;
 pub mod discover;
+mod drafts;
 pub mod error;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;

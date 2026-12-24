@@ -1198,16 +1198,25 @@ impl ImapBackend {
     }
 
     /// Stores `draft` in the server's Drafts folder (`IMAP APPEND` with `\\Draft`), so it can
-    /// be continued here or in any other client.
-    pub fn save_draft(&self, draft: &OutgoingDraft, drafts_remote: &str) -> Result<()> {
-        let email = self.build_message(draft, None, true)?;
+    /// be continued here or in any other client. `thread` as in [`Self::send_smtp`]. Returns
+    /// the draft's Message-ID, for [`MailStore::note_server_draft`].
+    pub fn save_draft(
+        &self,
+        draft: &OutgoingDraft,
+        drafts_remote: &str,
+        thread: Option<(&str, &str)>,
+    ) -> Result<String> {
+        let email = self.build_message(draft, thread, true)?;
         let raw = email.formatted();
         let mut sess = self.connect()?;
         let res = sess
             .append_with_flags(drafts_remote, &raw, &[Flag::Seen, Flag::Draft])
             .map_err(|e| CoreError::Backend(format!("IMAP APPEND {drafts_remote}: {e}")));
         let _ = sess.logout();
-        res
+        res?;
+        Ok(crate::mime::parse_thread_headers(&raw)
+            .map(|(message_id, _)| message_id)
+            .unwrap_or_default())
     }
 
     /// Permanently removes one mail (`\\Deleted` + `UID EXPUNGE` where supported).

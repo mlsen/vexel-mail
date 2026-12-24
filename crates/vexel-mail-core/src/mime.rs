@@ -314,6 +314,44 @@ pub fn parse_thread_headers(raw_headers: &[u8]) -> Option<(String, String)> {
     mid.map(|mid| (mid, refs.join(" ")))
 }
 
+/// Who a draft is for and what it answers, from its raw header block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DraftHeaders {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub reply_to: Option<String>,
+    /// Message-ID of the mail being answered, without angle brackets.
+    pub in_reply_to: Option<String>,
+}
+
+impl DraftHeaders {
+    pub(crate) fn parse(raw_headers: &str) -> DraftHeaders {
+        let raw = format!("{}\r\n\r\n", raw_headers.trim_end().replace('\n', "\r\n"));
+        let Some(parsed) = mail_parser::MessageParser::default().parse_headers(raw.as_bytes())
+        else {
+            return DraftHeaders::default();
+        };
+        let list = |addrs: Option<mail_parser::AddressList<'_>>| -> Vec<String> {
+            addrs
+                .into_iter()
+                .flat_map(|a| a.mailboxes())
+                .filter_map(|m| m.address().map(String::from))
+                .collect()
+        };
+        DraftHeaders {
+            to: list(parsed.to()),
+            cc: list(parsed.cc()),
+            bcc: list(parsed.bcc()),
+            reply_to: list(parsed.reply_to()).into_iter().next(),
+            in_reply_to: parsed
+                .in_reply_to()
+                .and_then(|ids| ids.iter().next().map(|id| id.trim().to_string()))
+                .filter(|id| !id.is_empty() && !id.contains(['\r', '\n', '<', '>', ' '])),
+        }
+    }
+}
+
 pub fn sanitize_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
     let cleaned: String = base
