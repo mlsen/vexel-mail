@@ -649,7 +649,8 @@ fn run_worker_loop(
                 let mut total_fetched = 0usize;
                 let mut total_updated = 0usize;
                 let mut new_mail = 0usize;
-                let mut had_err = false;
+                let mut run = SyncRun::default();
+                let mut unreachable: HashSet<&str> = HashSet::new();
                 for acc in &syncable {
                     let flags = send_unsent_flags(&store, &secrets, acc);
                     let res = flags.and_then(|()| match acc.protocol {
@@ -661,44 +662,42 @@ fn run_worker_loop(
                     });
                     match res {
                         Ok(s) => {
+                            run.reached = true;
                             total_fetched += s.fetched;
                             total_updated += s.updated;
                             new_mail += moved_in.settle_account(&acc.id, s.new_mail);
                         }
                         Err(err) => {
-                            had_err = true;
                             warn!(account = %acc.id, error = %err, "account sync failed");
-                            emit(WorkerEvent::Error(format!("{}: {err}", acc.email)));
+                            unreachable.insert(&acc.id);
+                            run.errors.push(format!("{}: {err}", acc.email));
                         }
                     }
                 }
                 let _ = store.harvest_contacts_from_messages();
                 apply_local_mail_rules(&store, self_cmd_tx);
-                // Best-effort Graph Calendar & Contacts sync (non-fatal if Entra scopes not yet granted)
                 for acc in &syncable {
-                    if acc.protocol == ProtocolKind::Exchange365 {
-                        if let Ok(gb) = GraphBackend::from_config(acc, &secrets) {
-                            let _ = gb.sync_calendar(&store);
-                            let _ = gb.sync_contacts(&store);
-                        }
-                    } else {
-                        let _ = sync_dav(&store, &secrets, acc);
+                    // Missing permissions for calendar and contacts are only pointed out when
+                    // the user syncs those.
+                    let dav = sync_calendar_and_contacts(&store, &secrets, acc);
+                    // An unreachable account needs no second error.
+                    if !unreachable.contains(acc.id.as_str()) {
+                        let named = |err| format!("{}: {err}", acc.email);
+                        run.errors.extend(dav.errors.into_iter().map(named));
                     }
                 }
-                if !had_err || total_fetched > 0 || total_updated > 0 {
-                    emit(WorkerEvent::SyncFinished {
-                        summary: tnf(
-                            "mail.worker.sync.done",
-                            total_fetched,
-                            &[("updated", &total_updated.to_string())],
-                        ),
-                        new_mail,
-                    });
+                let updated = total_updated.to_string();
+                let text = if run.errors.is_empty() {
+                    "mail.worker.sync.done"
                 } else {
-                    // The error stays in the status line, but the accounts that did sync
-                    // (and the calendars and contacts) may still have changed the cache.
-                    emit(WorkerEvent::StoreChanged);
-                }
+                    "mail.worker.sync.done_partly"
+                };
+                run.finish(
+                    &emit,
+                    tnf(text, total_fetched, &[("updated", &updated)]),
+                    total_fetched + total_updated > 0,
+                    new_mail,
+                );
             }
 
             WorkerCmd::SyncAccount(acc_id) => {
@@ -791,7 +790,7 @@ fn run_worker_loop(
             WorkerCmd::LoadOlder { folder_ids } => {
                 emit(WorkerEvent::SyncStarted(t("mail.worker.sync.older")));
                 let mut total = 0usize;
-                let mut failed = false;
+                let mut run = SyncRun::default();
                 for folder_id in &folder_ids {
                     let Ok(Some(folder)) = store.folder_by_id(folder_id) else {
                         continue;
@@ -813,24 +812,22 @@ fn run_worker_loop(
                         ProtocolKind::ExchangeOnPrem => continue,
                     };
                     match res {
-                        Ok(s) => total += s.fetched,
+                        Ok(s) => {
+                            run.reached = true;
+                            total += s.fetched;
+                        }
                         Err(err) => {
-                            failed = true;
-                            emit(WorkerEvent::Error(format!(
-                                "{}: {err}",
-                                folder.display_name()
-                            )));
+                            warn!(folder = %folder.id, error = %err, "loading older mail failed");
+                            run.errors.push(format!("{}: {err}", folder.display_name()));
                         }
                     }
                 }
-                if total == 0 && !failed {
+                if total == 0 && run.errors.is_empty() {
                     emit(WorkerEvent::OlderExhausted(folder_ids));
                 }
                 // `new_mail: 0`: old mail must not trigger a notification.
-                emit(WorkerEvent::SyncFinished {
-                    summary: tn("mail.worker.sync.older_done", total),
-                    new_mail: 0,
-                });
+                let summary = tn("mail.worker.sync.older_done", total);
+                run.finish(&emit, summary, total > 0, 0);
             }
 
             WorkerCmd::SearchServer { query } => {
@@ -839,6 +836,7 @@ fn run_worker_loop(
                     &[("query", &query)],
                 )));
                 let mut total = 0usize;
+                let mut run = SyncRun::default();
                 for acc in accounts.clone() {
                     let res = match acc.protocol {
                         ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
@@ -848,17 +846,21 @@ fn run_worker_loop(
                         ProtocolKind::ExchangeOnPrem => continue,
                     };
                     match res {
-                        Ok(s) => total += s.fetched,
-                        Err(err) => emit(WorkerEvent::Error(tf(
-                            "mail.worker.search.failed",
-                            &[("email", &acc.email), ("err", &err.to_string())],
-                        ))),
+                        Ok(s) => {
+                            run.reached = true;
+                            total += s.fetched;
+                        }
+                        Err(err) => {
+                            warn!(account = %acc.id, error = %err, "search on the server failed");
+                            run.errors.push(tf(
+                                "mail.worker.search.failed",
+                                &[("email", &acc.email), ("err", &err.to_string())],
+                            ));
+                        }
                     }
                 }
-                emit(WorkerEvent::SyncFinished {
-                    summary: tnf("mail.worker.search.done", total, &[("query", &query)]),
-                    new_mail: 0,
-                });
+                let summary = tnf("mail.worker.search.done", total, &[("query", &query)]);
+                run.finish(&emit, summary, total > 0, 0);
             }
 
             WorkerCmd::SaveDraft { draft, local_id } => {
@@ -1483,44 +1485,15 @@ fn run_worker_loop(
                 let mut total_events = 0usize;
                 let mut total_contacts = 0usize;
                 let mut scope_hint = false;
+                let mut run = SyncRun::default();
                 for acc in &accounts {
-                    if acc.protocol == ProtocolKind::Exchange365 {
-                        match GraphBackend::from_config(acc, &secrets) {
-                            Ok(gb) => {
-                                match gb.sync_calendar(&store) {
-                                    Ok(n) => total_events += n,
-                                    Err(err) => {
-                                        let msg = err.to_string();
-                                        if msg.contains("403") || msg.contains("AccessDenied") {
-                                            scope_hint = true;
-                                        }
-                                        warn!(account = %acc.id, error = %err, "Graph calendar sync failed");
-                                    }
-                                }
-                                match gb.sync_contacts(&store) {
-                                    Ok(n) => total_contacts += n,
-                                    Err(err) => {
-                                        let msg = err.to_string();
-                                        if msg.contains("403") || msg.contains("AccessDenied") {
-                                            scope_hint = true;
-                                        }
-                                        warn!(account = %acc.id, error = %err, "Graph contacts sync failed");
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                warn!(account = %acc.id, error = %err, "Graph auth failed for calendar/contacts");
-                            }
-                        }
-                    }
-                }
-                for acc in accounts.iter().filter(|a| a.protocol == ProtocolKind::Imap) {
-                    let (events, contacts, errors) = sync_dav(&store, &secrets, acc);
-                    total_events += events;
-                    total_contacts += contacts;
-                    if let Some(err) = errors.first() {
-                        emit(WorkerEvent::Error(format!("{}: {err}", acc.email)));
-                    }
+                    let dav = sync_calendar_and_contacts(&store, &secrets, acc);
+                    total_events += dav.events;
+                    total_contacts += dav.contacts;
+                    scope_hint |= dav.no_permission;
+                    run.reached |= dav.errors.is_empty();
+                    let named = |err| format!("{}: {err}", acc.email);
+                    run.errors.extend(dav.errors.into_iter().map(named));
                 }
                 let summary = if scope_hint {
                     tf(
@@ -1542,10 +1515,8 @@ fn run_worker_loop(
                         ],
                     )
                 };
-                emit(WorkerEvent::SyncFinished {
-                    summary,
-                    new_mail: 0,
-                });
+                let found = scope_hint || total_events + total_contacts > 0;
+                run.finish(&emit, summary, found, 0);
             }
 
             WorkerCmd::CreateEvent(draft) => {
@@ -1969,58 +1940,111 @@ fn run_worker_loop(
     }
 }
 
-/// CalDAV/CardDAV sync of an IMAP account with DAV addresses configured:
-/// `(events, contacts, errors)`.
-fn sync_dav(
+/// What a sync over several accounts or folders came to.
+#[derive(Default)]
+struct SyncRun {
+    /// One line for each that failed, naming it.
+    errors: Vec<String>,
+    /// At least one of them was synced.
+    reached: bool,
+}
+
+impl SyncRun {
+    /// Reports the end of the sync in one event: what failed comes first in the status line,
+    /// `summary` after it only if there is something to tell (`found`). "0 hits" next to an
+    /// error would say that the mail does not exist.
+    fn finish(self, emit: &impl Fn(WorkerEvent), summary: String, found: bool, new_mail: usize) {
+        let failed = !self.errors.is_empty();
+        let mut parts = self.errors;
+        if !failed || found {
+            parts.push(summary);
+        }
+        let text = parts.join(" · ");
+        if failed && !self.reached && !found {
+            emit(WorkerEvent::Error(text));
+            // Half a sync may still have changed the cache.
+            emit(WorkerEvent::StoreChanged);
+        } else {
+            emit(WorkerEvent::SyncFinished {
+                summary: text,
+                new_mail,
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct CalendarSync {
+    events: usize,
+    contacts: usize,
+    errors: Vec<String>,
+    /// The Microsoft login does not allow reading calendar or contacts.
+    no_permission: bool,
+}
+
+/// Syncs an account's calendar and contacts: Microsoft 365, or the CalDAV/CardDAV addresses
+/// set for an IMAP account.
+fn sync_calendar_and_contacts(
     store: &MailStore,
     secrets: &CredentialStore,
     acc: &AccountConfig,
-) -> (usize, usize, Vec<String>) {
-    let cal = acc
-        .caldav_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty());
-    let card = acc
-        .carddav_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty());
-    if cal.is_none() && card.is_none() {
-        return (0, 0, Vec::new());
-    }
-    let dav = match DavClient::from_config(acc, secrets) {
-        Ok(d) => d,
-        Err(err) => return (0, 0, vec![err.to_string()]),
+) -> CalendarSync {
+    let mut out = CalendarSync::default();
+    let (events, contacts) = match acc.protocol {
+        ProtocolKind::Exchange365 => match GraphBackend::from_config(acc, secrets) {
+            Ok(gb) => (Some(gb.sync_calendar(store)), Some(gb.sync_contacts(store))),
+            Err(err) => {
+                out.errors.push(err.to_string());
+                return out;
+            }
+        },
+        ProtocolKind::Imap => {
+            let url = |url: &Option<String>| {
+                let url = url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+                url.map(str::to_string)
+            };
+            let (cal, card) = (url(&acc.caldav_url), url(&acc.carddav_url));
+            if cal.is_none() && card.is_none() {
+                return out;
+            }
+            match DavClient::from_config(acc, secrets) {
+                Ok(dav) => (
+                    cal.map(|url| dav.sync_calendar(store, &url)),
+                    card.map(|url| dav.sync_contacts(store, &url)),
+                ),
+                Err(err) => {
+                    out.errors.push(err.to_string());
+                    return out;
+                }
+            }
+        }
+        ProtocolKind::ExchangeOnPrem => return out,
     };
-    let mut errors = Vec::new();
-    let mut events = 0;
-    let mut contacts = 0;
-    if let Some(url) = cal {
-        match dav.sync_calendar(store, url) {
-            Ok(n) => events = n,
-            Err(err) => {
-                warn!(account = %acc.id, error = %err, "CalDAV sync failed");
-                errors.push(tf(
-                    "mail.worker.calendar.dav_calendar",
-                    &[("err", &err.to_string())],
-                ));
+    for (res, count, text) in [
+        (events, &mut out.events, "mail.worker.calendar.dav_calendar"),
+        (
+            contacts,
+            &mut out.contacts,
+            "mail.worker.calendar.dav_contacts",
+        ),
+    ] {
+        match res {
+            Some(Ok(n)) => *count = n,
+            Some(Err(err)) => {
+                warn!(account = %acc.id, error = %err, "calendar or contacts sync failed");
+                let msg = err.to_string();
+                if acc.protocol == ProtocolKind::Exchange365
+                    && (msg.contains("403") || msg.contains("AccessDenied"))
+                {
+                    out.no_permission = true;
+                } else {
+                    out.errors.push(tf(text, &[("err", &msg)]));
+                }
             }
+            None => {}
         }
     }
-    if let Some(url) = card {
-        match dav.sync_contacts(store, url) {
-            Ok(n) => contacts = n,
-            Err(err) => {
-                warn!(account = %acc.id, error = %err, "CardDAV sync failed");
-                errors.push(tf(
-                    "mail.worker.calendar.dav_contacts",
-                    &[("err", &err.to_string())],
-                ));
-            }
-        }
-    }
-    (events, contacts, errors)
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2776,6 +2800,40 @@ mod tests {
             host: String::new(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn an_error_is_not_replaced_by_a_success_message() {
+        let finish = |errors: &[&str], reached: bool, found: bool| {
+            let run = SyncRun {
+                errors: errors.iter().map(|e| e.to_string()).collect(),
+                reached,
+            };
+            let events = std::cell::RefCell::new(Vec::new());
+            run.finish(
+                &|ev| events.borrow_mut().push(ev),
+                "sum".into(),
+                found,
+                usize::from(found),
+            );
+            events.into_inner()
+        };
+        let finished = |ev: &[WorkerEvent]| match ev {
+            [WorkerEvent::SyncFinished { summary, new_mail }] => (summary.clone(), *new_mail),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(finished(&finish(&[], true, false)), ("sum".into(), 0));
+        assert_eq!(finished(&finish(&["x: weg"], true, false)).0, "x: weg");
+        assert_eq!(
+            finished(&finish(&["x: weg", "y: weg"], true, true)),
+            ("x: weg · y: weg · sum".into(), 1)
+        );
+        // Nobody answered: an error, not a finished sync (which would retry the outbox).
+        let ev = finish(&["x: weg"], false, false);
+        assert!(
+            matches!(&ev[..], [WorkerEvent::Error(e), WorkerEvent::StoreChanged] if e == "x: weg"),
+            "{ev:?}"
+        );
     }
 
     /// What a dialog waits for comes back under its own name, not as "some error": a sync that
