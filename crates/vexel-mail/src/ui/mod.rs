@@ -594,6 +594,13 @@ pub struct MailRenderer {
     compose_body_rect: UiRect,
     /// First visible *visual* (wrapped) row of the compose body.
     compose_first_line: usize,
+    /// Rows that fit into the compose body.
+    compose_vis_lines: usize,
+    /// Caret, text and size of the body when it was last drawn: the view follows the caret
+    /// when one of them changes, and otherwise stays where the mouse wheel put it.
+    compose_followed: Option<(usize, usize, (u64, u64), usize)>,
+    /// What the wheel has turned of the next row (touchpads send less than a row at a time).
+    compose_scroll_rest: f32,
     compose_line_h: f32,
     compose_pad: f32,
     /// Soft-wrapped visual rows of the compose body: `(logical row, byte start, byte end)`.
@@ -623,6 +630,9 @@ impl MailRenderer {
             reader_cache: None,
             compose_body_rect: UiRect::default(),
             compose_first_line: 0,
+            compose_vis_lines: 1,
+            compose_followed: None,
+            compose_scroll_rest: 0.0,
             compose_line_h: 18.0,
             compose_pad: 10.0,
             compose_vrows: Vec::new(),

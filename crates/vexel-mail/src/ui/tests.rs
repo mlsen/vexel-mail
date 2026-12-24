@@ -33,6 +33,111 @@ fn autocomplete_prefers_word_starts_and_skips_taken_addresses() {
     assert!(names("lukas@example.org").is_empty());
 }
 
+/// The mouse in the compose body: the wheel scrolls without moving the caret, dragging
+/// selects (and scrolls at the edge), typing brings the caret back into view.
+#[test]
+fn the_mouse_scrolls_and_selects_in_the_compose_body() {
+    let fx = Fixture::mailbox();
+    let mut stage = Stage::new(1220, 740);
+    stage.compose.open_new(Some(&fx.accounts[0]), None);
+    let text: Vec<String> = (0..60).map(|i| format!("Zeile {i}")).collect();
+    stage.compose.body.insert_str(&text.join("\n"));
+    stage.compose.body.move_to(0, 0, false);
+    let mut input = fx.input();
+    input.focus = FocusTarget::ComposeBody;
+    stage.render(&input);
+    let r = stage.renderer.compose_body_rect;
+    let line_h = stage.renderer.compose_line_h;
+    let (x, top) = (r.x + 60.0, r.y + stage.renderer.compose_pad + 2.0);
+
+    // Outside the text the wheel does nothing; small steps add up.
+    assert!(!stage.renderer.scroll_compose_body(1.0, 1.0, 500.0));
+    assert!(!stage.renderer.scroll_compose_body(x, top, line_h * 0.6));
+    assert!(stage.renderer.scroll_compose_body(x, top, line_h * 0.6));
+    assert!(stage.renderer.scroll_compose_body(x, top, line_h * 9.0));
+    stage.render(&input);
+    assert_eq!(stage.renderer.compose_first_line, 10);
+    assert_eq!((stage.compose.body.row, stage.compose.body.col), (0, 0));
+    stage.renderer.scroll_compose_body(x, top, 1e6);
+    let vis = stage.renderer.compose_vis_lines;
+    assert_eq!(stage.renderer.compose_first_line, 60 - vis);
+    stage.renderer.scroll_compose_body(x, top, -1e6);
+    stage.renderer.scroll_compose_body(x, top, line_h * 10.5);
+
+    // Press in the first visible row, drag two rows down.
+    let theme = &fx.theme;
+    let (row, _) = stage
+        .renderer
+        .compose_click_to_caret(x, top, &stage.compose.body, &mut stage.text, theme, 1.0)
+        .unwrap();
+    assert_eq!(row, 10);
+    stage.compose.body.move_to(row, 0, false);
+    let drag = |stage: &mut Stage, x: f32, y: f32| {
+        let body = &stage.compose.body;
+        let (row, col) =
+            stage
+                .renderer
+                .compose_drag_to_caret(x, y, body, &mut stage.text, theme, 1.0);
+        stage.compose.body.move_to(row, col, true);
+        stage.render(&input);
+    };
+    drag(&mut stage, r.x - 50.0, top + 2.0 * line_h);
+    let picked = stage.compose.body.selected_text().unwrap();
+    assert_eq!(picked, "Zeile 10\nZeile 11\n");
+    // Below the box: one more row comes into view each time.
+    drag(&mut stage, x, r.y + r.h + 80.0);
+    drag(&mut stage, x, r.y + r.h + 80.0);
+    assert_eq!(stage.renderer.compose_first_line, 12);
+    drag(&mut stage, x, r.y - 80.0);
+    assert_eq!(stage.renderer.compose_first_line, 11);
+    assert_eq!(stage.compose.body.row, 11);
+
+    // Page Down moves a page, and stops at the end.
+    stage.compose.body.move_to(0, 0, false);
+    stage.render(&input);
+    let page = stage.renderer.compose_page_rows();
+    let mut turn = |rows: isize| {
+        let body = &stage.compose.body;
+        stage
+            .renderer
+            .compose_vertical_target(body, rows, None, &mut stage.text, theme, 1.0)
+            .map(|(pos, _)| pos.0)
+    };
+    assert_eq!(turn(page), Some(page as usize));
+    assert_eq!(turn(1000), Some(59));
+    assert_eq!(turn(-page), None);
+
+    // Scrolled away, then typed: the caret is in view again.
+    stage.renderer.scroll_compose_body(x, top, line_h * 30.5);
+    stage.render(&input);
+    assert_eq!(stage.renderer.compose_first_line, 30);
+    stage.compose.body.insert_str("a");
+    stage.render(&input);
+    assert_eq!(stage.renderer.compose_first_line, 0);
+}
+
+#[test]
+fn double_and_triple_clicks_select_word_and_line() {
+    let mut body = MultiLineBody::new();
+    body.insert_str("Grüße aus Köln, bis bald");
+    let mut word = |col: usize| {
+        body.move_to(0, col, false);
+        body.select_word();
+        body.selected_text().unwrap()
+    };
+    assert_eq!(word(0), "Grüße");
+    assert_eq!(word("Grüße aus Kö".len()), "Köln");
+    assert_eq!(word("Grüße aus Köln".len()), ",");
+    assert_eq!(word("Grüße aus Köln, bis bald".len()), "bald");
+    body.select_line();
+    assert_eq!(body.selected_text().unwrap(), "Grüße aus Köln, bis bald");
+    // Nothing to select in an empty line.
+    let mut empty = MultiLineBody::new();
+    empty.select_word();
+    empty.select_line();
+    assert!(empty.selected_text().is_none());
+}
+
 /// Changing the sender changes the signature with it, wherever it stands.
 #[test]
 fn another_sender_brings_its_own_signature() {

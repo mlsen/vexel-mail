@@ -463,6 +463,31 @@ impl MultiLineBody {
         self.col = col;
     }
 
+    /// Selects the word (or the run of other characters) at the caret: a double click.
+    pub fn select_word(&mut self) {
+        let line = &self.lines[self.row];
+        let kind = |c: char| (is_word_char(c), c.is_whitespace());
+        let (before, after) = line.split_at(clamp_char_boundary(line, self.col));
+        let Some(at) = after
+            .chars()
+            .next()
+            .or(before.chars().next_back())
+            .map(kind)
+        else {
+            return;
+        };
+        let start = before.trim_end_matches(|c| kind(c) == at).len();
+        let end = line.len() - after.trim_start_matches(|c| kind(c) == at).len();
+        self.anchor = Some((self.row, start));
+        self.col = end;
+    }
+
+    /// Selects the line at the caret: a triple click.
+    pub fn select_line(&mut self) {
+        self.anchor = Some((self.row, 0));
+        self.col = self.lines[self.row].len();
+    }
+
     pub fn move_up(&mut self, select: bool) {
         self.update_anchor(select);
         if self.row > 0 {
@@ -1074,9 +1099,79 @@ impl MailRenderer {
         if !self.compose_body_rect.contains(px, py) || body.lines.is_empty() {
             return None;
         }
-        let s = ui_layout_scale(buf_scale);
         let rel_y = (py - (self.compose_body_rect.y + self.compose_pad)).max(0.0);
         let vis_row = (rel_y / self.compose_line_h.max(1.0)).floor() as usize;
+        let row = self.compose_first_line + vis_row;
+        Some(self.compose_caret_in_row(px, row, body, text, theme, buf_scale))
+    }
+
+    /// Where the caret goes while the mouse selects text: like a click, but the pointer may
+    /// leave the box. Above or below it, that is one row beyond the visible ones, so the text
+    /// scrolls along.
+    pub fn compose_drag_to_caret(
+        &self,
+        px: f32,
+        py: f32,
+        body: &MultiLineBody,
+        text: &mut TextEngine,
+        theme: &Theme,
+        buf_scale: f32,
+    ) -> (usize, usize) {
+        let rows = (py - (self.compose_body_rect.y + self.compose_pad)) / self.compose_line_h;
+        let row = if rows < 0.0 {
+            self.compose_first_line.saturating_sub(1)
+        } else {
+            self.compose_first_line + (rows as usize).min(self.compose_vis_lines)
+        };
+        self.compose_caret_in_row(px, row, body, text, theme, buf_scale)
+    }
+
+    pub fn over_compose_body(&self, px: f32, py: f32) -> bool {
+        self.compose_body_rect.contains(px, py)
+    }
+
+    /// Mouse wheel at `(px, py)`: scrolls the text under it. Returns whether it moved.
+    pub fn scroll_compose_body(&mut self, px: f32, py: f32, delta: f32) -> bool {
+        if !self.over_compose_body(px, py) {
+            return false;
+        }
+        let line_h = self.compose_line_h.max(1.0);
+        let turned = self.compose_scroll_rest + delta;
+        let rows = (turned / line_h).trunc();
+        self.compose_scroll_rest = turned - rows * line_h;
+        let max = self
+            .compose_vrows
+            .len()
+            .saturating_sub(self.compose_vis_lines);
+        let wanted = self
+            .compose_first_line
+            .checked_add_signed(rows as isize)
+            .filter(|first| *first <= max);
+        let first = wanted.unwrap_or(if rows < 0.0 { 0 } else { max });
+        if wanted.is_none() {
+            // At the end: turning back works at once.
+            self.compose_scroll_rest = 0.0;
+        }
+        std::mem::replace(&mut self.compose_first_line, first) != first
+    }
+
+    /// Rows that Page Up / Page Down move by.
+    pub fn compose_page_rows(&self) -> isize {
+        self.compose_vis_lines.saturating_sub(1).max(1) as isize
+    }
+
+    /// `(row, byte_col)` in the text for the horizontal position `px` in a visual row (the
+    /// last one if there are fewer).
+    fn compose_caret_in_row(
+        &self,
+        px: f32,
+        vis_row: usize,
+        body: &MultiLineBody,
+        text: &mut TextEngine,
+        theme: &Theme,
+        buf_scale: f32,
+    ) -> (usize, usize) {
+        let s = ui_layout_scale(buf_scale);
         let rel_x = (px - (self.compose_body_rect.x + self.compose_pad)).max(0.0);
         let style = TextStyle {
             font_family: Some(theme.typography.ui_font.as_str()),
@@ -1085,18 +1180,19 @@ impl MailRenderer {
         };
         let Some(&(row, a, b)) = self
             .compose_vrows
-            .get(self.compose_first_line + vis_row)
+            .get(vis_row)
             .or(self.compose_vrows.last())
         else {
-            let row = (self.compose_first_line + vis_row).min(body.lines.len() - 1);
-            return Some((row, text.byte_offset_for_x(&body.lines[row], rel_x, style)));
+            let row = vis_row.min(body.lines.len().saturating_sub(1));
+            let line = body.lines.get(row).map_or("", String::as_str);
+            return (row, text.byte_offset_for_x(line, rel_x, style));
         };
         let Some(line) = body.lines.get(row) else {
-            return Some((body.lines.len() - 1, 0));
+            return (body.lines.len().saturating_sub(1), 0);
         };
         let (a, b) = (a.min(line.len()), b.min(line.len()));
         if !line.is_char_boundary(a) || !line.is_char_boundary(b) {
-            return Some((row, 0));
+            return (row, 0);
         }
         let mut col = a + text.byte_offset_for_x(&line[a..b], rel_x, style);
         // Clicking right of a wrapped segment that ends in a space puts the caret before the
@@ -1104,11 +1200,11 @@ impl MailRenderer {
         if col == b && b < line.len() && line[..b].ends_with(' ') {
             col = b - 1;
         }
-        Some((row, col))
+        (row, col)
     }
 
-    /// Caret target one *visual* (soft-wrapped) row above or below the caret, so Up/Down walk
-    /// through a wrapped paragraph instead of jumping over it. `goal_x` keeps the horizontal
+    /// Caret target `rows` *visual* (soft-wrapped) rows below the caret (above, if negative),
+    /// so Up/Down walk through a wrapped paragraph instead of jumping over it. `goal_x` keeps the horizontal
     /// position stable over repeated presses. Returns the new `(row, col)` and the x used;
     /// `None` when the caret is already on the first/last visual row or the wrap layout is
     /// stale (the caller then falls back to logical-line movement).
@@ -1116,7 +1212,7 @@ impl MailRenderer {
     pub fn compose_vertical_target(
         &self,
         body: &MultiLineBody,
-        down: bool,
+        rows: isize,
         goal_x: Option<f32>,
         text: &mut TextEngine,
         theme: &Theme,
@@ -1154,7 +1250,11 @@ impl MailRenderer {
             Some(x) => x,
             None => text.measure_width(&cline[ca..col.clamp(ca, cb)], style),
         };
-        let target = if down { cur + 1 } else { cur.checked_sub(1)? };
+        let last = self.compose_vrows.len().saturating_sub(1);
+        let target = cur.saturating_add_signed(rows).min(last);
+        if target == cur {
+            return None;
+        }
         let (trow, ta, tb, tline) = segment(target)?;
         let mut tcol = ta + text.byte_offset_for_x(&tline[ta..tb], x, style);
         // The end of a wrapped (non-final) segment is drawn at the start of the next visual
@@ -1927,13 +2027,19 @@ impl MailRenderer {
             let mut first_line = self
                 .compose_first_line
                 .min(self.compose_vrows.len().saturating_sub(max_vis_lines));
-            if caret_vis < first_line {
-                first_line = caret_vis;
-            } else if caret_vis >= first_line + max_vis_lines {
-                first_line = caret_vis + 1 - max_vis_lines;
+            let follow = Some((caret_row, caret_col, wrap_key, max_vis_lines));
+            if self.compose_followed != follow {
+                self.compose_followed = follow;
+                self.compose_scroll_rest = 0.0;
+                if caret_vis < first_line {
+                    first_line = caret_vis;
+                } else if caret_vis >= first_line + max_vis_lines {
+                    first_line = caret_vis + 1 - max_vis_lines;
+                }
             }
 
             self.compose_body_rect = body_rect;
+            self.compose_vis_lines = max_vis_lines;
             self.compose_first_line = first_line;
             self.compose_line_h = line_h;
             self.compose_pad = pad_in;

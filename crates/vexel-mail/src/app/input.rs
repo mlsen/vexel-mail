@@ -585,12 +585,18 @@ impl MailApp {
             }
             if self.focus == FocusTarget::ComposeBody {
                 match keysym {
-                    Keysym::Up | Keysym::Down => {
-                        let down = keysym == Keysym::Down;
+                    Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
+                        let page = self.renderer.compose_page_rows();
+                        let rows = match keysym {
+                            Keysym::Up => -1,
+                            Keysym::Down => 1,
+                            Keysym::Page_Up => -page,
+                            _ => page,
+                        };
                         let bs = self.scale.factor() as f32;
                         match self.renderer.compose_vertical_target(
                             &self.compose.body,
-                            down,
+                            rows,
                             self.compose_goal_x,
                             &mut self.text_engine,
                             &self.theme,
@@ -601,7 +607,7 @@ impl MailApp {
                                 self.compose_goal_x = Some(x);
                             }
                             None => {
-                                if down {
+                                if rows > 0 {
                                     self.compose.body.move_down(shift);
                                 } else {
                                     self.compose.body.move_up(shift);

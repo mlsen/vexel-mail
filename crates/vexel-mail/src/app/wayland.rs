@@ -415,6 +415,21 @@ impl PointerHandler for MailApp {
                         }
                         continue;
                     }
+                    if self.compose_dragging {
+                        let (row, col) = self.renderer.compose_drag_to_caret(
+                            px,
+                            py,
+                            &self.compose.body,
+                            &mut self.text_engine,
+                            &self.theme,
+                            bs,
+                        );
+                        if (row, col) != (self.compose.body.row, self.compose.body.col) {
+                            self.compose.body.move_to(row, col, true);
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     let next_hover = self.renderer.hit_test(px, py);
                     if next_hover != self.hovered_hit {
                         self.hovered_hit = next_hover;
@@ -424,6 +439,7 @@ impl PointerHandler for MailApp {
                 PointerEventKind::Leave { .. } => {
                     self.pointer_pos = (-1.0, -1.0);
                     self.reader_dragging = false;
+                    self.compose_dragging = false;
                     if self.splitter_drag.take().is_some() {
                         self.save_pane_widths();
                     }
@@ -463,24 +479,23 @@ impl PointerHandler for MailApp {
                     }
                     if let Some(hit) = self.renderer.hit_test(px, py) {
                         self.reader_dragging = false;
+                        let in_body = hit == UiHit::ComposeFieldBody
+                            && self.renderer.over_compose_body(px, py);
                         self.handle_hit(hit);
+                        if in_body {
+                            match self.count_text_click(px, py, bs) {
+                                2 => self.compose.body.select_word(),
+                                3 => self.compose.body.select_line(),
+                                _ => self.compose_dragging = true,
+                            }
+                        }
                     } else if !self.any_modal_open()
                         && self.mode == AppMode::Mail
                         && self.selected_message.is_some()
                         && self.renderer.reader_content_rect().contains(px, py)
                     {
                         self.focus = FocusTarget::None;
-                        let now = Instant::now();
-                        let clicks = match self.reader_last_click {
-                            Some((t, (lx, ly), count))
-                                if now.duration_since(t) <= Duration::from_millis(380)
-                                    && (px - lx).hypot(py - ly) <= 8.0 * bs =>
-                            {
-                                (count % 3) + 1
-                            }
-                            _ => 1,
-                        };
-                        self.reader_last_click = Some((now, (px, py), clicks));
+                        let clicks = self.count_text_click(px, py, bs);
                         if let Some(pos) = self.renderer.reader_point_to_pos(
                             px,
                             py,
@@ -529,6 +544,7 @@ impl PointerHandler for MailApp {
                         self.save_pane_widths();
                         self.dirty = true;
                     }
+                    self.compose_dragging = false;
                     if self.reader_dragging {
                         self.reader_dragging = false;
                         if self.reader_selection.is_some_and(|s| s.is_empty()) {
@@ -538,13 +554,13 @@ impl PointerHandler for MailApp {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    let delta = if vertical.discrete != 0 {
+                        (vertical.discrete as f32) * 42.0 * bs
+                    } else {
+                        (vertical.absolute as f32) * 2.2 * bs
+                    };
                     if self.source_modal.open {
                         if self.source_modal.viewport.contains(px, py) {
-                            let delta = if vertical.discrete != 0 {
-                                (vertical.discrete as f32) * 42.0 * bs
-                            } else {
-                                (vertical.absolute as f32) * 2.2 * bs
-                            };
                             self.source_modal.scroll = (self.source_modal.scroll + delta)
                                 .clamp(0.0, self.source_modal.max_scroll);
                             self.dirty = true;
@@ -553,18 +569,12 @@ impl PointerHandler for MailApp {
                     }
                     if self.settings.open {
                         if self.settings.content_rect.contains(px, py) {
-                            let delta = if vertical.discrete != 0 {
-                                (vertical.discrete as f32) * 42.0 * bs
-                            } else {
-                                (vertical.absolute as f32) * 2.2 * bs
-                            };
                             self.settings.scroll_by(delta);
                             self.dirty = true;
                         }
                         continue;
                     }
-                    if self.compose.open
-                        || self.account_modal.open
+                    if self.account_modal.open
                         || self.move_modal.open
                         || self.folder_modal.open
                         || self.outbox_open
@@ -573,11 +583,10 @@ impl PointerHandler for MailApp {
                     {
                         continue;
                     }
-                    let delta = if vertical.discrete != 0 {
-                        (vertical.discrete as f32) * 42.0 * bs
-                    } else {
-                        (vertical.absolute as f32) * 2.2 * bs
-                    };
+                    if self.compose.open {
+                        self.dirty |= self.renderer.scroll_compose_body(px, py, delta);
+                        continue;
+                    }
                     if self.renderer.list_viewport.contains(px, py) {
                         match self.mode {
                             AppMode::Mail => {
@@ -610,6 +619,22 @@ impl PointerHandler for MailApp {
 }
 
 impl MailApp {
+    /// Counts a click into a text: 2 for a double, 3 for a triple click.
+    fn count_text_click(&mut self, px: f32, py: f32, bs: f32) -> u8 {
+        let now = Instant::now();
+        let clicks = match self.text_last_click {
+            Some((t, (lx, ly), count))
+                if now.duration_since(t) <= Duration::from_millis(380)
+                    && (px - lx).hypot(py - ly) <= 8.0 * bs =>
+            {
+                (count % 3) + 1
+            }
+            _ => 1,
+        };
+        self.text_last_click = Some((now, (px, py), clicks));
+        clicks
+    }
+
     /// Logical size every output has room for: the smallest width and the smallest height.
     fn smallest_output(&self) -> Option<(u32, u32)> {
         self.output_state
@@ -654,7 +679,8 @@ impl MailApp {
         let (x, y) = event.position;
         let zone = self.frame.zone_at(x, y, self.width, self.height);
         // A drag that began in a view (splitter, text selection) keeps the pointer.
-        let view_drag = self.splitter_drag.is_some() || self.reader_dragging;
+        let view_drag =
+            self.splitter_drag.is_some() || self.reader_dragging || self.compose_dragging;
         match event.kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                 if matches!(event.kind, PointerEventKind::Enter { .. }) {

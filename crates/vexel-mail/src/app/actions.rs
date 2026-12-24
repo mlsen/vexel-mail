@@ -185,6 +185,7 @@ impl MailApp {
         self.compose.open = false;
         self.compose.schedule_open = false;
         self.compose.schedule_input.clear();
+        self.compose_dragging = false;
         self.focus = FocusTarget::None;
         self.compose_autosave = None;
         remove_compose_autosave();

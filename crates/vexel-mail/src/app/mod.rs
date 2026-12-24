@@ -295,7 +295,10 @@ pub(crate) struct MailApp {
     reader_scroll: f32,
     reader_selection: Option<ReaderSelection>,
     reader_dragging: bool,
-    reader_last_click: Option<(Instant, (f32, f32), u8)>,
+    /// The mouse selects text in the compose body.
+    compose_dragging: bool,
+    /// Last click into a text (reader, compose body), for double and triple clicks.
+    text_last_click: Option<(Instant, (f32, f32), u8)>,
     reader_find: ReaderFindState,
     /// Mail whose quoted tail is unfolded in the reader; a mail opened later starts folded.
     quotes_expanded_for: Option<String>,
