@@ -34,6 +34,9 @@ const PERF_INDEXES: &[&str] = &[
     // The mails rules have not seen yet: normally none, found without a table scan.
     "CREATE INDEX IF NOT EXISTS idx_messages_rules_unchecked
         ON messages(id) WHERE rules_checked = 0",
+    // Mails whose attachments are still to be loaded: normally none.
+    "CREATE INDEX IF NOT EXISTS idx_messages_attachments_missing
+        ON messages(folder_id) WHERE attachment_failures > 0",
 ];
 
 const SQL_LIST_FOLDERS: &str = r#"
@@ -303,6 +306,11 @@ impl MailStore {
             self.conn
                 .execute("UPDATE messages SET rules_checked = 1", [])?;
         }
+        // How often the attachments of a mail could not be loaded; 0 once they are.
+        let _ = self.conn.execute(
+            "ALTER TABLE messages ADD COLUMN attachment_failures INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         let _ = self
             .conn
             .execute("ALTER TABLE events ADD COLUMN reminder_minutes INTEGER", []);
@@ -822,6 +830,69 @@ impl MailStore {
         Ok(())
     }
 
+    /// Like [`Self::update_flags`]; what is `None` stays as it is.
+    pub fn change_flags(
+        &self,
+        message_id: &str,
+        unread: Option<bool>,
+        flagged: Option<bool>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET unread = COALESCE(?1, unread), flagged = COALESCE(?2, flagged)
+             WHERE id = ?3",
+            params![unread.map(i32::from), flagged.map(i32::from), message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Notes that the attachments of a stored mail could not be loaded (again).
+    pub fn attachments_failed(&self, message_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET attachment_failures = attachment_failures + 1 WHERE id = ?1",
+            params![message_id],
+        )?;
+        Ok(())
+    }
+
+    /// `(id, remote id)` of the mails in a folder whose attachments are still to be loaded.
+    /// One that failed [`MAX_ATTACHMENT_FAILURES`] times is given up.
+    pub fn attachments_missing(&self, folder_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, remote_uid FROM messages
+             WHERE folder_id = ?1 AND attachment_failures > 0 AND attachment_failures < ?2",
+        )?;
+        let rows = stmt.query_map(params![folder_id, MAX_ATTACHMENT_FAILURES], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Adds the attachments of a mail that was stored without them, with what they say about
+    /// an invitation or a signature.
+    pub fn complete_attachments(
+        &self,
+        message_id: &str,
+        attachments: &[Attachment],
+        invite: Option<&MeetingInvite>,
+        crypto: Option<&crate::model::CryptoInfo>,
+    ) -> Result<()> {
+        let invite_json = invite.map(serde_json::to_string).transpose()?;
+        let crypto_json = crypto.map(serde_json::to_string).transpose()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let known = tx.execute(
+            "UPDATE messages SET attachment_failures = 0,
+                invite_json = COALESCE(?1, invite_json),
+                crypto_json = COALESCE(?2, crypto_json)
+             WHERE id = ?3",
+            params![invite_json, crypto_json, message_id],
+        )?;
+        if known > 0 {
+            replace_attachments(&tx, message_id, attachments)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_message(&self, message_id: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -1013,6 +1084,7 @@ impl MailStore {
                 received_at = excluded.received_at,
                 unread = excluded.unread,
                 flagged = excluded.flagged,
+                attachment_failures = 0,
                 -- A sync that could not fetch the invite must not erase a known one.
                 invite_json = COALESCE(excluded.invite_json, invite_json),
                 reply_to_json = excluded.reply_to_json,
@@ -1044,23 +1116,7 @@ impl MailStore {
             ],
         )?;
 
-        tx.execute(
-            "DELETE FROM attachments WHERE message_id = ?1",
-            params![msg.id],
-        )?;
-        for att in &msg.attachments {
-            tx.execute(
-                "INSERT INTO attachments (id, message_id, filename, mime_type, size_bytes, local_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    att.id,
-                    msg.id,
-                    att.filename,
-                    att.mime_type,
-                    att.size_bytes as i64,
-                    att.local_path,
-                ],
-            )?;
-        }
+        replace_attachments(&tx, &msg.id, &msg.attachments)?;
 
         tx.execute(
             "DELETE FROM messages_fts WHERE rowid = (SELECT fts_rowid FROM messages WHERE id = ?1)",
@@ -2399,6 +2455,34 @@ impl MailStore {
             sent_total: sent_total.max(0) as usize,
         })
     }
+}
+
+/// How often loading the attachments of a mail is tried.
+const MAX_ATTACHMENT_FAILURES: i64 = 50;
+
+fn replace_attachments(
+    conn: &Connection,
+    message_id: &str,
+    attachments: &[Attachment],
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM attachments WHERE message_id = ?1",
+        params![message_id],
+    )?;
+    for att in attachments {
+        conn.execute(
+            "INSERT INTO attachments (id, message_id, filename, mime_type, size_bytes, local_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                att.id,
+                message_id,
+                att.filename,
+                att.mime_type,
+                att.size_bytes as i64,
+                att.local_path,
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 /// The mail list query of [`MailStore::query_message_headers_limited`] and its parameters.

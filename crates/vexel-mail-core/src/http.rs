@@ -149,6 +149,14 @@ pub(crate) fn text(resp: Response) -> Result<String, ureq::Error> {
         .read_to_string()
 }
 
+/// The body as it is.
+pub(crate) fn bytes(resp: Response) -> Result<Vec<u8>, ureq::Error> {
+    resp.into_body()
+        .into_with_config()
+        .limit(MAX_BODY)
+        .read_to_vec()
+}
+
 /// The body parsed as JSON.
 pub(crate) fn json<T: DeserializeOwned>(resp: Response) -> Result<T, ureq::Error> {
     resp.into_body()

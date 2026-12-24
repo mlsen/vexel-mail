@@ -186,7 +186,41 @@ struct GraphMessage {
     conversation_id: Option<String>,
 }
 
+impl GraphFlag {
+    fn is_set(&self) -> bool {
+        self.flag_status.eq_ignore_ascii_case("flagged")
+    }
+}
+
+/// MIME type and file extension of an Outlook item handed out as a file.
+fn item_file_type(content: &[u8]) -> (&'static str, &'static str) {
+    if content.starts_with(b"BEGIN:VCALENDAR") {
+        ("text/calendar", ".ics")
+    } else if content.starts_with(b"BEGIN:VCARD") {
+        ("text/vcard", ".vcf")
+    } else {
+        ("message/rfc822", ".eml")
+    }
+}
+
 impl GraphMessage {
+    /// Whether this is not the whole mail but an entry of a delta answer with what changed.
+    fn is_partial(&self) -> bool {
+        self.body.is_none() || self.received_date_time.is_none()
+    }
+
+    /// Whether a partial entry says nothing beyond read and flagged.
+    fn has_only_flags(&self) -> bool {
+        self.subject.is_none()
+            && self.body.is_none()
+            && self.body_preview.is_none()
+            && self.from.is_none()
+            && self.to_recipients.is_empty()
+            && self.cc_recipients.is_empty()
+            && self.received_date_time.is_none()
+            && self.has_attachments.is_none()
+    }
+
     fn received(&self) -> Option<DateTime<Utc>> {
         self.received_date_time
             .as_deref()
@@ -254,6 +288,9 @@ struct AttachmentsResponse {
 
 #[derive(Debug, Deserialize)]
 struct GraphAttachment {
+    /// `#microsoft.graph.fileAttachment`, `…itemAttachment` or `…referenceAttachment`.
+    #[serde(rename = "@odata.type", default)]
+    odata_type: String,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -598,6 +635,29 @@ impl GraphBackend {
                         continue;
                     }
                     let is_existing = existing.contains_key(&gm.id);
+                    // Graph only promises the id and what changed (a mail read on the phone
+                    // may come as id and `isRead`): the rest must not count as empty.
+                    let gm = if gm.is_partial() {
+                        if is_existing && gm.has_only_flags() {
+                            store.change_flags(
+                                &msg_id,
+                                gm.is_read.map(|read| !read),
+                                gm.flag.as_ref().map(GraphFlag::is_set),
+                            )?;
+                            summary.updated += 1;
+                            continue;
+                        }
+                        match self.fetch_message(&gm.id) {
+                            Ok(full) => full,
+                            Err(err) if err.is_final() => {
+                                debug!(error = %err.message, "changed mail is not there any more");
+                                continue;
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                    } else {
+                        gm
+                    };
                     self.store_graph_message(store, attachments_dir, folder, gm)?;
                     if is_existing {
                         summary.updated += 1;
@@ -610,10 +670,49 @@ impl GraphBackend {
                 }
                 next_url = page.next_link;
             }
+            summary.updated += self.retry_attachments(store, attachments_dir, folder)?;
             return Ok(summary);
         }
 
         self.sync_folder_recent(store, attachments_dir, folder, max_messages)
+    }
+
+    fn fetch_message(&self, remote_id: &str) -> std::result::Result<GraphMessage, GraphError> {
+        let base = self.base.as_str();
+        graph_get_json_status(
+            &format!("{base}/me/messages/{remote_id}?$select={MESSAGE_SELECT}"),
+            &self.access_token,
+        )
+    }
+
+    /// Downloads the attachments that could not be loaded when their mail was stored.
+    /// Returns how many mails are complete now.
+    fn retry_attachments(
+        &self,
+        store: &MailStore,
+        attachments_dir: &Path,
+        folder: &Folder,
+    ) -> Result<usize> {
+        let mut completed = 0;
+        for (msg_id, remote_id) in store.attachments_missing(&folder.id)? {
+            match self.fetch_and_cache_attachments(&remote_id, &msg_id, attachments_dir) {
+                Ok((attachments, invite)) => {
+                    let crypto = crate::crypto::crypto_hint_from_attachments(&attachments);
+                    store.complete_attachments(
+                        &msg_id,
+                        &attachments,
+                        invite.as_ref(),
+                        crypto.as_ref(),
+                    )?;
+                    completed += 1;
+                }
+                Err(err) => {
+                    warn!(error = %err.message, "attachments could not be loaded again");
+                    store.attachments_failed(&msg_id)?;
+                }
+            }
+        }
+        Ok(completed)
     }
 
     fn sync_folder_recent(
@@ -650,10 +749,7 @@ impl GraphBackend {
 
         for gm in page.value {
             let unread = !gm.is_read.unwrap_or(true);
-            let flagged = gm
-                .flag
-                .as_ref()
-                .is_some_and(|f| f.flag_status.eq_ignore_ascii_case("flagged"));
+            let flagged = gm.flag.as_ref().is_some_and(GraphFlag::is_set);
             if let Some((local_id, prev_unread, prev_flagged, html_synced)) = existing.get(&gm.id) {
                 if *html_synced {
                     if *prev_unread != unread || *prev_flagged != flagged {
@@ -898,12 +994,10 @@ impl GraphBackend {
             .unwrap_or_else(|| body_text.chars().take(140).collect());
 
         let unread = !gm.is_read.unwrap_or(true);
-        let flagged = gm
-            .flag
-            .as_ref()
-            .is_some_and(|f| f.flag_status.eq_ignore_ascii_case("flagged"));
+        let flagged = gm.flag.as_ref().is_some_and(GraphFlag::is_set);
 
         let mut attachments = Vec::new();
+        let mut attachments_failed = false;
         let mut invite: Option<MeetingInvite> = None;
         if gm.has_attachments.unwrap_or(false) {
             // Delta updates (read/flag changes) re-deliver the message; attachments never
@@ -914,11 +1008,18 @@ impl GraphBackend {
             if let Some(prev) = cached {
                 attachments = prev.attachments;
                 invite = prev.invite;
-            } else if let Ok((atts, parsed_inv)) =
-                self.fetch_and_cache_attachments(&gm.id, &msg_id, attachments_dir)
-            {
-                attachments = atts;
-                invite = parsed_inv;
+            } else {
+                match self.fetch_and_cache_attachments(&gm.id, &msg_id, attachments_dir) {
+                    Ok((atts, parsed_inv)) => {
+                        attachments = atts;
+                        invite = parsed_inv;
+                    }
+                    // The mail itself is shown; the next syncs try again.
+                    Err(err) => {
+                        warn!(error = %err.message, "attachments could not be loaded");
+                        attachments_failed = true;
+                    }
+                }
             }
         }
 
@@ -951,7 +1052,11 @@ impl GraphBackend {
             list_unsubscribe: None,
             raw_headers: None,
         };
-        store.upsert_message_linked(&msg, links.as_ref())
+        store.upsert_message_linked(&msg, links.as_ref())?;
+        if attachments_failed {
+            store.attachments_failed(&msg.id)?;
+        }
+        Ok(())
     }
 
     fn fetch_and_cache_attachments(
@@ -959,10 +1064,10 @@ impl GraphBackend {
         remote_msg_id: &str,
         local_msg_id: &str,
         attachments_dir: &Path,
-    ) -> Result<(Vec<Attachment>, Option<MeetingInvite>)> {
+    ) -> std::result::Result<(Vec<Attachment>, Option<MeetingInvite>), GraphError> {
         let base = self.base.as_str();
         let url = format!("{base}/me/messages/{remote_msg_id}/attachments");
-        let resp: AttachmentsResponse = graph_get_json(&url, &self.access_token)?;
+        let resp: AttachmentsResponse = graph_get_json_status(&url, &self.access_token)?;
         let mut out = Vec::new();
         let mut invite: Option<MeetingInvite> = None;
         let dir = attachments_dir.join(sanitize_filename(local_msg_id));
@@ -971,7 +1076,7 @@ impl GraphBackend {
             if ga.is_inline.unwrap_or(false) {
                 continue;
             }
-            let filename = ga
+            let mut filename = ga
                 .name
                 .as_deref()
                 .map(sanitize_filename)
@@ -982,28 +1087,54 @@ impl GraphBackend {
                         &[("n", &(idx + 1).to_string())],
                     )
                 });
-            let mime_type = ga
+            let mut mime_type = ga
                 .content_type
+                .filter(|ct| !ct.is_empty())
                 .unwrap_or_else(|| "application/octet-stream".into());
             let mut size_bytes = ga.size.unwrap_or(0);
             let mut local_path = None;
 
-            if let Some(b64) = ga.content_bytes {
-                if let Ok(bytes) = BASE64_STD.decode(b64.trim()) {
-                    size_bytes = bytes.len() as u64;
-                    if invite.is_none()
-                        && (mime_type.eq_ignore_ascii_case("text/calendar")
-                            || filename.to_ascii_lowercase().ends_with(".ics"))
-                    {
-                        if let Ok(ics_str) = std::str::from_utf8(&bytes) {
-                            invite = parse_ics_invite(ics_str);
+            let content = match ga.content_bytes {
+                Some(b64) => BASE64_STD.decode(b64.trim()).ok(),
+                // A link to a file in the cloud: there is nothing to download.
+                None if ga.odata_type.ends_with("referenceAttachment") => None,
+                // A forwarded mail, appointment or contact: its content is only given out
+                // as a file.
+                None => {
+                    let url = format!("{url}/{}/$value", ga.id);
+                    match graph_get_bytes(&url, &self.access_token) {
+                        Ok(bytes) => {
+                            if ga.odata_type.ends_with("itemAttachment") {
+                                let (mime, ext) = item_file_type(&bytes);
+                                mime_type = mime.into();
+                                if !filename.to_ascii_lowercase().ends_with(ext) {
+                                    filename = sanitize_filename(&format!("{filename}{ext}"));
+                                }
+                            }
+                            Some(bytes)
                         }
+                        Err(err) if err.is_final() => {
+                            warn!(error = %err.message, "attachment content is not available");
+                            None
+                        }
+                        Err(err) => return Err(err),
                     }
-                    let _ = fs::create_dir_all(&dir);
-                    let target = dir.join(format!("{idx}-{filename}"));
-                    if fs::write(&target, &bytes).is_ok() {
-                        local_path = Some(target.to_string_lossy().into_owned());
+                }
+            };
+            if let Some(bytes) = content {
+                size_bytes = bytes.len() as u64;
+                if invite.is_none()
+                    && (mime_type.eq_ignore_ascii_case("text/calendar")
+                        || filename.to_ascii_lowercase().ends_with(".ics"))
+                {
+                    if let Ok(ics_str) = std::str::from_utf8(&bytes) {
+                        invite = parse_ics_invite(ics_str);
                     }
+                }
+                let _ = fs::create_dir_all(&dir);
+                let target = dir.join(format!("{idx}-{filename}"));
+                if fs::write(&target, &bytes).is_ok() {
+                    local_path = Some(target.to_string_lossy().into_owned());
                 }
             }
 
@@ -2163,6 +2294,13 @@ impl GraphError {
             || self.message.contains("resyncRequired")
             || self.message.contains("SyncStateInvalid")
     }
+
+    /// Whether asking again gives the same answer: refused or gone, not a network problem,
+    /// an expired login, throttling or a server error.
+    fn is_final(&self) -> bool {
+        self.status
+            .is_some_and(|code| (400..500).contains(&code) && !matches!(code, 401 | 408 | 429))
+    }
 }
 
 impl From<GraphError> for CoreError {
@@ -2274,6 +2412,15 @@ fn graph_get_json_status<T: for<'de> Deserialize<'de>>(
     http::json(resp).map_err(|e| GraphError {
         status: None,
         message: tf("mail.core.graph.json_error", &[("err", &e.to_string())]),
+    })
+}
+
+/// The raw content behind a `/$value` address.
+fn graph_get_bytes(url: &str, token: &str) -> std::result::Result<Vec<u8>, GraphError> {
+    let resp = graph_request("GET", url, token, None, false)?;
+    http::bytes(resp).map_err(|e| GraphError {
+        status: None,
+        message: tf("mail.core.graph.network_error", &[("err", &e.to_string())]),
     })
 }
 
@@ -2799,6 +2946,101 @@ mod tests {
         let older = backend.load_older(&store, &dir, &folder, 50).unwrap();
         assert_eq!(older.fetched, 1);
         assert!(server.join().unwrap()[1].contains("le%202026-12-19T08:00:00Z"));
+    }
+
+    #[test]
+    fn a_partial_delta_entry_leaves_the_rest_of_the_mail_alone() {
+        use crate::http::tests::answer;
+        let dir = std::env::temp_dir();
+        let (store, folder) = graph_inbox();
+        let (base, server) = crate::http::tests::serve(vec![
+            json_answer(
+                r#"{"value":[
+                    {"id":"A","isRead":false},
+                    {"id":"A","flag":{"flagStatus":"flagged"}},
+                    {"id":"B","subject":"Neu"},
+                    {"id":"GONE","isRead":true}]}"#,
+            ),
+            json_answer(&mail_json("B", 12).replace("Mail B", "Neuer Betreff")),
+            answer("404 Not Found", "", r#"{"error":{"message":"gone"}}"#),
+        ]);
+        let backend = backend_at(base.clone());
+        for id in ["A", "B"] {
+            let gm: GraphMessage = serde_json::from_str(&mail_json(id, 12)).unwrap();
+            backend
+                .store_graph_message(&store, &dir, &folder, gm)
+                .unwrap();
+        }
+        store
+            .set_delta_link("m", &folder.id, &format!("{base}/delta"))
+            .unwrap();
+        let cached = |id: &str| store.get_message(&graph_message_id("m", id)).unwrap();
+        let before = cached("A").unwrap();
+        let summary = backend.sync_folder(&store, &dir, &folder, 10).unwrap();
+        assert_eq!((summary.fetched, summary.updated), (0, 3));
+        assert_eq!(
+            cached("A").unwrap(),
+            Message {
+                unread: true,
+                flagged: true,
+                ..before
+            }
+        );
+        let b = cached("B").unwrap();
+        assert_eq!((&b.subject[..], &b.body_text[..]), ("Neuer Betreff", "hi"));
+        assert_eq!(b.sender_email, "anna@example.com");
+        assert!(cached("GONE").is_none());
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_mail_attached_to_a_mail_is_saved_as_a_file_and_a_failed_download_is_repeated() {
+        use crate::http::tests::answer;
+        let dir = std::env::temp_dir().join(format!("vexel-graph-{}", uuid::Uuid::new_v4()));
+        let (store, folder) = graph_inbox();
+        let (base, server) = crate::http::tests::serve(vec![
+            json_answer(&format!(
+                r#"{{"value":[{}]}}"#,
+                mail_json("A", 12).replace(r#""hasAttachments":false"#, r#""hasAttachments":true"#)
+            )),
+            // The first try fails (and is not worth waiting for in this round), the next
+            // one, in the same sync, works.
+            answer("500 Internal Server Error", "", ""),
+            json_answer(
+                r##"{"value":[
+                    {"@odata.type":"#microsoft.graph.itemAttachment","id":"X1","name":"Angebot","contentType":null,"size":900},
+                    {"@odata.type":"#microsoft.graph.referenceAttachment","id":"X2","name":"Plan.xlsx","size":5}]}"##,
+            ),
+            answer(
+                "200 OK",
+                "",
+                "From: a@example.com\r\nSubject: Angebot\r\n\r\nhi",
+            ),
+        ]);
+        store
+            .set_delta_link("m", &folder.id, &format!("{base}/delta"))
+            .unwrap();
+        let backend = backend_at(base);
+        backend.sync_folder(&store, &dir, &folder, 10).unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(
+            request_lines(&seen)[3],
+            "GET /me/messages/A/attachments/X1/$value"
+        );
+        let mail = store
+            .get_message(&graph_message_id("m", "A"))
+            .unwrap()
+            .unwrap();
+        let [item, link] = &mail.attachments[..] else {
+            panic!("{:?}", mail.attachments)
+        };
+        assert_eq!(item.filename, "Angebot.eml");
+        assert_eq!(item.mime_type, "message/rfc822");
+        let saved = fs::read_to_string(item.local_path.as_ref().unwrap()).unwrap();
+        assert!(saved.contains("Subject: Angebot"));
+        assert_eq!((&link.filename[..], &link.local_path), ("Plan.xlsx", &None));
+        assert!(store.attachments_missing(&folder.id).unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
