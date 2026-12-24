@@ -147,6 +147,8 @@ auto_reply_needs_range = "For a time range, please give a start and an end"
 network_error = "Graph network error: {err}"
 json_error = "Graph JSON error: {err}"
 mailbox_settings_permission = "{err} – please sign in to the account again to grant the “MailboxSettings.ReadWrite” permission"
+attachment_too_large = "'{name}' is larger than 150 MB. Microsoft 365 does not accept attachments that large."
+protected_too_large = "This mail is too large: via Microsoft 365, signed or encrypted mails can only be about 2 MB including attachments. Please leave out attachments or make them smaller."
 
 # Microsoft sign-in (OAuth2), incl. the page the browser shows afterwards.
 [mail.core.auth]

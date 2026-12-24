@@ -281,6 +281,8 @@ pub fn fetch_profile(access_token: &str) -> Result<GraphProfile> {
 pub struct GraphBackend {
     cfg: AccountConfig,
     access_token: String,
+    /// Where the API lives: [`GRAPH_BASE`], in tests a local server.
+    base: String,
 }
 
 impl GraphBackend {
@@ -295,17 +297,23 @@ impl GraphBackend {
         Ok(Self {
             cfg: cfg.clone(),
             access_token,
+            base: GRAPH_BASE.into(),
         })
     }
 
     pub fn with_token(cfg: AccountConfig, access_token: String) -> Self {
-        Self { cfg, access_token }
+        Self {
+            cfg,
+            access_token,
+            base: GRAPH_BASE.into(),
+        }
     }
 
     pub fn test_connection(&self) -> Result<String> {
+        let base = self.base.as_str();
         let profile = fetch_profile(&self.access_token)?;
         let folders: MailFoldersResponse = graph_get_json(
-            &format!("{GRAPH_BASE}/me/mailFolders?$top=50&$select=id,displayName"),
+            &format!("{base}/me/mailFolders?$top=50&$select=id,displayName"),
             &self.access_token,
         )?;
         Ok(tnf(
@@ -317,8 +325,9 @@ impl GraphBackend {
 
     /// Reads the out-of-office settings (needs `MailboxSettings.ReadWrite`).
     pub fn get_auto_reply(&self) -> Result<AutoReplySettings> {
+        let base = self.base.as_str();
         let raw: GraphAutoReply = graph_get_json(
-            &format!("{GRAPH_BASE}/me/mailboxSettings/automaticRepliesSetting"),
+            &format!("{base}/me/mailboxSettings/automaticRepliesSetting"),
             &self.access_token,
         )
         .map_err(mailbox_settings_hint)?;
@@ -343,6 +352,7 @@ impl GraphBackend {
     }
 
     pub fn set_auto_reply(&self, settings: &AutoReplySettings) -> Result<()> {
+        let base = self.base.as_str();
         let mut inner = json!({
             "status": settings.status.as_graph_str(),
             "externalAudience": settings.external_audience.as_graph_str(),
@@ -360,7 +370,7 @@ impl GraphBackend {
             inner["scheduledEndDateTime"] = fmt(end);
         }
         graph_patch_json(
-            &format!("{GRAPH_BASE}/me/mailboxSettings"),
+            &format!("{base}/me/mailboxSettings"),
             &self.access_token,
             &json!({ "automaticRepliesSetting": inner }),
         )
@@ -369,12 +379,13 @@ impl GraphBackend {
 
     /// Creates a top-level mail folder; returns it for the local cache.
     pub fn create_folder(&self, name: &str) -> Result<Folder> {
+        let base = self.base.as_str();
         let name = name.trim();
         if name.is_empty() {
             return Err(CoreError::Backend(t("mail.core.folder_name_missing")));
         }
         let created: GraphFolder = graph_post_json_returning(
-            &format!("{GRAPH_BASE}/me/mailFolders"),
+            &format!("{base}/me/mailFolders"),
             &self.access_token,
             &json!({ "displayName": name }),
         )?;
@@ -389,12 +400,13 @@ impl GraphBackend {
     }
 
     pub fn rename_folder(&self, remote_id: &str, new_name: &str) -> Result<()> {
+        let base = self.base.as_str();
         let new_name = new_name.trim();
         if new_name.is_empty() {
             return Err(CoreError::Backend(t("mail.core.folder_name_missing")));
         }
         graph_patch_json(
-            &format!("{GRAPH_BASE}/me/mailFolders/{remote_id}"),
+            &format!("{base}/me/mailFolders/{remote_id}"),
             &self.access_token,
             &json!({ "displayName": new_name }),
         )
@@ -402,9 +414,10 @@ impl GraphBackend {
 
     /// Deletes a folder (Exchange moves it to "Gelöschte Elemente").
     pub fn delete_folder(&self, remote_id: &str) -> Result<()> {
+        let base = self.base.as_str();
         graph_request(
             "DELETE",
-            &format!("{GRAPH_BASE}/me/mailFolders/{remote_id}"),
+            &format!("{base}/me/mailFolders/{remote_id}"),
             &self.access_token,
             None,
             false,
@@ -421,7 +434,7 @@ impl GraphBackend {
     ) -> Result<SyncSummary> {
         store.upsert_account(&self.cfg.to_account())?;
 
-        let folders = self.sync_folder_list(store, GRAPH_BASE)?;
+        let folders = self.sync_folder_list(store)?;
 
         // Every folder, custom ones and junk included: server rules file mail into them. After
         // the first round each one costs a single cheap delta request.
@@ -456,11 +469,12 @@ impl GraphBackend {
         Ok(total)
     }
 
-    /// Brings the cached folder list up to date with the server's (at `base`): every folder
+    /// Brings the cached folder list up to date with the server's: every folder
     /// of the tree, nested ones included, each with the folder it lies in. Folders that are
     /// gone on the server are dropped with their mails, but only when the whole tree could
     /// be listed: a child listing that failed must not look like deleted folders.
-    fn sync_folder_list(&self, store: &MailStore, base: &str) -> Result<Vec<Folder>> {
+    fn sync_folder_list(&self, store: &MailStore) -> Result<Vec<Folder>> {
+        let base = self.base.as_str();
         // Resolve well-known folder IDs so German/English/localized mailboxes map 100% accurately
         let mut well_known_roles: Vec<(String, FolderRole)> = Vec::new();
         for (wk_name, role) in [
@@ -599,6 +613,7 @@ impl GraphBackend {
         folder: &Folder,
         max_messages: usize,
     ) -> Result<SyncSummary> {
+        let base = self.base.as_str();
         let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
         let select = MESSAGE_SELECT;
 
@@ -607,7 +622,7 @@ impl GraphBackend {
         // Future background ticks then fetch only new, modified or deleted messages.
         let primed_delta = {
             let delta_init = format!(
-                "{GRAPH_BASE}/me/mailFolders/{}/messages/delta?$deltatoken=latest&$select={}",
+                "{base}/me/mailFolders/{}/messages/delta?$deltatoken=latest&$select={}",
                 folder.remote_name, select
             );
             graph_get_json::<MessagesListResponse>(&delta_init, &self.access_token)
@@ -616,7 +631,7 @@ impl GraphBackend {
         };
 
         let url = format!(
-            "{GRAPH_BASE}/me/mailFolders/{}/messages?$top={}&$orderby=receivedDateTime%20desc&$select={}",
+            "{base}/me/mailFolders/{}/messages?$top={}&$orderby=receivedDateTime%20desc&$select={}",
             folder.remote_name, max_messages, select
         );
         let page: MessagesListResponse = graph_get_json(&url, &self.access_token)?;
@@ -668,8 +683,9 @@ impl GraphBackend {
         folder: &Folder,
         count: usize,
     ) -> Result<SyncSummary> {
+        let base = self.base.as_str();
         let mut url = format!(
-            "{GRAPH_BASE}/me/mailFolders/{}/messages?$top={}&$orderby=receivedDateTime%20desc&$select={MESSAGE_SELECT}",
+            "{base}/me/mailFolders/{}/messages?$top={}&$orderby=receivedDateTime%20desc&$select={MESSAGE_SELECT}",
             folder.remote_name,
             count.clamp(1, 100)
         );
@@ -701,6 +717,7 @@ impl GraphBackend {
         query: &str,
         top: usize,
     ) -> Result<SyncSummary> {
+        let base = self.base.as_str();
         // Graph's $search speaks KQL: sender, recipient and subject operators carry over.
         let terms = crate::store::ServerSearchTerms::parse(query);
         if terms.is_empty() {
@@ -735,7 +752,7 @@ impl GraphBackend {
             })
             .collect();
         let url = format!(
-            "{GRAPH_BASE}/me/messages?$search={encoded}&$top={}&$select={MESSAGE_SELECT},parentFolderId",
+            "{base}/me/messages?$search={encoded}&$top={}&$select={MESSAGE_SELECT},parentFolderId",
             top.clamp(1, 250)
         );
         let page: MessagesListResponse = graph_get_json(&url, &self.access_token)?;
@@ -898,7 +915,8 @@ impl GraphBackend {
         local_msg_id: &str,
         attachments_dir: &Path,
     ) -> Result<(Vec<Attachment>, Option<MeetingInvite>)> {
-        let url = format!("{GRAPH_BASE}/me/messages/{remote_msg_id}/attachments");
+        let base = self.base.as_str();
+        let url = format!("{base}/me/messages/{remote_msg_id}/attachments");
         let resp: AttachmentsResponse = graph_get_json(&url, &self.access_token)?;
         let mut out = Vec::new();
         let mut invite: Option<MeetingInvite> = None;
@@ -960,12 +978,14 @@ impl GraphBackend {
     }
 
     pub fn set_read_remote(&self, remote_id: &str, read: bool) -> Result<()> {
-        let url = format!("{GRAPH_BASE}/me/messages/{remote_id}");
+        let base = self.base.as_str();
+        let url = format!("{base}/me/messages/{remote_id}");
         graph_patch_json(&url, &self.access_token, &json!({ "isRead": read }))
     }
 
     pub fn set_flagged_remote(&self, remote_id: &str, flagged: bool) -> Result<()> {
-        let url = format!("{GRAPH_BASE}/me/messages/{remote_id}");
+        let base = self.base.as_str();
+        let url = format!("{base}/me/messages/{remote_id}");
         let status = if flagged { "flagged" } else { "notFlagged" };
         graph_patch_json(
             &url,
@@ -984,7 +1004,8 @@ impl GraphBackend {
         remote_id: &str,
         dest: &Folder,
     ) -> Result<()> {
-        let url = format!("{GRAPH_BASE}/me/messages/{remote_id}/move");
+        let base = self.base.as_str();
+        let url = format!("{base}/me/messages/{remote_id}/move");
         let moved: GraphMessage = graph_post_json_returning(
             &url,
             &self.access_token,
@@ -998,6 +1019,7 @@ impl GraphBackend {
     /// mail goes out via `createReply`, so Exchange sets In-Reply-To/References and keeps the
     /// conversation together; if the original is gone, it falls back to a plain `sendMail`.
     pub fn send_mail(&self, draft: &OutgoingDraft, reply_to_remote: Option<&str>) -> Result<()> {
+        let base = self.base.as_str();
         if draft.to.is_empty() {
             return Err(CoreError::Backend(t("mail.core.no_recipient")));
         }
@@ -1005,9 +1027,9 @@ impl GraphBackend {
             // Graph can't sign/encrypt; it sends a ready-made MIME message as is.
             return self.send_mime(draft);
         }
-        let (mut msg_obj, graph_attachments) = draft_payload(draft, false)?;
+        let (mut msg_obj, attachments) = draft_payload(draft, false)?;
         if let Some(remote_id) = reply_to_remote.filter(|id| !id.is_empty()) {
-            match self.send_as_reply(remote_id, &msg_obj, &graph_attachments) {
+            match self.send_as_reply(remote_id, &msg_obj, &attachments) {
                 Ok(()) => {
                     info!(account = %self.cfg.id, to = ?draft.to, "Exchange 365 reply sent");
                     return Ok(());
@@ -1018,17 +1040,20 @@ impl GraphBackend {
                 Err(ReplyError::Failed(err)) => return Err(err),
             }
         }
-        if !graph_attachments.is_empty() {
-            msg_obj["attachments"] = serde_json::Value::Array(graph_attachments);
+        if attachments.iter().map(|a| a.data.len()).sum::<usize>() > GRAPH_DIRECT_BYTES {
+            // Too much for one request: build the mail as a draft, file by file.
+            let id = self.create_draft(&msg_obj, &attachments)?;
+            self.send_created(&id)?;
+        } else {
+            if !attachments.is_empty() {
+                msg_obj["attachments"] = attachments.iter().map(GraphUpload::to_json).collect();
+            }
+            let payload = json!({
+                "message": msg_obj,
+                "saveToSentItems": true
+            });
+            graph_post_json(&format!("{base}/me/sendMail"), &self.access_token, &payload)?;
         }
-
-        let payload = json!({
-            "message": msg_obj,
-            "saveToSentItems": true
-        });
-
-        let url = format!("{GRAPH_BASE}/me/sendMail");
-        graph_post_json(&url, &self.access_token, &payload)?;
         info!(account = %self.cfg.id, to = ?draft.to, attachments = draft.attachments.len(), "Exchange 365 Graph mail sent");
         Ok(())
     }
@@ -1036,12 +1061,16 @@ impl GraphBackend {
     /// Sends `draft` as a MIME message built here (OpenPGP / S/MIME): `POST /me/sendMail`
     /// with the base64 MIME text; Exchange keeps a copy in Sent Items.
     fn send_mime(&self, draft: &OutgoingDraft) -> Result<()> {
+        let base = self.base.as_str();
         let email = crate::imap_backend::build_mime_message(&self.cfg, draft, None, false)?;
         let b64 = BASE64_STD.encode(email.formatted());
+        if b64.len() > GRAPH_MAX_REQUEST {
+            return Err(CoreError::Backend(t("mail.core.graph.protected_too_large")));
+        }
         let auth = format!("Bearer {}", self.access_token);
         let resp = http::send(
             "POST",
-            &format!("{GRAPH_BASE}/me/sendMail"),
+            &format!("{base}/me/sendMail"),
             &[("Authorization", &auth), ("Content-Type", "text/plain")],
             Some(b64.as_bytes()),
         );
@@ -1064,31 +1093,86 @@ impl GraphBackend {
     /// Creates `draft` in the mailbox's Drafts folder (`POST /me/messages`), attachments
     /// included, so it can be continued here or in Outlook.
     pub fn save_draft(&self, draft: &OutgoingDraft) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Created {
-            id: String,
-        }
         let (msg_obj, attachments) = draft_payload(draft, true)?;
-        let created: Created = graph_post_json_returning(
-            &format!("{GRAPH_BASE}/me/messages"),
+        self.create_draft(&msg_obj, &attachments).map(|_| ())
+    }
+
+    /// Creates a mail in Drafts with its attachments and returns its id. Nothing half-built
+    /// stays behind on an error.
+    fn create_draft(
+        &self,
+        msg_obj: &serde_json::Value,
+        attachments: &[GraphUpload],
+    ) -> Result<String> {
+        let base = self.base.as_str();
+        let created: CreatedMessage =
+            graph_post_json_returning(&format!("{base}/me/messages"), &self.access_token, msg_obj)?;
+        self.attach_all(&created.id, attachments)?;
+        Ok(created.id)
+    }
+
+    /// Adds `attachments` to the draft `remote_id`; on an error the draft is deleted.
+    fn attach_all(&self, remote_id: &str, attachments: &[GraphUpload]) -> Result<()> {
+        let res = attachments
+            .iter()
+            .try_for_each(|att| self.attach(remote_id, att));
+        if res.is_err() {
+            let _ = self.delete_remote(remote_id);
+        }
+        res
+    }
+
+    /// Adds one attachment to a draft: small ones in one request, larger ones in pieces
+    /// through an upload session (Graph refuses them otherwise).
+    fn attach(&self, remote_id: &str, att: &GraphUpload) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Session {
+            #[serde(rename = "uploadUrl")]
+            upload_url: String,
+        }
+        let base = self.base.as_str();
+        let url = format!("{base}/me/messages/{remote_id}/attachments");
+        if att.data.len() <= GRAPH_DIRECT_BYTES {
+            return graph_post_json(&url, &self.access_token, &att.to_json());
+        }
+        let session: Session = graph_post_json_returning(
+            &format!("{url}/createUploadSession"),
             &self.access_token,
-            &msg_obj,
+            &json!({ "AttachmentItem": att.to_upload_item() }),
         )?;
-        let url = format!("{GRAPH_BASE}/me/messages/{}", created.id);
-        for att in &attachments {
-            if let Err(err) =
-                graph_post_json(&format!("{url}/attachments"), &self.access_token, att)
-            {
-                let _ = graph_request("DELETE", &url, &self.access_token, None, false);
-                return Err(err);
-            }
+        let total = att.data.len();
+        let mut start = 0;
+        for piece in att.data.chunks(GRAPH_UPLOAD_PIECE) {
+            let end = start + piece.len();
+            upload_piece(
+                &session.upload_url,
+                piece,
+                &format!("bytes {start}-{}/{total}", end - 1),
+            )?;
+            start = end;
         }
         Ok(())
     }
 
+    /// Sends the draft `remote_id`; if that fails, the draft is deleted (the caller still
+    /// has the mail and may send it again).
+    fn send_created(&self, remote_id: &str) -> Result<()> {
+        let base = self.base.as_str();
+        let res = graph_post_json(
+            &format!("{base}/me/messages/{remote_id}/send"),
+            &self.access_token,
+            &serde_json::Value::Null,
+        );
+        if res.is_err() {
+            let _ = self.delete_remote(remote_id);
+        }
+        res
+    }
+
     /// Permanently deletes one message (e.g. a draft that was sent or replaced).
     pub fn delete_remote(&self, remote_id: &str) -> Result<()> {
-        let url = format!("{GRAPH_BASE}/me/messages/{remote_id}");
+        let base = self.base.as_str();
+        let url = format!("{base}/me/messages/{remote_id}");
         graph_request("DELETE", &url, &self.access_token, None, false)?;
         Ok(())
     }
@@ -1097,35 +1181,18 @@ impl GraphBackend {
         &self,
         remote_id: &str,
         msg_obj: &serde_json::Value,
-        attachments: &[serde_json::Value],
+        attachments: &[GraphUpload],
     ) -> std::result::Result<(), ReplyError> {
-        #[derive(Deserialize)]
-        struct Created {
-            id: String,
-        }
-        let token = &self.access_token;
-        let created: Created = graph_post_json_returning(
-            &format!("{GRAPH_BASE}/me/messages/{remote_id}/createReply"),
-            token,
+        let base = self.base.as_str();
+        let created: CreatedMessage = graph_post_json_returning(
+            &format!("{base}/me/messages/{remote_id}/createReply"),
+            &self.access_token,
             &json!({ "message": msg_obj }),
         )
         .map_err(ReplyError::NoDraft)?;
-        let draft_url = format!("{GRAPH_BASE}/me/messages/{}", created.id);
-        let res = (|| {
-            for att in attachments {
-                graph_post_json(&format!("{draft_url}/attachments"), token, att)?;
-            }
-            graph_post_json(
-                &format!("{draft_url}/send"),
-                token,
-                &serde_json::Value::Null,
-            )
-        })();
-        if res.is_err() {
-            // Don't leave a half-built reply in the user's Drafts folder.
-            let _ = graph_request("DELETE", &draft_url, token, None, false);
-        }
-        res.map_err(ReplyError::Failed)
+        self.attach_all(&created.id, attachments)
+            .and_then(|()| self.send_created(&created.id))
+            .map_err(ReplyError::Failed)
     }
 
     // -----------------------------------------------------------------------
@@ -1134,6 +1201,7 @@ impl GraphBackend {
 
     /// Synchronizes calendar events for the window `[now - 60d, now + 365d]` into SQLite.
     pub fn sync_calendar(&self, store: &MailStore) -> Result<usize> {
+        let base = self.base.as_str();
         let window_start = (Utc::now() - Duration::days(60))
             .date_naive()
             .and_hms_opt(0, 0, 0)
@@ -1147,7 +1215,7 @@ impl GraphBackend {
         let start = window_start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let end = window_end.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let url = format!(
-            "{GRAPH_BASE}/me/calendarView?startDateTime={start}&endDateTime={end}&$top=250&$orderby=start/dateTime&$select=id,subject,start,end,location,organizer,isAllDay,responseStatus,bodyPreview,onlineMeeting,onlineMeetingUrl,isReminderOn,reminderMinutesBeforeStart"
+            "{base}/me/calendarView?startDateTime={start}&endDateTime={end}&$top=250&$orderby=start/dateTime&$select=id,subject,start,end,location,organizer,isAllDay,responseStatus,bodyPreview,onlineMeeting,onlineMeetingUrl,isReminderOn,reminderMinutesBeforeStart"
         );
         let (items, complete): (Vec<GraphEventItem>, _) =
             graph_get_all(&url, &self.access_token, true, 20)?;
@@ -1227,6 +1295,7 @@ impl GraphBackend {
     }
 
     pub fn create_event(&self, store: &MailStore, draft: &NewEventDraft) -> Result<CalendarEvent> {
+        let base = self.base.as_str();
         let attendees: Vec<serde_json::Value> = draft
             .attendees
             .iter()
@@ -1237,7 +1306,7 @@ impl GraphBackend {
                 })
             })
             .collect();
-        let url = format!("{GRAPH_BASE}/me/events");
+        let url = format!("{base}/me/events");
         // A series is anchored in this machine's time zone so it keeps its wall-clock time
         // across DST switches; should Graph not know the zone's name, it goes in UTC.
         let zone = (draft.recurrence != RecurrenceRule::None && !draft.all_day)
@@ -1308,7 +1377,8 @@ impl GraphBackend {
         original: &CalendarEvent,
         draft: &NewEventDraft,
     ) -> Result<CalendarEvent> {
-        let url = format!("{GRAPH_BASE}/me/events/{}", original.remote_id);
+        let base = self.base.as_str();
+        let url = format!("{base}/me/events/{}", original.remote_id);
         let mut payload = serde_json::Map::new();
         if draft.title.trim() != original.title.trim() {
             payload.insert("subject".into(), json!(draft.title.trim()));
@@ -1384,7 +1454,8 @@ impl GraphBackend {
     }
 
     pub fn delete_event(&self, store: &MailStore, event_id: &str, remote_id: &str) -> Result<()> {
-        let url = format!("{GRAPH_BASE}/me/events/{remote_id}");
+        let base = self.base.as_str();
+        let url = format!("{base}/me/events/{remote_id}");
         graph_request("DELETE", &url, &self.access_token, None, false)?;
         store.delete_event(event_id)?;
         Ok(())
@@ -1395,20 +1466,22 @@ impl GraphBackend {
         remote_event_id: &str,
         status: EventResponseStatus,
     ) -> Result<()> {
+        let base = self.base.as_str();
         let action = match status {
             EventResponseStatus::Accepted => "accept",
             EventResponseStatus::Tentative => "tentativelyAccept",
             EventResponseStatus::Declined => "decline",
             _ => return Ok(()),
         };
-        let url = format!("{GRAPH_BASE}/me/events/{remote_event_id}/{action}");
+        let url = format!("{base}/me/events/{remote_event_id}/{action}");
         graph_post_json(&url, &self.access_token, &json!({ "sendResponse": true }))
     }
 
     /// Synchronizes personal contacts (`GET /me/contacts`) into SQLite.
     pub fn sync_contacts(&self, store: &MailStore) -> Result<usize> {
+        let base = self.base.as_str();
         let url = format!(
-            "{GRAPH_BASE}/me/contacts?$top=200&$select=id,displayName,emailAddresses,mobilePhone,businessPhones,companyName,jobTitle,personalNotes"
+            "{base}/me/contacts?$top=200&$select=id,displayName,emailAddresses,mobilePhone,businessPhones,companyName,jobTitle,personalNotes"
         );
         let (items, complete): (Vec<GraphContactItem>, _) =
             graph_get_all(&url, &self.access_token, false, 20)?;
@@ -1469,10 +1542,11 @@ impl GraphBackend {
         ct: &Contact,
         original: Option<&Contact>,
     ) -> Result<Contact> {
+        let base = self.base.as_str();
         let (given, surname) = split_person_name(ct.display_name.trim());
         let saved = if ct.source == ContactSource::Graph && !ct.remote_id.is_empty() {
             let original = original.unwrap_or(ct);
-            let url = format!("{GRAPH_BASE}/me/contacts/{}", ct.remote_id);
+            let url = format!("{base}/me/contacts/{}", ct.remote_id);
             let changed = |a: &str, b: &str| a.trim() != b.trim();
             let mut payload = serde_json::Map::new();
             if changed(&original.display_name, &ct.display_name) {
@@ -1573,7 +1647,7 @@ impl GraphBackend {
                 "jobTitle": ct.job_title.trim(),
                 "personalNotes": ct.notes.trim(),
             });
-            let url = format!("{GRAPH_BASE}/me/contacts");
+            let url = format!("{base}/me/contacts");
             let created: GraphContactItem =
                 graph_post_json_returning(&url, &self.access_token, &payload)?;
             Contact {
@@ -1595,8 +1669,9 @@ impl GraphBackend {
         contact_id: &str,
         remote_id: &str,
     ) -> Result<()> {
+        let base = self.base.as_str();
         if !remote_id.is_empty() {
-            let url = format!("{GRAPH_BASE}/me/contacts/{remote_id}");
+            let url = format!("{base}/me/contacts/{remote_id}");
             graph_request("DELETE", &url, &self.access_token, None, false)?;
         }
         store.delete_contact(contact_id)?;
@@ -1676,11 +1751,113 @@ struct GraphContactItem {
     personal_notes: Option<String>,
 }
 
-/// Graph `message` JSON (subject, body, recipients) and `fileAttachment`s of a draft.
+/// The id of a message Graph just created.
+#[derive(Debug, Deserialize)]
+struct CreatedMessage {
+    id: String,
+}
+
+/// What goes into one request at most (Graph refuses more than 4 MB, files count with their
+/// base64 form, a third larger, and the text comes on top): the files of a mail sent in one
+/// piece, or one file.
+const GRAPH_DIRECT_BYTES: usize = 2_700_000;
+const GRAPH_MAX_REQUEST: usize = 4_000_000;
+/// The largest file an upload session takes.
+const GRAPH_MAX_ATTACHMENT: usize = 150_000_000;
+/// How much one request of an upload session carries (below 4 MB, a multiple of 320 KiB).
+const GRAPH_UPLOAD_PIECE: usize = 10 * 320 * 1024;
+
+/// A file on its way into a mail.
+struct GraphUpload {
+    name: String,
+    data: Vec<u8>,
+    /// Type and content id of a picture the HTML body shows.
+    inline: Option<(String, String)>,
+}
+
+impl GraphUpload {
+    /// As `fileAttachment` with its content.
+    fn to_json(&self) -> serde_json::Value {
+        let mut v = json!({
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": self.name,
+            "contentBytes": BASE64_STD.encode(&self.data)
+        });
+        if let Some((mime, cid)) = &self.inline {
+            v["contentType"] = json!(mime);
+            v["isInline"] = json!(true);
+            v["contentId"] = json!(cid);
+        }
+        v
+    }
+
+    /// As the `attachmentItem` an upload session is opened with.
+    fn to_upload_item(&self) -> serde_json::Value {
+        let mut v = json!({
+            "attachmentType": "file",
+            "name": self.name,
+            "size": self.data.len()
+        });
+        if let Some((mime, cid)) = &self.inline {
+            v["contentType"] = json!(mime);
+            v["isInline"] = json!(true);
+            v["contentId"] = json!(cid);
+        }
+        v
+    }
+}
+
+/// `PUT`s one piece of a file to an upload session. The address itself is the permission:
+/// it may lie on another host, so the access token is not sent along.
+fn upload_piece(url: &str, piece: &[u8], range: &str) -> Result<()> {
+    let headers = [
+        ("Content-Type", "application/octet-stream"),
+        ("Content-Range", range),
+    ];
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match http::send("PUT", url, &headers, Some(piece)) {
+            Ok(_) => return Ok(()),
+            Err(HttpError::Status(code, r)) => {
+                if let Some(wait) = retry_wait(code, &r, attempt) {
+                    std::thread::sleep(wait);
+                    continue;
+                }
+                return Err(CoreError::Backend(format!(
+                    "Microsoft Graph PUT HTTP {code}: {}",
+                    extract_graph_error(&http::text(r).unwrap_or_default())
+                )));
+            }
+            Err(err) => {
+                return Err(CoreError::Backend(tf(
+                    "mail.core.graph.network_error",
+                    &[("err", &err.to_string())],
+                )))
+            }
+        }
+    }
+}
+
+/// How long to wait before attempt `attempt + 1` when Graph is throttling or briefly
+/// unavailable; `None` when trying again is no use.
+fn retry_wait(code: u16, resp: &http::Response, attempt: u32) -> Option<std::time::Duration> {
+    if !matches!(code, 429 | 503 | 504) || attempt >= GRAPH_MAX_ATTEMPTS {
+        return None;
+    }
+    let secs = http::header(resp, "Retry-After")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(2u64.pow(attempt))
+        .min(GRAPH_MAX_RETRY_WAIT_SECS);
+    warn!(code, wait = secs, "Microsoft Graph throttled, retrying");
+    Some(std::time::Duration::from_secs(secs))
+}
+
+/// Graph `message` JSON (subject, body, recipients) and the files of a draft.
 fn draft_payload(
     draft: &OutgoingDraft,
     for_draft: bool,
-) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+) -> Result<(serde_json::Value, Vec<GraphUpload>)> {
     let to_recipients: Vec<serde_json::Value> = draft
         .to
         .iter()
@@ -1710,38 +1887,39 @@ fn draft_payload(
         None => ("Text", body.plain.clone()),
     };
 
-    let mut graph_attachments: Vec<serde_json::Value> = body
+    let mut attachments: Vec<GraphUpload> = body
         .images
         .iter()
-        .map(|img| {
-            json!({
-                "@odata.type": "#microsoft.graph.fileAttachment",
-                "name": img.filename,
-                "contentType": img.mime,
-                "contentBytes": BASE64_STD.encode(&img.data),
-                "isInline": true,
-                "contentId": img.cid
-            })
+        .map(|img| GraphUpload {
+            name: img.filename.clone(),
+            data: img.data.clone(),
+            inline: Some((img.mime.to_string(), img.cid.clone())),
         })
         .collect();
     for path_str in &draft.attachments {
         let p = Path::new(path_str);
-        let bytes = fs::read(p).map_err(|e| {
+        let data = fs::read(p).map_err(|e| {
             CoreError::Backend(tf(
                 "mail.core.attachment_unreadable",
                 &[("path", path_str), ("err", &e.to_string())],
             ))
         })?;
-        let fname = p
+        let name = p
             .file_name()
             .and_then(|n| n.to_str())
             .map(sanitize_filename)
             .unwrap_or_else(|| t("mail.core.attachment_fallback_name"));
-        graph_attachments.push(json!({
-            "@odata.type": "#microsoft.graph.fileAttachment",
-            "name": fname,
-            "contentBytes": BASE64_STD.encode(&bytes)
-        }));
+        if data.len() > GRAPH_MAX_ATTACHMENT {
+            return Err(CoreError::Backend(tf(
+                "mail.core.graph.attachment_too_large",
+                &[("name", &name)],
+            )));
+        }
+        attachments.push(GraphUpload {
+            name,
+            data,
+            inline: None,
+        });
     }
 
     let msg_obj = json!({
@@ -1755,7 +1933,7 @@ fn draft_payload(
         "bccRecipients": bcc_recipients,
         "replyTo": reply_to
     });
-    Ok((msg_obj, graph_attachments))
+    Ok((msg_obj, attachments))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1993,13 +2171,8 @@ fn graph_request(
         match http::send(method, url, &headers, body.as_deref()) {
             Ok(ok) => return Ok(ok),
             Err(HttpError::Status(code, r)) => {
-                if matches!(code, 429 | 503 | 504) && attempt < GRAPH_MAX_ATTEMPTS {
-                    let wait = http::header(&r, "Retry-After")
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .unwrap_or(2u64.pow(attempt))
-                        .min(GRAPH_MAX_RETRY_WAIT_SECS);
-                    warn!(code, wait, "Microsoft Graph throttled, retrying");
-                    std::thread::sleep(std::time::Duration::from_secs(wait));
+                if let Some(wait) = retry_wait(code, &r, attempt) {
+                    std::thread::sleep(wait);
                     continue;
                 }
                 let txt = http::text(r).unwrap_or_default();
@@ -2367,7 +2540,8 @@ mod tests {
         });
 
         let cfg = AccountConfig::new_exchange365("m", "Me", "me@example.org", "tenant", "client");
-        let backend = GraphBackend::with_token(cfg.clone(), "token".into());
+        let mut backend = GraphBackend::with_token(cfg.clone(), "token".into());
+        backend.base = base;
         let store = MailStore::open_in_memory().unwrap();
         store.upsert_account(&cfg.to_account()).unwrap();
         let cached = |remote: &str, name: &str| Folder {
@@ -2423,7 +2597,7 @@ mod tests {
             .set_delta_link("m", &sub.id, "https://graph.example/delta")
             .unwrap();
 
-        let folders = backend.sync_folder_list(&store, &base).unwrap();
+        let folders = backend.sync_folder_list(&store).unwrap();
         let listed: Vec<(&str, FolderRole)> = folders
             .iter()
             .map(|f| (f.remote_name.as_str(), f.role))
@@ -2462,7 +2636,7 @@ mod tests {
         assert_eq!(parents[&sub.id], graph_folder_id("m", "IN"));
 
         // Round 2: the child listing fails. What it would have named is not "deleted".
-        let folders = backend.sync_folder_list(&store, &base).unwrap();
+        let folders = backend.sync_folder_list(&store).unwrap();
         assert_eq!(folders.len(), 2, "only what could be listed is synced");
         assert!(ids(&store).contains(&sub.id));
         assert!(store.get_message("in-sub").unwrap().is_some());
@@ -2471,6 +2645,104 @@ mod tests {
             graph_folder_id("m", "IN")
         );
         assert_eq!(server.join().unwrap().len(), 16);
+    }
+
+    /// A backend that talks to the scripted server at `base`.
+    fn backend_at(base: String) -> GraphBackend {
+        let cfg = AccountConfig::new_exchange365("m", "Me", "me@example.org", "tenant", "client");
+        GraphBackend {
+            base,
+            ..GraphBackend::with_token(cfg, "token".into())
+        }
+    }
+
+    /// Method and path of each request.
+    fn request_lines(seen: &[String]) -> Vec<String> {
+        seen.iter()
+            .map(|r| r.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    fn draft_with_file(name: &str, size: usize) -> (std::path::PathBuf, OutgoingDraft) {
+        let dir = std::env::temp_dir().join(format!("vexel-graph-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(name);
+        fs::write(&file, vec![b'x'; size]).unwrap();
+        let draft = OutgoingDraft {
+            account_id: "m".into(),
+            to: vec!["bob@example.de".into()],
+            subject: "Plan".into(),
+            body_text: "Anbei".into(),
+            attachments: vec![file.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        (dir, draft)
+    }
+
+    #[test]
+    fn a_large_attachment_goes_up_in_pieces() {
+        use crate::http::tests::answer;
+        let size = GRAPH_UPLOAD_PIECE + 1000;
+        let (dir, draft) = draft_with_file("plan.pdf", size);
+        let (base, server) = crate::http::tests::serve_with(|base| {
+            vec![
+                json_answer(r#"{"id":"D1"}"#),
+                json_answer(&format!(r#"{{"uploadUrl":"{base}/upload?t=1"}}"#)),
+                json_answer("{}"),
+                answer("201 Created", "", ""),
+                answer("202 Accepted", "", ""),
+            ]
+        });
+        backend_at(base).send_mail(&draft, None).unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(
+            request_lines(&seen),
+            [
+                "POST /me/messages",
+                "POST /me/messages/D1/attachments/createUploadSession",
+                "PUT /upload?t=1",
+                "PUT /upload?t=1",
+                "POST /me/messages/D1/send",
+            ]
+        );
+        assert!(!seen[0].contains("attachments"), "not in the first request");
+        assert!(seen[1].contains(&format!(r#""size":{size}"#)));
+        let first = seen[2].to_ascii_lowercase();
+        assert!(first.contains(&format!(
+            "content-range: bytes 0-{}/{size}",
+            GRAPH_UPLOAD_PIECE - 1
+        )));
+        assert!(!first.contains("authorization"), "the address is enough");
+        assert!(seen[3].to_ascii_lowercase().contains(&format!(
+            "content-range: bytes {GRAPH_UPLOAD_PIECE}-{}/{size}",
+            size - 1
+        )));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_small_attachment_goes_along_and_a_failed_upload_leaves_no_draft() {
+        use crate::http::tests::answer;
+        let (dir, draft) = draft_with_file("plan.pdf", 1000);
+        let (base, server) = crate::http::tests::serve(vec![answer("202 Accepted", "", "")]);
+        backend_at(base).send_mail(&draft, None).unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(request_lines(&seen), ["POST /me/sendMail"]);
+        assert!(seen[0].contains("contentBytes"));
+        let _ = fs::remove_dir_all(dir);
+
+        let (dir, draft) = draft_with_file("plan.pdf", GRAPH_DIRECT_BYTES + 1);
+        let (base, server) = crate::http::tests::serve(vec![
+            json_answer(r#"{"id":"D1"}"#),
+            answer("403 Forbidden", "", r#"{"error":{"message":"no"}}"#),
+            answer("204 No Content", "", ""),
+        ]);
+        assert!(backend_at(base).save_draft(&draft).is_err());
+        assert_eq!(
+            request_lines(&server.join().unwrap())[2],
+            "DELETE /me/messages/D1"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
