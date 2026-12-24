@@ -873,10 +873,13 @@ impl MailApp {
     }
 
     /// Replying to an encrypted mail: encrypt the answer too, if the account can.
-    pub(super) fn inherit_encryption(&mut self, msg: &Message) {
-        if msg.crypto.as_ref().is_some_and(|c| c.encrypted)
+    pub(super) fn answer_encrypted(&self, msg: &Message) -> bool {
+        msg.crypto.as_ref().is_some_and(|c| c.encrypted)
             && self.crypto_label_for(&msg.account_id).is_some()
-        {
+    }
+
+    pub(super) fn inherit_encryption(&mut self, msg: &Message) {
+        if self.answer_encrypted(msg) {
             self.compose.encrypt = true;
             self.compose.sign = true;
         }
@@ -1497,6 +1500,20 @@ pub(crate) fn read_compose_autosave() -> Option<OutgoingDraft> {
     serde_json::from_slice::<OutgoingDraft>(&raw)
         .ok()
         .filter(OutgoingDraft::has_content)
+}
+
+/// The mail that the quick reply field below `msg` sends.
+pub(super) fn quick_reply_draft(msg: &Message, body: String, encrypt: bool) -> OutgoingDraft {
+    OutgoingDraft {
+        account_id: msg.account_id.clone(),
+        to: msg.reply_addresses(),
+        subject: vexel_mail_core::model::reply_subject(&msg.subject),
+        body_text: body,
+        in_reply_to: Some(msg.id.clone()),
+        sign: encrypt,
+        encrypt,
+        ..Default::default()
+    }
 }
 
 /// The saved draft `id` with everything it was written with, to continue it in compose, and how

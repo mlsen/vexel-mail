@@ -64,6 +64,24 @@ fn a_continued_draft_keeps_everything_it_was_written_with() {
     assert!(continued_draft(&store, &id).unwrap().is_none());
 }
 
+/// The quick reply to an encrypted mail goes out encrypted, like one from the compose window.
+#[test]
+fn a_quick_reply_is_encrypted_like_any_other() {
+    use super::quick_reply_draft;
+    use vexel_mail_core::{fixtures::seed_mailbox, FolderSelection, ListFilter, MailStore};
+    let store = MailStore::open_in_memory().unwrap();
+    seed_mailbox(&store).unwrap();
+    let inbox = FolderSelection::UnifiedInbox;
+    let mails = store.query_message_headers(&inbox, ListFilter::All, "");
+    let msg = &mails.unwrap()[0].0;
+    let secret = quick_reply_draft(msg, "Ja".into(), true);
+    assert!(secret.encrypt && secret.sign);
+    assert_eq!(secret.to, msg.reply_addresses());
+    assert_eq!(secret.in_reply_to.as_deref(), Some(msg.id.as_str()));
+    let plain = quick_reply_draft(msg, "Ja".into(), false);
+    assert!(!plain.encrypt && !plain.sign);
+}
+
 /// A rejected mail waits in the outbox until compose has it on disk.
 #[test]
 fn a_failed_mail_leaves_the_outbox_only_for_the_autosave() {

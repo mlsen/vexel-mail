@@ -30,10 +30,10 @@ use crate::worker::{
 
 use super::{
     continued_draft, datetime_field_text, due_reminders, local_to_utc, parse_local_date,
-    parse_local_datetime, reminder_text, remove_compose_autosave, run_native_file_picker,
-    take_from_outbox, write_compose_autosave, write_private_preview, FailedDraft, MailApp,
-    PendingSend, PickerResult, UndoBatch, COMPOSE_AUTOSAVE_INTERVAL, OUTBOX_RETRY_INTERVAL,
-    UNDO_WINDOW,
+    parse_local_datetime, quick_reply_draft, reminder_text, remove_compose_autosave,
+    run_native_file_picker, take_from_outbox, write_compose_autosave, write_private_preview,
+    FailedDraft, MailApp, PendingSend, PickerResult, UndoBatch, COMPOSE_AUTOSAVE_INTERVAL,
+    OUTBOX_RETRY_INTERVAL, UNDO_WINDOW,
 };
 
 impl MailApp {
@@ -615,16 +615,7 @@ impl MailApp {
         let Some(msg) = self.selected_message().cloned() else {
             return;
         };
-        let subject = vexel_mail_core::model::reply_subject(&msg.subject);
-        let draft = OutgoingDraft {
-            account_id: msg.account_id.clone(),
-            to: msg.reply_addresses(),
-            cc: vec![],
-            subject,
-            body_text: body,
-            in_reply_to: Some(msg.id.clone()),
-            ..Default::default()
-        };
+        let draft = quick_reply_draft(&msg, body, self.answer_encrypted(&msg));
         self.quick_reply_input.clear();
         self.focus = FocusTarget::None;
         let label = tf(
