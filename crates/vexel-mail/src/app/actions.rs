@@ -29,10 +29,11 @@ use crate::worker::{
 };
 
 use super::{
-    datetime_field_text, due_reminders, local_to_utc, parse_local_date, parse_local_datetime,
-    reminder_text, remove_compose_autosave, run_native_file_picker, take_from_outbox,
-    write_compose_autosave, write_private_preview, FailedDraft, MailApp, PendingSend, PickerResult,
-    UndoBatch, COMPOSE_AUTOSAVE_INTERVAL, OUTBOX_RETRY_INTERVAL, UNDO_WINDOW,
+    continued_draft, datetime_field_text, due_reminders, local_to_utc, parse_local_date,
+    parse_local_datetime, reminder_text, remove_compose_autosave, run_native_file_picker,
+    take_from_outbox, write_compose_autosave, write_private_preview, FailedDraft, MailApp,
+    PendingSend, PickerResult, UndoBatch, COMPOSE_AUTOSAVE_INTERVAL, OUTBOX_RETRY_INTERVAL,
+    UNDO_WINDOW,
 };
 
 impl MailApp {
@@ -324,44 +325,40 @@ impl MailApp {
 
     /// Opens a saved draft (server or local) in compose to continue it.
     pub(super) fn open_compose_edit_draft(&mut self) {
-        let Some(msg) = self.selected_message().cloned() else {
+        let Some(id) = self.selected_message().map(|m| m.id.clone()) else {
             return;
+        };
+        let (draft, missing) = match continued_draft(&self.store, &id) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                // Replaced meanwhile, e.g. by the copy the server now has.
+                self.reload_from_store();
+                self.set_status(t("mail.app.compose.draft_gone"));
+                return;
+            }
+            Err(err) => {
+                self.set_status(tf(
+                    "mail.app.compose.draft_open_failed",
+                    &[("err", &err.to_string())],
+                ));
+                return;
+            }
         };
         let account = self
             .accounts
             .iter()
-            .find(|a| a.id == msg.account_id)
+            .find(|a| a.id == draft.account_id)
             .cloned();
-        let draft = OutgoingDraft {
-            account_id: msg.account_id.clone(),
-            to: msg.recipients.clone(),
-            cc: vec![],
-            subject: msg.subject.trim().to_string(),
-            body_text: msg.body_text.clone(),
-            in_reply_to: None,
-            bcc: vec![],
-            reply_to: None,
-            html_signature: None,
-            sign: false,
-            encrypt: false,
-            attachments: msg
-                .attachments
-                .iter()
-                .filter_map(|a| a.local_path.clone())
-                .filter(|p| std::path::Path::new(p).is_file())
-                .collect(),
-            draft_id: Some(msg.id.clone()),
-        };
         self.compose.restore_draft(&draft, account.as_ref());
-        if vexel_mail_core::model::is_no_subject_label(&draft.subject) {
-            self.compose.subject.clear();
-        }
         self.focus = if draft.to.is_empty() {
             FocusTarget::ComposeTo
         } else {
             FocusTarget::ComposeBody
         };
         self.compose.mark_pristine();
+        if missing > 0 {
+            self.set_status(tn("mail.app.compose.draft_files_missing", missing));
+        }
         self.dirty = true;
     }
 

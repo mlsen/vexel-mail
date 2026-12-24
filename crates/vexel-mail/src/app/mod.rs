@@ -1492,6 +1492,27 @@ pub(crate) fn read_compose_autosave() -> Option<OutgoingDraft> {
         .filter(OutgoingDraft::has_content)
 }
 
+/// The saved draft `id` with everything it was written with, to continue it in compose, and how
+/// many of its attachments are not on this computer. If some are missing, the new version does
+/// not replace the old one (no `draft_id`): they would be gone with it.
+pub(super) fn continued_draft(
+    store: &MailStore,
+    id: &str,
+) -> vexel_mail_core::Result<Option<(OutgoingDraft, usize)>> {
+    let Some(mut draft) = store.saved_draft(id)? else {
+        return Ok(None);
+    };
+    let attached = store.get_message(id)?.map_or(0, |m| m.attachments.len());
+    draft
+        .attachments
+        .retain(|p| std::path::Path::new(p).is_file());
+    let missing = attached.saturating_sub(draft.attachments.len());
+    if missing > 0 {
+        draft.draft_id = None;
+    }
+    Ok(Some((draft, missing)))
+}
+
 /// Hands a mail over from the outbox to compose: it leaves the outbox only once `save` has
 /// written it to the autosave. `false` if it is not waiting there any more (sent or deleted
 /// meanwhile) and must not be opened.

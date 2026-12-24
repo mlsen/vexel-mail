@@ -7,6 +7,63 @@ use super::{
     points_at_server_addresses, reminder_text,
 };
 
+/// A draft that is continued still has its Cc, Bcc, the mail it answers and its encryption.
+#[test]
+fn a_continued_draft_keeps_everything_it_was_written_with() {
+    use super::continued_draft;
+    use crate::ui::ComposeState;
+    use vexel_mail_core::{Account, MailStore, OutgoingDraft, ProtocolKind};
+    let store = MailStore::open_in_memory().unwrap();
+    let account = Account {
+        id: "a".into(),
+        name: "Test".into(),
+        email: "test@example.org".into(),
+        protocol: ProtocolKind::Imap,
+        host: String::new(),
+        enabled: true,
+    };
+    store.upsert_account(&account).unwrap();
+    let here = std::env::current_exe().unwrap();
+    let here = here.to_string_lossy().into_owned();
+    let draft = OutgoingDraft {
+        account_id: "a".into(),
+        to: vec!["anna@example.org".into()],
+        cc: vec!["chef@example.org".into()],
+        bcc: vec!["ben@example.org".into()],
+        subject: "Re: Angebot".into(),
+        body_text: "Hallo".into(),
+        in_reply_to: Some("<orig@example.org>".into()),
+        attachments: vec![here.clone()],
+        sign: true,
+        encrypt: true,
+        ..Default::default()
+    };
+    let id = store.record_local_draft(&draft).unwrap().id;
+    let (back, missing) = continued_draft(&store, &id).unwrap().unwrap();
+    assert_eq!(missing, 0);
+    let mut compose = ComposeState::new();
+    compose.restore_draft(&back, Some(&account));
+    assert_eq!(compose.to.text(), "anna@example.org");
+    assert_eq!(compose.cc.text(), "chef@example.org");
+    assert_eq!(compose.bcc.text(), "ben@example.org");
+    assert_eq!(compose.in_reply_to.as_deref(), Some("<orig@example.org>"));
+    assert_eq!(compose.draft_id.as_deref(), Some(id.as_str()));
+    assert!(compose.sign && compose.encrypt);
+
+    // A file is gone: said, and the saved draft stays when the new version is stored.
+    let two_files = OutgoingDraft {
+        attachments: vec![here.clone(), "/nonexistent/a.pdf".into()],
+        ..draft
+    };
+    let id = store.record_local_draft(&two_files).unwrap().id;
+    let (back, missing) = continued_draft(&store, &id).unwrap().unwrap();
+    assert_eq!((missing, back.draft_id), (1, None));
+    assert_eq!(back.attachments, [here]);
+
+    store.delete_message(&id).unwrap();
+    assert!(continued_draft(&store, &id).unwrap().is_none());
+}
+
 /// A rejected mail waits in the outbox until compose has it on disk.
 #[test]
 fn a_failed_mail_leaves_the_outbox_only_for_the_autosave() {
