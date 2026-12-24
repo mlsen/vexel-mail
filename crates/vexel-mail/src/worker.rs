@@ -510,14 +510,16 @@ fn coalesce_pending(cmd: &WorkerCmd, pending: &mut VecDeque<WorkerCmd>) {
 }
 
 /// Sends what the user has marked read, unread or flagged to the account's server, as far as
-/// it does not have it yet. Comes before every sync, which would bring the old states back
-/// otherwise. `Err`: no connection.
-fn send_unsent_flags(
-    store: &MailStore,
-    secrets: &CredentialStore,
-    acc: &AccountConfig,
-) -> vexel_mail_core::Result<()> {
-    send_flags(store, secrets, acc, &store.unsent_flags(&acc.id)?)
+/// it does not have it yet. Comes before every sync, so that this brings back what is on the
+/// screen. What could not be sent stays noted for the next time, and no sync overwrites it: so
+/// a server that chokes on a flag must not keep new mail away.
+fn send_unsent_flags(store: &MailStore, secrets: &CredentialStore, acc: &AccountConfig) {
+    let sent = store
+        .unsent_flags(&acc.id)
+        .and_then(|changes| send_flags(store, secrets, acc, &changes));
+    if let Err(err) = sent {
+        warn!(account = %acc.id, error = %err, "flags not sent");
+    }
 }
 
 fn send_flags(
@@ -664,14 +666,14 @@ fn run_worker_loop(
                 let mut run = SyncRun::default();
                 let mut unreachable: HashSet<&str> = HashSet::new();
                 for acc in &syncable {
-                    let flags = send_unsent_flags(&store, &secrets, acc);
-                    let res = flags.and_then(|()| match acc.protocol {
+                    send_unsent_flags(&store, &secrets, acc);
+                    let res = match acc.protocol {
                         ProtocolKind::Imap => ImapBackend::from_config(acc, &secrets)
                             .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit)),
                         ProtocolKind::Exchange365 => GraphBackend::from_config(acc, &secrets)
                             .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit)),
                         ProtocolKind::ExchangeOnPrem => Ok(SyncSummary::default()),
-                    });
+                    };
                     match res {
                         Ok(s) => {
                             run.reached = true;
@@ -722,8 +724,8 @@ fn run_worker_loop(
                             "mail.worker.sync.account",
                             &[("email", &acc.email)],
                         )));
-                        send_unsent_flags(&store, &secrets, &acc)
-                            .and_then(|()| ImapBackend::from_config(&acc, &secrets))
+                        send_unsent_flags(&store, &secrets, &acc);
+                        ImapBackend::from_config(&acc, &secrets)
                             .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit))
                     }
                     ProtocolKind::Exchange365 => {
@@ -731,8 +733,8 @@ fn run_worker_loop(
                             "mail.worker.sync.account_delta",
                             &[("email", &acc.email)],
                         )));
-                        send_unsent_flags(&store, &secrets, &acc)
-                            .and_then(|()| GraphBackend::from_config(&acc, &secrets))
+                        send_unsent_flags(&store, &secrets, &acc);
+                        GraphBackend::from_config(&acc, &secrets)
                             .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit))
                     }
                     ProtocolKind::ExchangeOnPrem => continue,
@@ -770,15 +772,15 @@ fn run_worker_loop(
                     "mail.worker.sync.folder",
                     &[("folder", &folder.display_name())],
                 )));
-                let flags = send_unsent_flags(&store, &secrets, &acc);
-                let res = flags.and_then(|()| match acc.protocol {
+                send_unsent_flags(&store, &secrets, &acc);
+                let res = match acc.protocol {
                     ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets).and_then(|b| {
                         b.sync_single_folder(&store, &attachments_dir, &folder, sync_limit)
                     }),
                     ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
                         .and_then(|b| b.sync_folder(&store, &attachments_dir, &folder, sync_limit)),
                     ProtocolKind::ExchangeOnPrem => Ok(SyncSummary::default()),
-                });
+                };
                 match res {
                     Ok(s) => {
                         emit(WorkerEvent::SyncFinished {
@@ -1066,10 +1068,7 @@ fn run_worker_loop(
 
             WorkerCmd::SendFlags { account_id } => {
                 if let Some(acc) = accounts.iter().find(|a| a.id == account_id) {
-                    if let Err(err) = send_unsent_flags(&store, &secrets, acc) {
-                        // They stay noted: the next sync sends them first.
-                        warn!(account = %acc.id, error = %err, "flags not sent");
-                    }
+                    send_unsent_flags(&store, &secrets, acc);
                 }
             }
 
