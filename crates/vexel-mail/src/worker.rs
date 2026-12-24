@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,9 +14,9 @@ use vexel_mail_core::{
     delete_token_bundle, fetch_profile, is_transient_send_error, login_pkce_loopback,
     poll_device_code, save_token_bundle, start_device_code, AccountConfig, AppConfig,
     AutoReplySettings, AutoReplyStatus, CalendarEvent, Contact, ContactSource, CredentialStore,
-    DavClient, EventResponseStatus, Folder, FolderRole, GraphBackend, ImapBackend, MailStore,
-    Message, NewEventDraft, OAuthTokenBundle, OutboxItem, OutboxKind, OutgoingDraft, ProtocolKind,
-    RecurrenceRule, SecretStorageKind,
+    DavClient, EventResponseStatus, FlagChange, Folder, FolderRole, GraphBackend, ImapBackend,
+    MailStore, Message, NewEventDraft, OAuthTokenBundle, OutboxItem, OutboxKind, OutgoingDraft,
+    ProtocolKind, RecurrenceRule, SecretStorageKind, SyncSummary,
 };
 
 use crate::waker::Waker;
@@ -73,17 +73,9 @@ pub enum WorkerCmd {
     OutboxDelete {
         id: String,
     },
-    SetRead {
+    /// Send the read and flagged states the store has noted for an account's server.
+    SendFlags {
         account_id: String,
-        folder_remote: String,
-        remote_uid: String,
-        read: bool,
-    },
-    SetFlagged {
-        account_id: String,
-        folder_remote: String,
-        remote_uid: String,
-        flagged: bool,
     },
     /// Server side of moves already applied to the local cache (delete, archive, move).
     MoveMessages(Vec<PendingMove>),
@@ -489,7 +481,38 @@ fn coalesce_pending(cmd: &WorkerCmd, pending: &mut VecDeque<WorkerCmd>) {
             !matches!(c, WorkerCmd::SyncFolder { account_id: a, folder_id: f }
                 if a == account_id && f == folder_id)
         }),
+        WorkerCmd::SendFlags { account_id } => pending
+            .retain(|c| !matches!(c, WorkerCmd::SendFlags { account_id: a } if a == account_id)),
         _ => {}
+    }
+}
+
+/// Sends what the user has marked read, unread or flagged to the account's server, as far as
+/// it does not have it yet. Comes before every sync, which would bring the old states back
+/// otherwise. `Err`: no connection.
+fn send_unsent_flags(
+    store: &MailStore,
+    secrets: &CredentialStore,
+    acc: &AccountConfig,
+) -> vexel_mail_core::Result<()> {
+    send_flags(store, secrets, acc, &store.unsent_flags(&acc.id)?)
+}
+
+fn send_flags(
+    store: &MailStore,
+    secrets: &CredentialStore,
+    acc: &AccountConfig,
+    changes: &[FlagChange],
+) -> vexel_mail_core::Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    match acc.protocol {
+        ProtocolKind::Imap => ImapBackend::from_config(acc, secrets)?.send_flags(store, changes),
+        ProtocolKind::Exchange365 => {
+            GraphBackend::from_config(acc, secrets)?.send_flags(store, changes)
+        }
+        ProtocolKind::ExchangeOnPrem => Ok(()),
     }
 }
 
@@ -616,13 +639,14 @@ fn run_worker_loop(
                 let mut new_mail = 0usize;
                 let mut had_err = false;
                 for acc in &syncable {
-                    let res = match acc.protocol {
+                    let flags = send_unsent_flags(&store, &secrets, acc);
+                    let res = flags.and_then(|()| match acc.protocol {
                         ProtocolKind::Imap => ImapBackend::from_config(acc, &secrets)
                             .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit)),
                         ProtocolKind::Exchange365 => GraphBackend::from_config(acc, &secrets)
                             .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit)),
-                        ProtocolKind::ExchangeOnPrem => continue,
-                    };
+                        ProtocolKind::ExchangeOnPrem => Ok(SyncSummary::default()),
+                    });
                     match res {
                         Ok(s) => {
                             total_fetched += s.fetched;
@@ -637,7 +661,7 @@ fn run_worker_loop(
                     }
                 }
                 let _ = store.harvest_contacts_from_messages();
-                apply_local_mail_rules(&store, &accounts, &secrets, self_cmd_tx);
+                apply_local_mail_rules(&store, self_cmd_tx);
                 // Best-effort Graph Calendar & Contacts sync (non-fatal if Entra scopes not yet granted)
                 for acc in &syncable {
                     if acc.protocol == ProtocolKind::Exchange365 {
@@ -675,7 +699,8 @@ fn run_worker_loop(
                             "mail.worker.sync.account",
                             &[("email", &acc.email)],
                         )));
-                        ImapBackend::from_config(&acc, &secrets)
+                        send_unsent_flags(&store, &secrets, &acc)
+                            .and_then(|()| ImapBackend::from_config(&acc, &secrets))
                             .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit))
                     }
                     ProtocolKind::Exchange365 => {
@@ -683,7 +708,8 @@ fn run_worker_loop(
                             "mail.worker.sync.account_delta",
                             &[("email", &acc.email)],
                         )));
-                        GraphBackend::from_config(&acc, &secrets)
+                        send_unsent_flags(&store, &secrets, &acc)
+                            .and_then(|()| GraphBackend::from_config(&acc, &secrets))
                             .and_then(|b| b.sync_account(&store, &attachments_dir, sync_limit))
                     }
                     ProtocolKind::ExchangeOnPrem => continue,
@@ -691,7 +717,7 @@ fn run_worker_loop(
                 match res {
                     Ok(s) => {
                         let _ = store.harvest_contacts_from_messages();
-                        apply_local_mail_rules(&store, &accounts, &secrets, self_cmd_tx);
+                        apply_local_mail_rules(&store, self_cmd_tx);
                         emit(WorkerEvent::SyncFinished {
                             summary: tnf(
                                 "mail.worker.sync.account_done",
@@ -721,14 +747,15 @@ fn run_worker_loop(
                     "mail.worker.sync.folder",
                     &[("folder", &folder.display_name())],
                 )));
-                let res = match acc.protocol {
+                let flags = send_unsent_flags(&store, &secrets, &acc);
+                let res = flags.and_then(|()| match acc.protocol {
                     ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets).and_then(|b| {
                         b.sync_single_folder(&store, &attachments_dir, &folder, sync_limit)
                     }),
                     ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
                         .and_then(|b| b.sync_folder(&store, &attachments_dir, &folder, sync_limit)),
-                    ProtocolKind::ExchangeOnPrem => continue,
-                };
+                    ProtocolKind::ExchangeOnPrem => Ok(SyncSummary::default()),
+                });
                 match res {
                     Ok(s) => {
                         emit(WorkerEvent::SyncFinished {
@@ -1011,51 +1038,11 @@ fn run_worker_loop(
                 emit(WorkerEvent::StoreChanged);
             }
 
-            WorkerCmd::SetRead {
-                account_id,
-                folder_remote,
-                remote_uid,
-                read,
-            } => {
-                if is_local_only_uid(&remote_uid) {
-                    continue;
-                }
-                if let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() {
-                    let res = match acc.protocol {
-                        ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
-                            .and_then(|b| b.set_read_remote(&folder_remote, &remote_uid, read)),
-                        ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
-                            .and_then(|b| b.set_read_remote(&remote_uid, read)),
-                        ProtocolKind::ExchangeOnPrem => Ok(()),
-                    };
-                    if let Err(err) = res {
-                        warn!(account = %acc.id, error = %err, "remote set_read failed");
-                    }
-                }
-            }
-
-            WorkerCmd::SetFlagged {
-                account_id,
-                folder_remote,
-                remote_uid,
-                flagged,
-            } => {
-                if is_local_only_uid(&remote_uid) {
-                    continue;
-                }
-                if let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() {
-                    let res = match acc.protocol {
-                        ProtocolKind::Imap => {
-                            ImapBackend::from_config(&acc, &secrets).and_then(|b| {
-                                b.set_flagged_remote(&folder_remote, &remote_uid, flagged)
-                            })
-                        }
-                        ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
-                            .and_then(|b| b.set_flagged_remote(&remote_uid, flagged)),
-                        ProtocolKind::ExchangeOnPrem => Ok(()),
-                    };
-                    if let Err(err) = res {
-                        warn!(account = %acc.id, error = %err, "remote set_flagged failed");
+            WorkerCmd::SendFlags { account_id } => {
+                if let Some(acc) = accounts.iter().find(|a| a.id == account_id) {
+                    if let Err(err) = send_unsent_flags(&store, &secrets, acc) {
+                        // They stay noted: the next sync sends them first.
+                        warn!(account = %acc.id, error = %err, "flags not sent");
                     }
                 }
             }
@@ -1206,6 +1193,14 @@ fn run_worker_loop(
                 // of a login per mail, so moving 200 mails at once stays quick.
                 let mut imap_groups: Vec<((String, String, String), Vec<PendingMove>)> = Vec::new();
                 let mut failed: Vec<(PendingMove, String)> = Vec::new();
+                // The mails get new ids on the server and come back from there with the
+                // flags they have there.
+                for acc in &accounts {
+                    let changes = unsent_flags_of_moved(&store, &acc.id, &moves);
+                    if let Err(err) = send_flags(&store, &secrets, acc, &changes) {
+                        warn!(account = %acc.id, error = %err, "flags of moved mails not sent");
+                    }
+                }
                 for mv in moves {
                     if is_local_only_uid(&mv.remote_uid) {
                         continue;
@@ -2595,17 +2590,36 @@ impl MovedIn {
     }
 }
 
+/// The flags still to be sent of the mails of an account that are about to be moved, under the
+/// ids they have on the server until then.
+fn unsent_flags_of_moved(
+    store: &MailStore,
+    account_id: &str,
+    moves: &[PendingMove],
+) -> Vec<FlagChange> {
+    moves
+        .iter()
+        .filter(|mv| mv.account_id == account_id && !is_local_only_uid(&mv.remote_uid))
+        .filter_map(|mv| {
+            let (unread, flagged) = store.unsent_flags_of(&mv.message_id).ok()?;
+            (unread.is_some() || flagged.is_some()).then(|| FlagChange {
+                message_id: mv.message_id.clone(),
+                folder_id: mv.from_folder_id.clone(),
+                folder_remote: mv.from_remote.clone(),
+                remote_uid: mv.remote_uid.clone(),
+                unread,
+                flagged,
+            })
+        })
+        .collect()
+}
+
 /// Applies the configured local `MailRule`s to mails that arrived unread in an inbox since
 /// the last pass: each mail is looked at once, so a mail the user marks unread again or moves
 /// back is left alone. The first enabled rule that matches a mail applies (later ones are not
 /// checked). Moves go through [`WorkerCmd::MoveMessages`] like the user's own, so IMAP UIDs
 /// are refreshed afterwards.
-fn apply_local_mail_rules(
-    store: &MailStore,
-    accounts: &[AccountConfig],
-    secrets: &CredentialStore,
-    self_cmd_tx: &Sender<WorkerCmd>,
-) {
+fn apply_local_mail_rules(store: &MailStore, self_cmd_tx: &Sender<WorkerCmd>) {
     let Ok(unchecked) = store.rules_unchecked_ids() else {
         return;
     };
@@ -2624,7 +2638,7 @@ fn apply_local_mail_rules(
                 .map(|(m, _)| m)
                 .filter(|m| unchecked.contains(&m.id))
                 .collect();
-            run_rules(store, accounts, secrets, self_cmd_tx, &rules, fresh);
+            run_rules(store, self_cmd_tx, &rules, fresh);
         }
     }
     if let Err(err) = store.mark_rules_checked(&unchecked) {
@@ -2634,42 +2648,13 @@ fn apply_local_mail_rules(
 
 fn run_rules(
     store: &MailStore,
-    accounts: &[AccountConfig],
-    secrets: &CredentialStore,
     self_cmd_tx: &Sender<WorkerCmd>,
     rules: &[vexel_mail_core::MailRule],
     mails: Vec<Message>,
 ) {
-    enum Remote {
-        Imap(ImapBackend),
-        Graph(GraphBackend),
-        None,
-    }
-    // One backend per account for the whole pass.
-    let mut backends: HashMap<String, Remote> = HashMap::new();
-    fn backend<'m>(
-        backends: &'m mut HashMap<String, Remote>,
-        accounts: &[AccountConfig],
-        secrets: &CredentialStore,
-        acc_id: &str,
-    ) -> &'m mut Remote {
-        backends.entry(acc_id.to_string()).or_insert_with(|| {
-            let Some(acc) = accounts.iter().find(|a| a.id == acc_id) else {
-                return Remote::None;
-            };
-            match acc.protocol {
-                ProtocolKind::Imap => ImapBackend::from_config(acc, secrets)
-                    .map(Remote::Imap)
-                    .unwrap_or(Remote::None),
-                ProtocolKind::Exchange365 => GraphBackend::from_config(acc, secrets)
-                    .map(Remote::Graph)
-                    .unwrap_or(Remote::None),
-                ProtocolKind::ExchangeOnPrem => Remote::None,
-            }
-        })
-    }
     let folders = store.list_folders().unwrap_or_default();
     let mut moves = Vec::new();
+    let mut flagged_in: HashSet<String> = HashSet::new();
     for msg in mails {
         let Some(rule) = rules.iter().find(|r| r.matches(&msg)) else {
             continue;
@@ -2679,27 +2664,10 @@ fn run_rules(
             .find(|f| f.id == msg.folder_id)
             .map(|f| f.remote_name.clone())
             .unwrap_or_else(|| "INBOX".into());
-        if rule.mark_read && msg.unread {
-            let _ = store.set_unread(&msg.id, false);
-            let res = match backend(&mut backends, accounts, secrets, &msg.account_id) {
-                Remote::Imap(b) => b.set_read_remote(&src_remote, &msg.remote_uid, true),
-                Remote::Graph(b) => b.set_read_remote(&msg.remote_uid, true),
-                Remote::None => Ok(()),
-            };
-            if let Err(err) = res {
-                warn!(message = %msg.id, error = %err, "rule could not mark read on the server");
-            }
-        }
-        if rule.flag && !msg.flagged {
-            let _ = store.set_flagged(&msg.id, true);
-            let res = match backend(&mut backends, accounts, secrets, &msg.account_id) {
-                Remote::Imap(b) => b.set_flagged_remote(&src_remote, &msg.remote_uid, true),
-                Remote::Graph(b) => b.set_flagged_remote(&msg.remote_uid, true),
-                Remote::None => Ok(()),
-            };
-            if let Err(err) = res {
-                warn!(message = %msg.id, error = %err, "rule could not flag on the server");
-            }
+        if (rule.mark_read && msg.unread && store.set_unread(&msg.id, false).is_ok())
+            | (rule.flag && !msg.flagged && store.set_flagged(&msg.id, true).is_ok())
+        {
+            flagged_in.insert(msg.account_id.clone());
         }
         let Some(target) = rule.move_to_folder.as_deref() else {
             continue;
@@ -2735,6 +2703,9 @@ fn run_rules(
     }
     if !moves.is_empty() {
         let _ = self_cmd_tx.send(WorkerCmd::MoveMessages(moves));
+    }
+    for account_id in flagged_in {
+        let _ = self_cmd_tx.send(WorkerCmd::SendFlags { account_id });
     }
 }
 

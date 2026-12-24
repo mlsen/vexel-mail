@@ -24,7 +24,7 @@ use crate::model::{
 use crate::outgoing_html::build_outgoing_body;
 use crate::rich_html::parse_ics_invite;
 use crate::secrets::CredentialStore;
-use crate::store::MailStore;
+use crate::store::{FlagChange, MailStore};
 use crate::threads::ThreadLinks;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
@@ -1221,21 +1221,35 @@ impl GraphBackend {
         Ok((out, invite))
     }
 
-    pub fn set_read_remote(&self, remote_id: &str, read: bool) -> Result<()> {
+    /// Sends read and flagged states set here to the server and notes in `store` which of them
+    /// it has taken. `Err` only without a connection; what failed otherwise stays for the next
+    /// time, unless the server will never take it (the mail is gone).
+    pub fn send_flags(&self, store: &MailStore, changes: &[FlagChange]) -> Result<()> {
         let base = self.base.as_str();
-        let url = format!("{base}/me/messages/{remote_id}");
-        graph_patch_json(&url, &self.access_token, &json!({ "isRead": read }))
-    }
-
-    pub fn set_flagged_remote(&self, remote_id: &str, flagged: bool) -> Result<()> {
-        let base = self.base.as_str();
-        let url = format!("{base}/me/messages/{remote_id}");
-        let status = if flagged { "flagged" } else { "notFlagged" };
-        graph_patch_json(
-            &url,
-            &self.access_token,
-            &json!({ "flag": { "flagStatus": status } }),
-        )
+        for c in changes {
+            let mut payload = serde_json::Map::new();
+            if let Some(unread) = c.unread {
+                payload.insert("isRead".into(), json!(!unread));
+            }
+            if let Some(flagged) = c.flagged {
+                let status = if flagged { "flagged" } else { "notFlagged" };
+                payload.insert("flag".into(), json!({ "flagStatus": status }));
+            }
+            let url = format!("{base}/me/messages/{}", c.remote_uid);
+            let payload = serde_json::Value::Object(payload);
+            match graph_request("PATCH", &url, &self.access_token, Some(&payload), false) {
+                Ok(_) => {}
+                Err(err) if err.status.is_none() => return Err(err.into()),
+                Err(err) => {
+                    warn!(message = %c.message_id, error = %err.message, "flags not taken");
+                    if !err.is_final() {
+                        continue;
+                    }
+                }
+            }
+            store.flags_sent(&c.message_id, c.unread, c.flagged)?;
+        }
+        Ok(())
     }
 
     /// Moves a message on the server and replaces the local row: Graph assigns the moved
@@ -3116,6 +3130,40 @@ mod tests {
         let older = backend.load_older(&store, &dir, &folder, 50).unwrap();
         assert_eq!(older.fetched, 1);
         assert!(server.join().unwrap()[1].contains("le%202026-12-19T08:00:00Z"));
+    }
+
+    #[test]
+    fn flags_are_sent_until_the_server_has_them() {
+        use crate::http::tests::answer;
+        let dir = std::env::temp_dir();
+        let (store, folder) = graph_inbox();
+        let (base, server) = crate::http::tests::serve(vec![
+            answer("200 OK", "", "{}"),
+            answer("500 Internal Server Error", "", "{}"),
+            answer("404 Not Found", "", "{}"),
+        ]);
+        let backend = backend_at(base);
+        for id in ["A", "B", "C"] {
+            let gm: GraphMessage = serde_json::from_str(&mail_json(id, 12)).unwrap();
+            backend
+                .store_graph_message(&store, &dir, &folder, gm)
+                .unwrap();
+            store.set_unread(&graph_message_id("m", id), true).unwrap();
+        }
+        store
+            .set_flagged(&graph_message_id("m", "A"), true)
+            .unwrap();
+        let changes = store.unsent_flags("m").unwrap();
+        assert_eq!(changes.len(), 3);
+        backend.send_flags(&store, &changes).unwrap();
+        let seen = server.join().unwrap();
+        for (request, change) in seen.iter().zip(&changes) {
+            let path = format!("PATCH /me/messages/{} ", change.remote_uid);
+            assert!(request.starts_with(&path), "{request}");
+            assert!(request.contains(r#""isRead":false"#));
+        }
+        let left = store.unsent_flags("m").unwrap();
+        assert_eq!(left, changes[1..2]);
     }
 
     #[test]

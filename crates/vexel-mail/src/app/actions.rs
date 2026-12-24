@@ -511,7 +511,7 @@ impl MailApp {
             return;
         };
         // Instant in-memory read state update (no full-list SQLite reload!)
-        let mut imap_mark_read = None;
+        let mut read_in = None;
         if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == id) {
             if hdr.unread {
                 hdr.unread = false;
@@ -526,22 +526,12 @@ impl MailApp {
                     hdr.account_protocol,
                     ProtocolKind::Imap | ProtocolKind::Exchange365
                 ) {
-                    imap_mark_read = Some((
-                        hdr.account_id.clone(),
-                        hdr.folder_id.clone(),
-                        hdr.remote_uid.clone(),
-                    ));
+                    read_in = Some(hdr.account_id.clone());
                 }
             }
         }
-        if let Some((account_id, folder_id, remote_uid)) = imap_mark_read {
-            let folder_remote = self.folder_remote_name(&folder_id);
-            self.worker.send(WorkerCmd::SetRead {
-                account_id,
-                folder_remote,
-                remote_uid,
-                read: true,
-            });
+        if let Some(account_id) = read_in {
+            self.worker.send(WorkerCmd::SendFlags { account_id });
         }
         if let Some(msg) = self.selected_message.as_mut().filter(|m| m.id == id) {
             msg.unread = false;
@@ -2435,11 +2425,8 @@ impl MailApp {
             msg.account_protocol,
             ProtocolKind::Imap | ProtocolKind::Exchange365
         ) {
-            self.worker.send(WorkerCmd::SetRead {
+            self.worker.send(WorkerCmd::SendFlags {
                 account_id: msg.account_id.clone(),
-                folder_remote: self.folder_remote_name(&msg.folder_id),
-                remote_uid: msg.remote_uid.clone(),
-                read: !unread,
             });
         }
     }
@@ -2463,11 +2450,8 @@ impl MailApp {
             msg.account_protocol,
             ProtocolKind::Imap | ProtocolKind::Exchange365
         ) {
-            self.worker.send(WorkerCmd::SetFlagged {
+            self.worker.send(WorkerCmd::SendFlags {
                 account_id: msg.account_id.clone(),
-                folder_remote: self.folder_remote_name(&msg.folder_id),
-                remote_uid: msg.remote_uid.clone(),
-                flagged,
             });
         }
     }

@@ -38,6 +38,9 @@ const PERF_INDEXES: &[&str] = &[
     // Mails whose attachments are still to be loaded: normally none.
     "CREATE INDEX IF NOT EXISTS idx_messages_attachments_missing
         ON messages(folder_id) WHERE attachment_failures > 0",
+    // Read and flagged states the server does not have yet: normally none.
+    "CREATE INDEX IF NOT EXISTS idx_messages_flags_unsent
+        ON messages(account_id) WHERE unsent_unread IS NOT NULL OR unsent_flagged IS NOT NULL",
 ];
 
 const SQL_LIST_FOLDERS: &str = r#"
@@ -83,6 +86,18 @@ pub struct DavCollection {
     pub ctag: String,
     /// Calendars: the start of the time window its events were last downloaded for in full.
     pub window_from: Option<DateTime<Utc>>,
+}
+
+/// A read or flagged state the user has set and the server does not have yet (`None`: nothing to
+/// send). The mail is named by its place on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlagChange {
+    pub message_id: String,
+    pub folder_id: String,
+    pub folder_remote: String,
+    pub remote_uid: String,
+    pub unread: Option<bool>,
+    pub flagged: Option<bool>,
 }
 
 /// What an IMAP folder looked like when the flags of its cached mails were last compared
@@ -312,6 +327,12 @@ impl MailStore {
             "ALTER TABLE messages ADD COLUMN attachment_failures INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // The states of `FlagChange`, until the server has them.
+        for column in ["unsent_unread INTEGER", "unsent_flagged INTEGER"] {
+            let _ = self
+                .conn
+                .execute(&format!("ALTER TABLE messages ADD COLUMN {column}"), []);
+        }
         // All fields of a draft (see `drafts`).
         let _ = self
             .conn
@@ -832,12 +853,10 @@ impl MailStore {
         Ok(map)
     }
 
+    /// Takes over the flags the server gives for a mail. What the user has changed here and
+    /// the server does not know yet stays (see [`FlagChange`]).
     pub fn update_flags(&self, message_id: &str, unread: bool, flagged: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE messages SET unread = ?1, flagged = ?2 WHERE id = ?3",
-            params![i32::from(unread), i32::from(flagged), message_id],
-        )?;
-        Ok(())
+        self.change_flags(message_id, Some(unread), Some(flagged))
     }
 
     /// Like [`Self::update_flags`]; what is `None` stays as it is.
@@ -848,9 +867,64 @@ impl MailStore {
         flagged: Option<bool>,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET unread = COALESCE(?1, unread), flagged = COALESCE(?2, flagged)
+            "UPDATE messages SET unread = COALESCE(unsent_unread, ?1, unread),
+                flagged = COALESCE(unsent_flagged, ?2, flagged)
              WHERE id = ?3",
             params![unread.map(i32::from), flagged.map(i32::from), message_id],
+        )?;
+        Ok(())
+    }
+
+    /// The states of an account's mails that are still to be sent to its server. A mail whose
+    /// move is under way is left out: it has no valid id there.
+    pub fn unsent_flags(&self, account_id: &str) -> Result<Vec<FlagChange>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.folder_id, f.remote_name, m.remote_uid, m.unsent_unread, m.unsent_flagged
+             FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.account_id = ?1
+               AND (m.unsent_unread IS NOT NULL OR m.unsent_flagged IS NOT NULL)
+               AND m.remote_uid NOT LIKE 'PENDING-%'
+             ORDER BY m.folder_id, m.id",
+        )?;
+        let rows = stmt.query_map(params![account_id], |r| {
+            Ok(FlagChange {
+                message_id: r.get(0)?,
+                folder_id: r.get(1)?,
+                folder_remote: r.get(2)?,
+                remote_uid: r.get(3)?,
+                unread: r.get(4)?,
+                flagged: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// `(unread, flagged)` of one mail as far as they are still to be sent.
+    pub fn unsent_flags_of(&self, message_id: &str) -> Result<(Option<bool>, Option<bool>)> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT unsent_unread, unsent_flagged FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// The server has these states of a mail now. One changed again meanwhile is still to be
+    /// sent.
+    pub fn flags_sent(
+        &self,
+        message_id: &str,
+        unread: Option<bool>,
+        flagged: Option<bool>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET unsent_unread = NULLIF(unsent_unread, ?1),
+                unsent_flagged = NULLIF(unsent_flagged, ?2)
+             WHERE id = ?3",
+            params![unread, flagged, message_id],
         )?;
         Ok(())
     }
@@ -1194,8 +1268,8 @@ impl MailStore {
                 body_html = excluded.body_html,
                 html_synced = 1,
                 received_at = excluded.received_at,
-                unread = excluded.unread,
-                flagged = excluded.flagged,
+                unread = COALESCE(unsent_unread, excluded.unread),
+                flagged = COALESCE(unsent_flagged, excluded.flagged),
                 attachment_failures = 0,
                 -- A sync that could not fetch the invite must not erase a known one.
                 invite_json = COALESCE(excluded.invite_json, invite_json),
@@ -1616,9 +1690,12 @@ impl MailStore {
         Ok(out)
     }
 
+    /// Marks a mail read or unread, and notes that for its server (see [`FlagChange`]).
     pub fn set_unread(&self, message_id: &str, unread: bool) -> Result<()> {
         let changed = self.conn.execute(
-            "UPDATE messages SET unread = ?1 WHERE id = ?2",
+            "UPDATE messages SET unread = ?1,
+                unsent_unread = CASE WHEN remote_uid NOT LIKE 'LOCAL-%' THEN ?1 END
+             WHERE id = ?2",
             params![i32::from(unread), message_id],
         )?;
         if changed == 0 {
@@ -1627,9 +1704,12 @@ impl MailStore {
         Ok(())
     }
 
+    /// Like [`Self::set_unread`], for the flag.
     pub fn set_flagged(&self, message_id: &str, flagged: bool) -> Result<()> {
         let changed = self.conn.execute(
-            "UPDATE messages SET flagged = ?1 WHERE id = ?2",
+            "UPDATE messages SET flagged = ?1,
+                unsent_flagged = CASE WHEN remote_uid NOT LIKE 'LOCAL-%' THEN ?1 END
+             WHERE id = ?2",
             params![i32::from(flagged), message_id],
         )?;
         if changed == 0 {
@@ -1651,10 +1731,7 @@ impl MailStore {
             return Err(CoreError::NotFound(message_id.into()));
         };
         let next = val == 0;
-        self.conn.execute(
-            "UPDATE messages SET flagged = ?1 WHERE id = ?2",
-            params![i32::from(next), message_id],
-        )?;
+        self.set_flagged(message_id, next)?;
         Ok(next)
     }
 

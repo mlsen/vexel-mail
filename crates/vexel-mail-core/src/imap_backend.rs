@@ -26,7 +26,7 @@ use crate::model::CryptoKind;
 use crate::model::{Attachment, Folder, FolderRole, Message, OutgoingDraft, ProtocolKind};
 use crate::outgoing_html::{build_outgoing_body, OutgoingBody};
 use crate::secrets::CredentialStore;
-use crate::store::{FolderFlagSync, MailStore};
+use crate::store::{FlagChange, FolderFlagSync, MailStore};
 use crate::threads::ThreadLinks;
 
 type ImapSession = imap::Session<ImapStream<TlsStream<TcpStream>>>;
@@ -1032,21 +1032,10 @@ impl ImapBackend {
         Ok(total)
     }
 
-    pub fn set_read_remote(&self, folder_remote: &str, remote_uid: &str, read: bool) -> Result<()> {
-        self.with_session(|session| {
-            session
-                .select(folder_remote)
-                .map_err(|e| CoreError::Backend(format!("IMAP SELECT {folder_remote}: {e}")))?;
-            let op = if read {
-                "+FLAGS.SILENT (\\Seen)"
-            } else {
-                "-FLAGS.SILENT (\\Seen)"
-            };
-            session
-                .uid_store(remote_uid, op)
-                .map_err(|e| CoreError::Backend(format!("IMAP UID STORE failed: {e}")))?;
-            Ok(())
-        })
+    /// Sends read and flagged states set here to the server and notes in `store` which of them
+    /// it has taken. One it refuses stays for the next time.
+    pub fn send_flags(&self, store: &MailStore, changes: &[FlagChange]) -> Result<()> {
+        self.with_session(|session| send_flags_with_session(session, store, changes))
     }
 
     /// Fetches Message-ID/References of one mail (header block only, without setting \\Seen).
@@ -1066,28 +1055,6 @@ impl ImapBackend {
                 .iter()
                 .find_map(|f| f.header().and_then(crate::mime::parse_thread_headers));
             Ok(ids)
-        })
-    }
-
-    pub fn set_flagged_remote(
-        &self,
-        folder_remote: &str,
-        remote_uid: &str,
-        flagged: bool,
-    ) -> Result<()> {
-        self.with_session(|session| {
-            session
-                .select(folder_remote)
-                .map_err(|e| CoreError::Backend(format!("IMAP SELECT {folder_remote}: {e}")))?;
-            let op = if flagged {
-                "+FLAGS.SILENT (\\Flagged)"
-            } else {
-                "-FLAGS.SILENT (\\Flagged)"
-            };
-            session
-                .uid_store(remote_uid, op)
-                .map_err(|e| CoreError::Backend(format!("IMAP UID STORE failed: {e}")))?;
-            Ok(())
         })
     }
 
@@ -1442,6 +1409,76 @@ fn is_below_prefix(name: &str, prefix: &str) -> bool {
         && name
             .get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// See [`ImapBackend::send_flags`]. Mails that are to get the same flag go in one command.
+fn send_flags_with_session<T: Read + Write>(
+    session: &mut imap::Session<T>,
+    store: &MailStore,
+    changes: &[FlagChange],
+) -> Result<()> {
+    let refused = |e: &imap::Error| matches!(e, imap::Error::No(_) | imap::Error::Bad(_));
+    let mut folders: Vec<(&str, &str)> = Vec::new();
+    for c in changes {
+        let folder = (c.folder_id.as_str(), c.folder_remote.as_str());
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    for (folder_id, remote_name) in folders {
+        let mailbox = match session.select(remote_name) {
+            Ok(mailbox) => mailbox,
+            Err(e) if refused(&e) => {
+                warn!(folder = %remote_name, error = %e, "flags not sent, folder not selectable");
+                continue;
+            }
+            Err(e) => {
+                return Err(CoreError::Backend(format!(
+                    "IMAP SELECT {remote_name}: {e}"
+                )))
+            }
+        };
+        // The UIDs may name other mails now; the next sync of the folder drops the old ones.
+        let known = store.folder_uid_validity(folder_id)?;
+        if known.is_some() && mailbox.uid_validity.is_some() && known != mailbox.uid_validity {
+            continue;
+        }
+        for (op, unread, flagged) in [
+            ("+FLAGS.SILENT (\\Seen)", Some(false), None),
+            ("-FLAGS.SILENT (\\Seen)", Some(true), None),
+            ("+FLAGS.SILENT (\\Flagged)", None, Some(true)),
+            ("-FLAGS.SILENT (\\Flagged)", None, Some(false)),
+        ] {
+            let mut mails: Vec<(u32, &str)> = changes
+                .iter()
+                .filter(|c| c.folder_id == folder_id)
+                .filter(|c| {
+                    (unread.is_some() && c.unread == unread)
+                        || (flagged.is_some() && c.flagged == flagged)
+                })
+                .filter_map(|c| Some((c.remote_uid.parse().ok()?, c.message_id.as_str())))
+                .collect();
+            mails.sort_unstable();
+            let uids: Vec<u32> = mails.iter().map(|(uid, _)| *uid).collect();
+            let mut taken = !uids.is_empty();
+            for set in uid_sets(&uids) {
+                match session.uid_store(&set, op) {
+                    Ok(_) => {}
+                    Err(e) if refused(&e) => {
+                        warn!(folder = %remote_name, error = %e, "the server refused flags");
+                        taken = false;
+                    }
+                    Err(e) => {
+                        return Err(CoreError::Backend(format!("IMAP UID STORE failed: {e}")))
+                    }
+                }
+            }
+            for (_, id) in mails.iter().filter(|_| taken) {
+                store.flags_sent(id, unread, flagged)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Moves one mail of the selected folder to `to_folder`: `UID MOVE`, or without that
@@ -3196,6 +3233,78 @@ mod tests {
                 flags_synced_at: store.folder_flag_sync(&folder.id).unwrap().flags_synced_at,
             }
         );
+    }
+
+    #[test]
+    fn flags_set_offline_reach_the_server_and_no_sync_undoes_them() {
+        let (backend, store, folder) = cached_inbox(&[1, 8, 9, 10]);
+        let id = |uid: u32| format!("a:{}:{uid}", folder.id);
+        // No connection: 1 and 10 are flagged, 9 is marked unread, a draft kept here is read.
+        store.set_flagged(&id(1), true).unwrap();
+        store.set_flagged(&id(10), true).unwrap();
+        store.set_unread(&id(9), true).unwrap();
+        cache_mail(&store, &folder, "LOCAL-1");
+        store
+            .set_unread(&format!("a:{}:LOCAL-1", folder.id), true)
+            .unwrap();
+        let select = "* 4 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n";
+        let window = WINDOW_8_TO_10
+            .replace("* 7 ", "* 2 ")
+            .replace("* 8 ", "* 3 ")
+            .replace("* 9 ", "* 4 ");
+        // A sync gets through before they were sent: the server does not know them yet.
+        let listed = "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n".to_string();
+        sync_against(
+            &backend,
+            &store,
+            &folder,
+            PLAIN,
+            vec![select.to_string(), window, listed],
+        );
+        let flags = |store: &MailStore| {
+            let mut flags = cached_flags(store, &folder);
+            flags.retain(|(uid, ..)| !uid.starts_with("LOCAL-"));
+            flags
+        };
+        let wanted = [
+            ("1".to_string(), false, true),
+            ("8".to_string(), false, false),
+            ("9".to_string(), true, false),
+            ("10".to_string(), false, true),
+        ];
+        assert_eq!(flags(&store), wanted);
+
+        let changes = store.unsent_flags("a").unwrap();
+        assert_eq!(changes.len(), 3, "{changes:?}");
+        let (mut session, server) = scripted_session(vec![select, "", ""]);
+        // 10 loses its flag again while they are being sent.
+        store.set_flagged(&id(10), false).unwrap();
+        send_flags_with_session(&mut session, &store, &changes).unwrap();
+        drop(session);
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "SELECT \"INBOX\"",
+                "UID STORE 9 -FLAGS.SILENT (\\Seen)",
+                "UID STORE 1,10 +FLAGS.SILENT (\\Flagged)",
+            ]
+        );
+        let left = store.unsent_flags("a").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            (left[0].remote_uid.as_str(), left[0].flagged),
+            ("10", Some(false))
+        );
+        // From now on the server's word counts again.
+        store.update_flags(&id(9), false, false).unwrap();
+        assert_eq!(flags(&store)[2], ("9".into(), false, false));
+
+        // Another UIDVALIDITY: the UID names some other mail there.
+        let (mut session, server) = scripted_session(vec!["* OK [UIDVALIDITY 8] ok\r\n"]);
+        send_flags_with_session(&mut session, &store, &left).unwrap();
+        drop(session);
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(store.unsent_flags("a").unwrap().len(), 1);
     }
 
     #[test]

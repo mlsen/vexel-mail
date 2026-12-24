@@ -51,5 +51,5 @@ pub use rich_html::{
     sanitize_html_for_browser, RichBlock,
 };
 pub use secrets::{CredentialStore, SecretStorageKind};
-pub use store::MailStore;
+pub use store::{FlagChange, MailStore};
 pub use threads::ThreadLinks;
