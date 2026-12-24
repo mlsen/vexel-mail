@@ -399,6 +399,10 @@ impl MailStore {
                 FOREIGN KEY (account_id, kind, collection_url)
                     REFERENCES dav_collections(account_id, kind, url) ON DELETE CASCADE
             );
+            -- Addresses whose contact the user removed: not collected from mails again.
+            CREATE TABLE IF NOT EXISTS removed_contacts (
+                email TEXT PRIMARY KEY COLLATE NOCASE
+            );
             CREATE INDEX IF NOT EXISTS idx_events_remote ON events(account_id, remote_id);
             CREATE INDEX IF NOT EXISTS idx_contacts_remote ON contacts(account_id, remote_id);
             "#,
@@ -2301,6 +2305,10 @@ impl MailStore {
                 ct.source.as_db_str(),
             ],
         )?;
+        // Back by the user's own doing (or from the address book).
+        self.conn
+            .prepare_cached("DELETE FROM removed_contacts WHERE email = ?1")?
+            .execute(params![ct.email.trim()])?;
         Ok(())
     }
 
@@ -2352,9 +2360,17 @@ impl MailStore {
         Ok(out)
     }
 
+    /// Removes a contact. Its address is not collected from mails again
+    /// ([`Self::harvest_contacts_from_messages`]) unless it is added anew.
     pub fn delete_contact(&self, contact_id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM contacts WHERE id = ?1", params![contact_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO removed_contacts (email)
+             SELECT TRIM(email) FROM contacts WHERE id = ?1 AND TRIM(email) != ''",
+            params![contact_id],
+        )?;
+        tx.execute("DELETE FROM contacts WHERE id = ?1", params![contact_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2375,6 +2391,7 @@ impl MailStore {
               AND LOWER(m.sender_email) NOT LIKE 'do-not-reply%'
               AND LOWER(m.sender_email) NOT LIKE 'donotreply%'
               AND LOWER(m.sender_email) NOT LIKE 'mailer-daemon%'
+              AND NOT EXISTS (SELECT 1 FROM removed_contacts r WHERE r.email = TRIM(m.sender_email))
             ORDER BY m.received_at DESC
             LIMIT 200
             "#,
@@ -3950,6 +3967,35 @@ pub(crate) mod tests {
         assert!(harvested >= 1);
         let contacts = store.list_contacts("lukas").unwrap();
         assert!(!contacts.is_empty());
+    }
+
+    #[test]
+    fn a_removed_contact_is_not_collected_again() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_mailbox(&store).unwrap();
+        store.harvest_contacts_from_messages().unwrap();
+        let contact = store.list_contacts("lukas").unwrap().remove(0);
+        store.delete_contact(&contact.id).unwrap();
+        assert_eq!(store.harvest_contacts_from_messages().unwrap(), 0);
+        assert!(store.list_contacts("lukas").unwrap().is_empty());
+        // Added by hand: a contact like any other, and its removal counts again.
+        let by_hand = Contact {
+            id: "local-1".into(),
+            email: contact.email.to_uppercase(),
+            source: ContactSource::Local,
+            ..contact
+        };
+        store.upsert_contact(&by_hand).unwrap();
+        let noted = |store: &MailStore| -> i64 {
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM removed_contacts", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(noted(&store), 0);
+        store.delete_contact("local-1").unwrap();
+        assert_eq!(noted(&store), 1);
+        assert_eq!(store.harvest_contacts_from_messages().unwrap(), 0);
     }
 
     #[test]
