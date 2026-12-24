@@ -370,13 +370,14 @@ impl ImapBackend {
                     flags_due,
                 },
             ) {
-                Ok(s) => {
+                Ok((s, complete)) => {
                     // New mail in spam is not "new mail" for the notification.
                     if folder.role != FolderRole::Spam {
                         total.fetched += s.fetched;
                     }
                     total.updated += s.updated;
-                    if let Some(key) = new_status_key {
+                    // With new mail left for the next round the folder is not up to date yet.
+                    if let Some(key) = new_status_key.filter(|_| complete) {
                         store.set_folder_status_key(&folder.id, &key)?;
                     }
                 }
@@ -422,12 +423,15 @@ impl ImapBackend {
             mode,
         );
         let _ = session.logout();
-        res
+        res.map(|(summary, _)| summary)
     }
 
     /// Syncs one folder: the newest `max_messages` mails completely (new mails, flags,
-    /// removals), and of the older cached mails the flags and removals (see
-    /// [`Self::reconcile_older`]).
+    /// removals), whatever else arrived since the last round, however much that is, and of
+    /// the older cached mails the flags and removals (see [`Self::reconcile_older`]).
+    ///
+    /// The flag tells whether all new mail is in the cache now. A round downloads at most
+    /// [`MAX_NEW_PER_SYNC`] mails, newest first; the next one goes on from there.
     fn sync_folder_with_session<T: Read + Write>(
         &self,
         session: &mut imap::Session<T>,
@@ -436,7 +440,7 @@ impl ImapBackend {
         folder: &Folder,
         max_messages: usize,
         mode: FlagSyncMode,
-    ) -> Result<SyncSummary> {
+    ) -> Result<(SyncSummary, bool)> {
         let mailbox = select_folder(session, &folder.remote_name, mode.condstore)?;
         // UIDs are only meaningful together with UIDVALIDITY: after a server migration or a
         // recreated folder the same UID can name a different mail, so drop the stale cache.
@@ -487,7 +491,7 @@ impl ImapBackend {
                     flags_synced_at: Some(chrono::Utc::now().timestamp()),
                 },
             )?;
-            return Ok(SyncSummary::default());
+            return Ok((SyncSummary::default(), true));
         }
 
         let start = exists
@@ -555,7 +559,7 @@ impl ImapBackend {
             })
             .collect();
         older.sort_unstable_by_key(|m| m.uid);
-        summary.updated += self.reconcile_older(
+        let (updated, synced_state) = self.reconcile_older(
             session,
             store,
             folder,
@@ -567,9 +571,48 @@ impl ImapBackend {
             &older,
             mode,
         )?;
+        summary.updated += updated;
+
+        // More may have arrived since the last round than the window shows.
+        let first_new = match store.folder_flag_sync(&folder.id)?.uid_next {
+            Some(next) => Some(next),
+            // Not recorded yet: what is newer than the newest cached mail.
+            None => existing
+                .keys()
+                .filter_map(|uid| uid.parse::<u32>().ok())
+                .max()
+                .map(|uid| uid.saturating_add(1)),
+        };
+        if let Some(first_new) = first_new.filter(|n| *n < min_uid && !window_uids.is_empty()) {
+            missing_uids.extend(
+                session
+                    .uid_search(format!("UID {first_new}:{} NOT DELETED", min_uid - 1))
+                    .map_err(|e| CoreError::Backend(format!("IMAP UID SEARCH failed: {e}")))?
+                    .into_iter()
+                    .filter(|uid| *uid < min_uid && !existing.contains_key(&uid.to_string())),
+            );
+        }
+        missing_uids.sort_unstable_by(|a, b| b.cmp(a));
+        let round = max_messages.max(MAX_NEW_PER_SYNC);
+        let complete = missing_uids.len() <= round;
+        missing_uids.truncate(round);
 
         summary.fetched +=
             self.fetch_and_store(session, store, attachments_dir, folder, &missing_uids)?;
+        // Only now: UIDNEXT says up to where all mail was fetched, so after a failure (or with
+        // mails left over) the next round has to start from the old one.
+        if complete {
+            let uid_next = synced_state
+                .uid_next
+                .or_else(|| window_uids.iter().max().map(|uid| uid.saturating_add(1)));
+            store.set_folder_flag_sync(
+                &folder.id,
+                &FolderFlagSync {
+                    uid_next,
+                    ..synced_state
+                },
+            )?;
+        }
 
         debug!(
             account = %self.cfg.id,
@@ -578,7 +621,7 @@ impl ImapBackend {
             updated = summary.updated,
             "synced IMAP folder"
         );
-        Ok(summary)
+        Ok((summary, complete))
     }
 
     /// Brings the cached mails below the sync window (`older`, ascending by UID) up to date:
@@ -593,6 +636,8 @@ impl ImapBackend {
     /// Removals: a listing of the cached UIDs shows which are gone. When none was made this
     /// round, `EXISTS`/`UIDNEXT` against the values of the last round tell whether any mail
     /// was removed at all; only then the cached UIDs are checked with `UID SEARCH`.
+    ///
+    /// Returns how many mails changed and the state to record for the next round.
     #[allow(clippy::too_many_arguments)]
     fn reconcile_older<T: Read + Write>(
         &self,
@@ -603,7 +648,7 @@ impl ImapBackend {
         window: &Window<'_>,
         older: &[OlderMail<'_>],
         mode: FlagSyncMode,
-    ) -> Result<usize> {
+    ) -> Result<(usize, FolderFlagSync)> {
         let prev = store.folder_flag_sync(&folder.id)?;
         let now = chrono::Utc::now().timestamp();
         let mut updated = 0usize;
@@ -719,22 +764,19 @@ impl ImapBackend {
             }
         }
 
-        store.set_folder_flag_sync(
-            &folder.id,
-            &FolderFlagSync {
-                // As of SELECT: what changes while we work has a higher mod-sequence and
-                // comes with the next round.
-                highest_modseq: mailbox.highest_modseq,
-                exists: Some(mailbox.exists),
-                uid_next: mailbox.uid_next,
-                flags_synced_at: if listed_all {
-                    Some(now)
-                } else {
-                    prev.flags_synced_at
-                },
+        let state = FolderFlagSync {
+            // As of SELECT: what changes while we work has a higher mod-sequence and
+            // comes with the next round.
+            highest_modseq: mailbox.highest_modseq,
+            exists: Some(mailbox.exists),
+            uid_next: mailbox.uid_next,
+            flags_synced_at: if listed_all {
+                Some(now)
+            } else {
+                prev.flags_synced_at
             },
-        )?;
-        Ok(updated)
+        };
+        Ok((updated, state))
     }
 
     /// Downloads the full mails `uids` of the selected `folder` (BODY.PEEK, \\Seen untouched)
@@ -843,7 +885,9 @@ impl ImapBackend {
         Ok(fetched)
     }
 
-    /// Loads up to `count` mails older than the oldest cached one of `folder`.
+    /// Loads up to `count` more mails of `folder`: the newest ones that are not cached yet.
+    /// Not simply those older than the oldest cached mail: a server search caches single old
+    /// mails, and everything between them and the rest would be skipped.
     pub fn load_older(
         &self,
         store: &MailStore,
@@ -852,34 +896,36 @@ impl ImapBackend {
         count: usize,
     ) -> Result<SyncSummary> {
         let mut session = self.connect()?;
-        let res = (|| {
-            session.select(&folder.remote_name).map_err(|e| {
-                CoreError::Backend(format!("IMAP SELECT {}: {e}", folder.remote_name))
-            })?;
-            let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
-            let min_cached = existing.keys().filter_map(|u| u.parse::<u32>().ok()).min();
-            let query = match min_cached {
-                Some(1) => return Ok(SyncSummary::default()),
-                Some(min) => format!("UID 1:{} NOT DELETED", min - 1),
-                None => "NOT DELETED".to_string(),
-            };
-            let mut uids: Vec<u32> = session
-                .uid_search(&query)
-                .map_err(|e| CoreError::Backend(format!("IMAP UID SEARCH failed: {e}")))?
-                .into_iter()
-                .filter(|u| !existing.contains_key(&u.to_string()))
-                .collect();
-            uids.sort_unstable_by(|a, b| b.cmp(a));
-            uids.truncate(count);
-            let fetched =
-                self.fetch_and_store(&mut session, store, attachments_dir, folder, &uids)?;
-            Ok(SyncSummary {
-                fetched,
-                updated: 0,
-            })
-        })();
+        let res = self.load_older_with_session(&mut session, store, attachments_dir, folder, count);
         let _ = session.logout();
         res
+    }
+
+    fn load_older_with_session<T: Read + Write>(
+        &self,
+        session: &mut imap::Session<T>,
+        store: &MailStore,
+        attachments_dir: &Path,
+        folder: &Folder,
+        count: usize,
+    ) -> Result<SyncSummary> {
+        session
+            .select(&folder.remote_name)
+            .map_err(|e| CoreError::Backend(format!("IMAP SELECT {}: {e}", folder.remote_name)))?;
+        let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
+        let mut uids: Vec<u32> = session
+            .uid_search("NOT DELETED")
+            .map_err(|e| CoreError::Backend(format!("IMAP UID SEARCH failed: {e}")))?
+            .into_iter()
+            .filter(|u| !existing.contains_key(&u.to_string()))
+            .collect();
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+        uids.truncate(count);
+        let fetched = self.fetch_and_store(session, store, attachments_dir, folder, &uids)?;
+        Ok(SyncSummary {
+            fetched,
+            updated: 0,
+        })
     }
 
     /// Searches `query` on the server (subject, sender, body) in every folder except trash and
@@ -1384,6 +1430,10 @@ fn move_selected_uid<T: Read + Write>(
     Ok(())
 }
 
+/// How many new mails of a folder one sync downloads at most, so a mailbox someone moved
+/// thousands of mails into does not keep everything else waiting. The rest follows with the
+/// next syncs.
+const MAX_NEW_PER_SYNC: usize = 500;
 /// Without CONDSTORE: how long the flags of a folder's older cached mails may be stale before
 /// they are listed again in full.
 const FULL_FLAG_SYNC_SECS: i64 = 10 * 60;
@@ -2368,7 +2418,7 @@ mod tests {
     /// command gets the next entry of `answers` (untagged lines, may be empty) and a tagged
     /// `OK`. The handle yields the commands it saw, without their tags.
     fn scripted_session(
-        answers: Vec<&'static str>,
+        answers: Vec<impl Into<String>>,
     ) -> (
         imap::Session<TcpStream>,
         std::thread::JoinHandle<Vec<String>>,
@@ -2376,6 +2426,7 @@ mod tests {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let answers: Vec<String> = answers.into_iter().map(Into::into).collect();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -2389,10 +2440,10 @@ mod tests {
                 }
                 let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
                 let untagged = if cmd.starts_with("LOGIN ") {
-                    ""
+                    String::new()
                 } else {
                     seen.push(cmd.to_string());
-                    answers.next().unwrap_or("")
+                    answers.next().unwrap_or_default()
                 };
                 let reply = format!("{untagged}{tag} OK done\r\n");
                 if stream.write_all(reply.as_bytes()).is_err() {
@@ -2647,11 +2698,11 @@ mod tests {
         store: &MailStore,
         folder: &Folder,
         mode: FlagSyncMode,
-        answers: Vec<&'static str>,
+        answers: Vec<impl Into<String>>,
     ) -> (SyncSummary, Vec<String>) {
         let (mut session, server) = scripted_session(answers);
         let dir = std::env::temp_dir().join(format!("vexel-imap-{}", Uuid::new_v4()));
-        let summary = backend
+        let (summary, _) = backend
             .sync_folder_with_session(&mut session, store, &dir, folder, 3, mode)
             .unwrap();
         drop(session);
@@ -2801,6 +2852,98 @@ mod tests {
                 flags_synced_at: store.folder_flag_sync(&folder.id).unwrap().flags_synced_at,
             }
         );
+    }
+
+    /// The answer to a `UID FETCH … BODY.PEEK[]` for `uids`, one small unread mail each.
+    fn bodies(uids: &[u32]) -> String {
+        uids.iter()
+            .map(|uid| {
+                let raw = format!("From: anna@example.com\r\nSubject: Mail {uid}\r\n\r\nhi\r\n");
+                format!(
+                    "* {uid} FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{raw})\r\n",
+                    raw.len()
+                )
+            })
+            .collect()
+    }
+
+    fn cached_uids(store: &MailStore, folder: &Folder) -> Vec<String> {
+        cached_flags(store, folder)
+            .into_iter()
+            .map(|(uid, ..)| uid)
+            .collect()
+    }
+
+    #[test]
+    fn new_mail_beyond_the_window_is_fetched_too() {
+        // Synced up to UID 10; then twenty mails arrived while the machine was off.
+        let (backend, store, folder) = cached_inbox(&[8, 9, 10]);
+        store
+            .set_folder_flag_sync(
+                &folder.id,
+                &FolderFlagSync {
+                    highest_modseq: None,
+                    exists: Some(3),
+                    uid_next: Some(11),
+                    flags_synced_at: Some(chrono::Utc::now().timestamp()),
+                },
+            )
+            .unwrap();
+        // The server search had already cached one of them.
+        cache_mail(&store, &folder, "20");
+        let window = "* 21 FETCH (UID 28 FLAGS (\\Seen))\r\n* 22 FETCH (UID 29 FLAGS ())\r\n* 23 FETCH (UID 30 FLAGS ())\r\n";
+        let newest: Vec<u32> = (17..=30).rev().filter(|u| *u != 20).take(12).collect();
+        let rest: Vec<u32> = (11..=30).rev().filter(|u| *u != 20).skip(12).collect();
+        let (summary, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            PLAIN,
+            vec![
+                "* 23 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 31] ok\r\n".into(),
+                window.into(),
+                "* SEARCH 8 9 10 20\r\n".into(),
+                "* SEARCH 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27\r\n".into(),
+                bodies(&newest),
+                bodies(&rest),
+            ],
+        );
+        assert_eq!(seen[3], "UID SEARCH UID 11:27 NOT DELETED", "{seen:?}");
+        assert_eq!(summary.fetched, 19);
+        let expected: Vec<String> = (8..=30).map(|u| u.to_string()).collect();
+        assert_eq!(cached_uids(&store, &folder), expected);
+        assert_eq!(
+            store.folder_flag_sync(&folder.id).unwrap().uid_next,
+            Some(31)
+        );
+    }
+
+    #[test]
+    fn loading_older_mail_fills_the_gap_above_a_search_hit() {
+        // UID 1 came from a server search; 2 to 7 were never loaded.
+        let (backend, store, folder) = cached_inbox(&[1, 8, 9, 10]);
+        let dir = std::env::temp_dir().join(format!("vexel-imap-{}", Uuid::new_v4()));
+        let load = |answers: Vec<String>, count| {
+            let (mut session, server) = scripted_session(answers);
+            let summary = backend
+                .load_older_with_session(&mut session, &store, &dir, &folder, count)
+                .unwrap();
+            drop(session);
+            (summary.fetched, server.join().unwrap())
+        };
+        let select = "* 10 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n";
+        let all = "* SEARCH 1 2 3 4 5 6 7 8 9 10\r\n";
+        let (fetched, seen) = load(vec![select.into(), all.into(), bodies(&[7, 6, 5, 4])], 4);
+        assert_eq!(seen[1], "UID SEARCH NOT DELETED");
+        assert_eq!(seen[2], "UID FETCH 7,6,5,4 (UID FLAGS BODY.PEEK[])");
+        assert_eq!(fetched, 4);
+        let (fetched, _) = load(vec![select.into(), all.into(), bodies(&[3, 2])], 4);
+        assert_eq!(fetched, 2);
+        assert_eq!(cached_uids(&store, &folder).len(), 10);
+        // Everything is here: nothing left to load.
+        let (fetched, seen) = load(vec![select.into(), all.into()], 4);
+        assert_eq!((fetched, seen.len()), (0, 2));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
