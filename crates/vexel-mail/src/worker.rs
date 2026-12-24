@@ -902,6 +902,7 @@ fn run_worker_loop(
                     &mut uploaded,
                     &emit,
                     &draft,
+                    None,
                 ) {
                     Ok(msg) => emit(WorkerEvent::MailSent(msg)),
                     Err(error) if is_transient_send_error(&error) => {
@@ -942,6 +943,7 @@ fn run_worker_loop(
                     &mut uploaded,
                     &emit,
                     &draft,
+                    Some(&id),
                 );
                 settle_parked_send(&store, &emit, id, draft, outcome);
             }
@@ -2119,7 +2121,8 @@ fn settle_parked_send(
 
 /// Sends one mail (SMTP or Graph), files the copy in "Gesendet" and deletes the draft it came
 /// from. `Ok` carries the status line, `Err` the error ([`is_transient_send_error`] tells
-/// whether the outbox should retry it).
+/// whether the outbox should retry it). A mail from the outbox (`outbox_id`) leaves it the
+/// moment the server has accepted it, not only when all the rest is done.
 #[allow(clippy::too_many_arguments)]
 fn send_draft_now(
     store: &MailStore,
@@ -2130,6 +2133,7 @@ fn send_draft_now(
     uploaded: &mut UploadedDrafts,
     emit: &dyn Fn(WorkerEvent),
     draft: &OutgoingDraft,
+    outbox_id: Option<&str>,
 ) -> std::result::Result<String, String> {
     let sent_folder = store
         .folder_by_role(&draft.account_id, FolderRole::Sent)
@@ -2141,6 +2145,7 @@ fn send_draft_now(
             &[("account", &draft.account_id)],
         ));
     };
+    let mut local_copy = None;
     // Wraps the backend's error in a text naming the way it was sent.
     let (res, describe_error): (_, fn(&str) -> String) = match acc.protocol {
         ProtocolKind::Imap => {
@@ -2157,6 +2162,10 @@ fn send_draft_now(
                         draft,
                         sent_remote.as_deref(),
                         thread.as_ref().map(|(m, r)| (m.as_str(), r.as_str())),
+                        || {
+                            let keep_copy = sent_folder.is_some();
+                            local_copy = mail_is_out(store, draft, outbox_id, keep_copy);
+                        },
                     )
                 }),
                 |err| tf("mail.worker.send.smtp_error", &[("err", err)]),
@@ -2172,7 +2181,10 @@ fn send_draft_now(
                 // Graph stores the copy itself (saveToSentItems / reply send).
                 GraphBackend::from_config(&acc, secrets)
                     .and_then(|b| b.send_mail(draft, reply_to.as_deref()))
-                    .map(|()| true),
+                    .map(|()| {
+                        mail_is_out(store, draft, outbox_id, false);
+                        true
+                    }),
                 |err| tf("mail.worker.send.m365_error", &[("err", err)]),
             )
         }
@@ -2186,12 +2198,16 @@ fn send_draft_now(
             // Sent sync would show the mail twice.
             match (server_has_copy, sent_folder) {
                 (true, Some(folder)) => {
+                    if let Some(id) = local_copy {
+                        let _ = store.delete_message(&id);
+                    }
                     let _ = self_cmd_tx.send(WorkerCmd::SyncFolder {
                         account_id: acc.id.clone(),
                         folder_id: folder.id,
                     });
                 }
                 (true, None) => {}
+                (false, _) if local_copy.is_some() => {}
                 (false, _) => {
                     let _ = store.record_sent_draft(draft);
                 }
@@ -2206,6 +2222,26 @@ fn send_draft_now(
         }
         Err(err) => Err(describe_error(&err.to_string())),
     }
+}
+
+/// The server has accepted a mail: it leaves the outbox at once, so nothing sends it a second
+/// time when the program ends before the copy in "Gesendet" is filed. Until then a local copy
+/// there stands in for it (`keep_copy`); its id is returned.
+fn mail_is_out(
+    store: &MailStore,
+    draft: &OutgoingDraft,
+    outbox_id: Option<&str>,
+    keep_copy: bool,
+) -> Option<String> {
+    if let Some(id) = outbox_id {
+        if let Err(err) = store.outbox_remove(id) {
+            warn!(error = %err, "could not take a sent mail out of the outbox");
+        }
+    }
+    if !keep_copy {
+        return None;
+    }
+    store.record_sent_draft(draft).ok().map(|m| m.id)
 }
 
 /// `(Message-ID, References)` of the mail an IMAP draft answers.
@@ -2295,6 +2331,7 @@ fn flush_outbox(
             uploaded,
             emit,
             &item.draft,
+            Some(&item.id),
         ) {
             Ok(_) => {
                 let _ = store.outbox_remove(&item.id);
@@ -2669,6 +2706,17 @@ mod tests {
         }
     }
 
+    fn test_account() -> vexel_mail_core::Account {
+        vexel_mail_core::Account {
+            id: "worker-test".into(),
+            name: "Test".into(),
+            email: "test@example.org".into(),
+            protocol: ProtocolKind::Imap,
+            host: String::new(),
+            enabled: true,
+        }
+    }
+
     /// The mail of the undo-send window leaves the outbox only once it is sent; a mail the
     /// server would reject stays there (held) and comes back for editing.
     #[test]
@@ -2746,6 +2794,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The program ends right after the server took the mail: it is not in the outbox to be
+    /// sent again, and there is a copy of it.
+    #[test]
+    fn an_accepted_mail_is_out_of_the_outbox_before_its_copy_is_filed() {
+        let store = MailStore::open_in_memory().unwrap();
+        store.upsert_account(&test_account()).unwrap();
+        let draft = OutgoingDraft {
+            account_id: test_account().id,
+            to: vec!["anna@example.org".into()],
+            subject: "Angebot".into(),
+            body_text: "Hallo".into(),
+            ..Default::default()
+        };
+        store
+            .outbox_schedule("undo-1", &draft, chrono::Utc::now())
+            .unwrap();
+        let copy = mail_is_out(&store, &draft, Some("undo-1"), true).unwrap();
+        assert!(store.outbox_list().unwrap().is_empty());
+        let copy = store.get_message(&copy).unwrap().unwrap();
+        assert_eq!(
+            (copy.folder_role, copy.subject.as_str()),
+            (FolderRole::Sent, "Angebot")
+        );
+        // Microsoft 365 files its own copy.
+        assert!(mail_is_out(&store, &draft, None, false).is_none());
+    }
+
     /// Closing the program right after writing: nothing that was queued is dropped, and a
     /// draft that cannot reach a server is in the local folder.
     #[test]
@@ -2754,18 +2829,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("cache.db");
         let store = MailStore::open(&db).unwrap();
-        store
-            .upsert_account(&vexel_mail_core::Account {
-                id: "finish-test".into(),
-                name: "Test".into(),
-                email: "test@example.org".into(),
-                protocol: ProtocolKind::Imap,
-                host: String::new(),
-                enabled: true,
-            })
-            .unwrap();
+        store.upsert_account(&test_account()).unwrap();
         let draft = |subject: &str, prev: Option<String>| OutgoingDraft {
-            account_id: "finish-test".into(),
+            account_id: test_account().id,
             to: vec!["anna@example.org".into()],
             bcc: vec!["ben@example.org".into()],
             subject: subject.into(),
@@ -2796,7 +2862,7 @@ mod tests {
         });
         let contact = Contact {
             id: "ct-finish".into(),
-            account_id: "finish-test".into(),
+            account_id: test_account().id,
             remote_id: String::new(),
             display_name: "Anna".into(),
             email: "anna@example.org".into(),

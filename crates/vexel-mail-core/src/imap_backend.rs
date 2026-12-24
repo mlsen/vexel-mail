@@ -1250,11 +1250,14 @@ impl ImapBackend {
     /// so the caller knows whether a local copy is needed.
     /// `thread`: `(Message-ID, References)` of the mail being replied to (ids without brackets),
     /// so the reply lands in the same thread in the recipient's client.
+    /// `accepted` is called as soon as the mail is on its way: from then on it must not be
+    /// sent again, whatever becomes of the copy.
     pub fn send_smtp(
         &self,
         draft: &OutgoingDraft,
         sent_remote_name: Option<&str>,
         thread: Option<(&str, &str)>,
+        accepted: impl FnOnce(),
     ) -> Result<bool> {
         let smtp_host = self.smtp_host()?;
         let smtp_port = self.cfg.effective_smtp_port();
@@ -1284,6 +1287,7 @@ impl ImapBackend {
         let resp = transport.send(&email).map_err(|e| {
             CoreError::Backend(tf("mail.core.imap.smtp_failed", &[("err", &e.to_string())]))
         })?;
+        accepted();
         let smtp_reply: String = resp.message().collect::<Vec<_>>().join(" ");
         info!(
             account = %self.cfg.id,
