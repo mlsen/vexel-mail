@@ -2378,6 +2378,13 @@ fn flush_outbox(
     let now = chrono::Utc::now();
     let items = store.outbox_list().unwrap_or_default();
     let mut sent = 0usize;
+    // An attempt nobody asked for shows nothing until a mail is out: offline there is no
+    // event to end a "Sending…".
+    let progress = |ev: WorkerEvent| {
+        if report || !matches!(ev, WorkerEvent::SyncStarted(_)) {
+            emit(ev);
+        }
+    };
     for item in items.into_iter().filter(|i| pick(i, now)) {
         if !store
             .outbox_claim(&item.id, OUTBOX_CLAIM_LEASE)
@@ -2392,7 +2399,7 @@ fn flush_outbox(
             watchers,
             self_cmd_tx,
             uploaded,
-            emit,
+            &progress,
             &item.draft,
             Some(&item.id),
         ) {
@@ -2853,6 +2860,157 @@ mod tests {
             matches!(&ev[..], [WorkerEvent::Error(e), WorkerEvent::StoreChanged] if e == "x: weg"),
             "{ev:?}"
         );
+    }
+
+    /// Everything for an account whose server cannot be reached: errors stay errors, nothing
+    /// typed or marked is lost, and nothing is shown as still running.
+    #[test]
+    fn without_a_connection_nothing_is_lost_and_no_success_is_claimed() {
+        let dir = std::env::temp_dir().join(format!("vexel-offline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("cache.db");
+        // Nothing listens on this port of this machine.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let host = "127.0.0.1";
+        let mut cfg =
+            AccountConfig::new_imap("off", "Test", "test@example.org", host, port, host, port);
+        cfg.password_cmd = Some("echo secret".into());
+        cfg.caldav_url = Some(format!("http://{host}:{port}/cal/"));
+        cfg.carddav_url = Some(format!("http://{host}:{port}/card/"));
+        let store = MailStore::open(&db).unwrap();
+        store.upsert_account(&cfg.to_account()).unwrap();
+        let folder = Folder {
+            id: "off:INBOX".into(),
+            account_id: "off".into(),
+            name: "INBOX".into(),
+            remote_name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            unread_count: 0,
+        };
+        store.upsert_folder(&folder).unwrap();
+        let mail = vexel_mail_core::Message {
+            id: "off:INBOX:7".into(),
+            remote_uid: "7".into(),
+            folder_id: folder.id.clone(),
+            ..store
+                .record_local_draft(&OutgoingDraft {
+                    account_id: "off".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        store.upsert_message(&mail).unwrap();
+        store.set_flagged(&mail.id, true).unwrap();
+        let worker = SyncWorker::spawn(db, dir.join("att"), vec![cfg], 50, None);
+
+        for cmd in [
+            WorkerCmd::SyncAll,
+            WorkerCmd::SearchServer {
+                query: "Rechnung".into(),
+            },
+            WorkerCmd::LoadOlder {
+                folder_ids: vec![folder.id.clone()],
+            },
+            WorkerCmd::SyncCalendarAndContacts,
+        ] {
+            worker.send(cmd);
+            wait_for(&worker, |ev| match ev {
+                WorkerEvent::Error(_) => Some(()),
+                WorkerEvent::SyncFinished { summary, .. } => panic!("{summary}"),
+                _ => None,
+            });
+        }
+        let waiting = store.unsent_flags("off").unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].flagged, Some(true));
+
+        let now = chrono::Utc::now();
+        let event = CalendarEvent {
+            id: "ev".into(),
+            account_id: "off".into(),
+            remote_id: "ev.ics".into(),
+            title: "Alt".into(),
+            start_at: now,
+            end_at: now + chrono::Duration::hours(1),
+            location: String::new(),
+            organizer_name: String::new(),
+            organizer_email: String::new(),
+            is_all_day: false,
+            response_status: EventResponseStatus::Organizer,
+            body_preview: String::new(),
+            meeting_url: None,
+            reminder_minutes: None,
+        };
+        worker.send(WorkerCmd::UpdateEvent {
+            original: Box::new(event.clone()),
+            draft: NewEventDraft {
+                account_id: "off".into(),
+                title: "Neu".into(),
+                start_at: now,
+                end_at: now + chrono::Duration::hours(2),
+                location: "Raum".into(),
+                attendees: Vec::new(),
+                body: "Notiz".into(),
+                body_appends: false,
+                recurrence: RecurrenceRule::None,
+                all_day: false,
+            },
+        });
+        let (original, draft) = wait_for(&worker, |ev| match ev {
+            WorkerEvent::EventNotSaved {
+                original, draft, ..
+            } => Some((original, draft)),
+            _ => None,
+        });
+        assert_eq!(*original, event);
+        assert_eq!(
+            (draft.title.as_str(), draft.body.as_str()),
+            ("Neu", "Notiz")
+        );
+
+        let contact = Contact {
+            id: "ct".into(),
+            account_id: "off".into(),
+            remote_id: "ct.vcf".into(),
+            display_name: "Anna".into(),
+            email: "anna@example.org".into(),
+            phone: "123".into(),
+            company: String::new(),
+            job_title: String::new(),
+            notes: String::new(),
+            source: ContactSource::CardDav,
+        };
+        worker.send(WorkerCmd::SaveContact(contact.clone()));
+        let back = wait_for(&worker, |ev| match ev {
+            WorkerEvent::ContactNotSaved { contact, .. } => Some(contact),
+            _ => None,
+        });
+        assert_eq!(*back, contact);
+
+        // A mail waiting in the outbox is tried again quietly.
+        let draft = OutgoingDraft {
+            account_id: "off".into(),
+            to: vec!["anna@example.org".into()],
+            subject: "Wartet".into(),
+            body_text: "Hallo".into(),
+            ..Default::default()
+        };
+        store.outbox_add("wait", &draft, "offline").unwrap();
+        worker.send(WorkerCmd::FlushOutbox {
+            force: true,
+            report: false,
+        });
+        wait_for(&worker, |ev| match ev {
+            WorkerEvent::StoreChanged => Some(()),
+            other => panic!("{other:?}"),
+        });
+        let item = &store.outbox_list().unwrap()[0];
+        assert_eq!(item.kind, vexel_mail_core::OutboxKind::Retry);
+        worker.shutdown_after_queued(Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What a dialog waits for comes back under its own name, not as "some error": a sync that
