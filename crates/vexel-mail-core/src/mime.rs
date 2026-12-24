@@ -101,36 +101,66 @@ pub fn parse_rfc822(raw: &[u8]) -> ParsedMail {
         .and_then(|dt| Utc.timestamp_opt(dt.to_timestamp(), 0).single())
         .unwrap_or_else(Utc::now);
 
-    // Only a real text/html part: `body_html()` would convert a text/plain body to HTML,
-    // which then hid the plain-text quote/signature detection and doubled the stored size.
-    let body_html = parsed
-        .html_body()
-        .next()
-        .filter(|part| matches!(part.kind(), PartKind::Html))
-        .and_then(|part| part.text().map(String::from))
-        .filter(|h| !h.trim().is_empty());
-
+    // A body can have several parts: Apple Mail puts attachments between paragraphs, mailing
+    // lists append their footer as a part of its own. All of them belong to the mail.
+    let texts: Vec<String> = parsed
+        .text_bodies()
+        .map(|text| normalize_newlines(&text))
+        .filter(|text| !text.trim().is_empty())
+        .collect();
     // Some senders (PayPal's mailing system, for one) put HTML source into the text/plain
     // part: then the HTML is the real body and the text is derived from it, otherwise list
     // snippets, search, reply quotes and forwards were full of tags.
-    let plain = parsed
-        .body_text(0)
-        .map(|plain| normalize_newlines(plain.as_ref()));
-    let plain_is_html = plain.as_deref().is_some_and(looks_like_html);
-    let body_html = body_html.or_else(|| plain.clone().filter(|_| plain_is_html));
-    let body_text = match plain {
-        Some(plain) if !plain_is_html => plain,
-        _ => body_html
+    let plain_is_html = texts.iter().any(|text| looks_like_html(text));
+    // Only with a real HTML part: converting a text/plain mail to HTML would hide the
+    // plain-text quote/signature detection and double the stored size.
+    let html_parts: Vec<(bool, String)> = parsed
+        .html_body()
+        .filter_map(|part| {
+            let is_html = matches!(part.kind(), PartKind::Html);
+            (is_html || matches!(part.kind(), PartKind::Text))
+                .then(|| part.text().map(|text| (is_html, text.into_owned())))
+                .flatten()
+        })
+        .filter(|(_, text)| !text.trim().is_empty())
+        .map(|(is_html, text)| {
+            if is_html {
+                return (true, text);
+            }
+            let text = normalize_newlines(&text);
+            (looks_like_html(&text), text)
+        })
+        .collect();
+    let body_html = html_parts.iter().any(|(is_html, _)| *is_html).then(|| {
+        let parts: Vec<String> = html_parts
+            .into_iter()
+            .map(|(is_html, text)| if is_html { text } else { text_as_html(&text) })
+            .collect();
+        parts.join("\n")
+    });
+    let body_text = if plain_is_html || texts.is_empty() {
+        body_html
             .as_deref()
             .map(html_to_reader_text)
-            .unwrap_or_default(),
+            .unwrap_or_default()
+    } else {
+        texts.join("\n\n")
     };
 
     let snippet = make_snippet(&body_text);
 
     let mut attachments = Vec::new();
     let mut invite: Option<MeetingInvite> = None;
-    for (idx, part) in parsed.attachments().enumerate() {
+    // Pictures between two text parts count as part of the body, not as attachments. The
+    // reader shows the text only, so they are offered like the others, in the mail's order.
+    let mut parts: Vec<_> = parsed.attachments().collect();
+    for part in parsed.html_body().chain(parsed.text_body()) {
+        if !part.is_text() && !parts.iter().any(|p| p.id() == part.id()) {
+            parts.push(part);
+        }
+    }
+    parts.sort_by_key(|part| part.offset_header());
+    for (idx, part) in parts.into_iter().enumerate() {
         let filename = part
             .attachment_name()
             .map(sanitize_filename)
@@ -386,6 +416,20 @@ pub(crate) fn make_snippet(body: &str) -> String {
 fn normalize_newlines(input: &str) -> String {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
     collapse_blank_lines(&normalized)
+}
+
+/// A plain-text part as HTML, for a mail whose other parts are HTML.
+fn text_as_html(text: &str) -> String {
+    let mut html = String::with_capacity(text.len() + 16);
+    html.push_str("<div>");
+    for (i, line) in text.lines().enumerate() {
+        if i > 0 {
+            html.push_str("<br>\n");
+        }
+        crate::rich_html::push_html_escaped(&mut html, line);
+    }
+    html.push_str("</div>");
+    html
 }
 
 /// Converts HTML email bodies into clean, readable plain paragraphs for the `vexel-ui` reader.
@@ -790,5 +834,101 @@ DTSTART:20270105T090000Z\r\nDTEND:20270105T100000Z\r\nEND:VEVENT\r\nEND:VCALENDA
         assert_eq!(parsed.attachments[0].data, b"%PDF-1.4");
         assert_eq!(parsed.attachments[1].mime_type, "text/calendar");
         assert!(parsed.invite.is_some());
+    }
+
+    /// A multipart/mixed mail with `parts` as (Content-Type and other headers, body).
+    fn mixed(parts: &[(&str, &str)]) -> String {
+        let mut raw = String::from(
+            "From: anna@example.de\r\nTo: ml@example.de\r\nSubject: Vertrag\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n",
+        );
+        for (head, body) in parts {
+            raw.push_str(&format!("--b\r\n{head}\r\n\r\n{body}\r\n"));
+        }
+        raw + "--b--\r\n"
+    }
+
+    const PDF: (&str, &str) = (
+        "Content-Type: application/pdf; name=\"a.pdf\"\r\nContent-Disposition: inline; filename=\"a.pdf\"\r\nContent-Transfer-Encoding: base64",
+        "JVBERi0xLjQ=",
+    );
+
+    #[test]
+    fn text_after_an_attachment_belongs_to_the_mail() {
+        let raw = mixed(&[
+            (
+                "Content-Type: text/plain; charset=utf-8",
+                "Hallo, siehe Anlage:",
+            ),
+            PDF,
+            (
+                "Content-Type: text/plain; charset=utf-8",
+                "Bitte bis Freitag unterschreiben!",
+            ),
+        ]);
+        let parsed = parse_rfc822(raw.as_bytes());
+        assert_eq!(
+            parsed.body_text,
+            "Hallo, siehe Anlage:\n\nBitte bis Freitag unterschreiben!"
+        );
+        assert!(parsed.body_html.is_none());
+        assert_eq!(parsed.attachments.len(), 1);
+        assert!(parsed.snippet.contains("unterschreiben"));
+    }
+
+    #[test]
+    fn html_around_an_attachment_and_a_text_footer_are_joined() {
+        let raw = mixed(&[
+            (
+                "Content-Type: text/html; charset=utf-8",
+                "<html><body><p>Hallo, siehe Anlage:</p></body></html>",
+            ),
+            PDF,
+            (
+                "Content-Type: text/html; charset=utf-8",
+                "<html><body><p>Bitte bis Freitag</p></body></html>",
+            ),
+            (
+                "Content-Type: text/plain; charset=utf-8",
+                "-- \r\nListe <liste@example.de>\r\nAbmelden & mehr",
+            ),
+        ]);
+        let parsed = parse_rfc822(raw.as_bytes());
+        for part in [
+            "siehe Anlage",
+            "Bitte bis Freitag",
+            "Liste <liste@example.de>",
+            "Abmelden & mehr",
+        ] {
+            assert!(
+                parsed.body_text.contains(part),
+                "{part}: {}",
+                parsed.body_text
+            );
+        }
+        let html = parsed.body_html.unwrap();
+        assert!(
+            html.contains("Liste &lt;liste@example.de&gt;<br>"),
+            "{html}"
+        );
+        let shown = format!("{:?}", crate::rich_html::parse_html_blocks(&html));
+        assert!(shown.contains("Bitte bis Freitag") && shown.contains("Abmelden & mehr"));
+    }
+
+    #[test]
+    fn a_picture_between_two_paragraphs_is_offered_as_attachment() {
+        let raw = mixed(&[
+            ("Content-Type: text/plain; charset=utf-8", "Schau mal:"),
+            (
+                "Content-Type: image/jpeg; name=\"IMG_1.jpg\"\r\nContent-Disposition: inline; filename=\"IMG_1.jpg\"\r\nContent-Transfer-Encoding: base64",
+                "/9j/4AAQ",
+            ),
+            PDF,
+            ("Content-Type: text/plain; charset=utf-8", "Gruß"),
+        ]);
+        let parsed = parse_rfc822(raw.as_bytes());
+        let names: Vec<_> = parsed.attachments.iter().map(|a| &a.filename[..]).collect();
+        assert_eq!(names, ["IMG_1.jpg", "a.pdf"]);
+        assert_eq!(parsed.body_text, "Schau mal:\n\nGruß");
     }
 }

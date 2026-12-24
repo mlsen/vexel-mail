@@ -1292,7 +1292,7 @@ fn render_inline_md(input: &str) -> String {
     out
 }
 
-fn push_html_escaped(out: &mut String, s: &str) {
+pub(crate) fn push_html_escaped(out: &mut String, s: &str) {
     for ch in s.chars() {
         push_html_escaped_char(out, ch);
     }
