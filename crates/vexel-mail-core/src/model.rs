@@ -951,7 +951,24 @@ pub struct CalendarEvent {
     pub reminder_minutes: Option<i64>,
 }
 
+/// Length of the description a CalDAV event is cached with.
+pub(crate) const DAV_NOTES_CHARS: usize = 2000;
+/// Microsoft's `bodyPreview` ends after 255 characters; a little less, as blanks at its end
+/// may be missing.
+const GRAPH_NOTES_CHARS: usize = 240;
+
 impl CalendarEvent {
+    /// Whether `body_preview` may be only the beginning of the description on the server. It
+    /// must then not be written back in place of it.
+    pub fn notes_may_be_cut(&self) -> bool {
+        let limit = if self.id.starts_with("dav-") {
+            DAV_NOTES_CHARS
+        } else {
+            GRAPH_NOTES_CHARS
+        };
+        !self.remote_id.is_empty() && self.body_preview.chars().count() >= limit
+    }
+
     /// When the desktop reminder for this event is due, or `None` (all-day, declined, off).
     pub fn reminder_at(&self, default_minutes: i64) -> Option<DateTime<Utc>> {
         if self.is_all_day || self.response_status == EventResponseStatus::Declined {
@@ -1073,6 +1090,10 @@ pub struct NewEventDraft {
     pub location: String,
     pub attendees: Vec<String>,
     pub body: String,
+    /// `body` is added to the end of the event's description instead of replacing it
+    /// ([`CalendarEvent::notes_may_be_cut`]).
+    #[serde(default)]
+    pub body_appends: bool,
     #[serde(default)]
     pub recurrence: RecurrenceRule,
     /// All-day: `start_at`/`end_at` are UTC midnights of the first day and of the day after

@@ -208,6 +208,23 @@ mod tests {
     }
 
     #[test]
+    fn a_description_known_only_in_part_is_not_offered_for_editing() {
+        let mut modal = NewEventModalState::new();
+        let mut event = ev("a", 1, 9);
+        event.remote_id = "E1".into();
+        event.body_preview = "Agenda".into();
+        modal.open_edit(&event);
+        assert!(!modal.notes_append);
+        assert_eq!(modal.notes.text(), "Agenda");
+        event.body_preview = "x".repeat(255);
+        modal.open_edit(&event);
+        assert!(modal.notes_append);
+        assert!(modal.notes.is_empty());
+        modal.open_fresh("a".into(), Local::now().date_naive());
+        assert!(!modal.notes_append);
+    }
+
+    #[test]
     fn labels_stay_german() {
         vexel_mail_core::i18n::set_locale("de");
         assert_eq!(response_label(EventResponseStatus::None), "Offen");

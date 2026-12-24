@@ -40,6 +40,9 @@ pub struct NewEventModalState {
     pub location: TextInput,
     pub attendees: TextInput,
     pub notes: TextInput,
+    /// Only the beginning of the event's description is known here: `notes` starts empty and
+    /// what is typed is added to the description.
+    pub notes_append: bool,
     pub recurrence: RecurrenceRule,
     pub error_msg: Option<String>,
 }
@@ -75,6 +78,7 @@ impl NewEventModalState {
             location,
             attendees,
             notes,
+            notes_append: false,
             recurrence: RecurrenceRule::None,
             error_msg: None,
         }
@@ -100,6 +104,7 @@ impl NewEventModalState {
         self.location.clear();
         self.attendees.clear();
         self.notes.clear();
+        self.notes_append = false;
         self.recurrence = RecurrenceRule::None;
         self.error_msg = None;
         self.open = true;
@@ -135,7 +140,12 @@ impl NewEventModalState {
         self.location.set_text(&ev.location);
         // Typed-in attendees are added; the existing ones stay on the server.
         self.attendees.clear();
-        self.notes.set_text(&ev.body_preview);
+        self.notes_append = ev.notes_may_be_cut();
+        if self.notes_append {
+            self.notes.clear();
+        } else {
+            self.notes.set_text(&ev.body_preview);
+        }
         self.recurrence = RecurrenceRule::None;
         self.error_msg = None;
         self.open = true;
@@ -1514,7 +1524,11 @@ pub fn render_new_event_modal(
         &mut modal.notes,
         FocusTarget::EventNotes,
         focus,
-        &t("mail.views.event.notes_placeholder"),
+        &if modal.notes_append {
+            t("mail.views.event.notes_append_placeholder")
+        } else {
+            t("mail.views.event.notes_placeholder")
+        },
         UiHit::EventFieldNotes,
         mx0 + 14.0 * s,
         lbl_w,

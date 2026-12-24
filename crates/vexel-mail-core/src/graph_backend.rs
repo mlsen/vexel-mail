@@ -1693,8 +1693,20 @@ impl GraphBackend {
                 json!({ "displayName": draft.location.trim() }),
             );
         }
-        let body_changed = draft.body.trim() != original.body_preview.trim();
-        if body_changed {
+        let body_changed = !draft.body_appends && draft.body.trim() != original.body_preview.trim();
+        if draft.body_appends && !draft.body.trim().is_empty() {
+            // Only the beginning of the description is known here: add to the real one.
+            #[derive(Deserialize)]
+            struct WithBody {
+                body: GraphItemBody,
+            }
+            let current: WithBody =
+                graph_get_json(&format!("{url}?$select=body"), &self.access_token)?;
+            payload.insert(
+                "body".into(),
+                appended_body(current.body, draft.body.trim()),
+            );
+        } else if body_changed {
             payload.insert(
                 "body".into(),
                 json!({ "contentType": "Text", "content": draft.body }),
@@ -2359,15 +2371,36 @@ fn graph_zoned_time(t: &GraphZonedTime) -> Option<DateTime<Utc>> {
 
 /// Plain text → the small HTML Outlook shows for automatic replies.
 fn text_to_reply_html(text: &str) -> String {
-    let escaped = text
-        .trim()
+    format!("<html><body>{}</body></html>", text_to_html(text))
+}
+
+fn text_to_html(text: &str) -> String {
+    text.trim()
         .replace('&', "&amp;")
         .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    format!(
-        "<html><body>{}</body></html>",
-        escaped.replace('\n', "<br>")
-    )
+        .replace('>', "&gt;")
+        .replace('\n', "<br>")
+}
+
+/// The body of an event with `text` added below it, in the format it has.
+fn appended_body(body: GraphItemBody, text: &str) -> serde_json::Value {
+    let old = body.content;
+    if !body.content_type.eq_ignore_ascii_case("html") {
+        let content = format!("{}\n\n{text}", old.trim_end());
+        return json!({ "contentType": "Text", "content": content });
+    }
+    // ASCII only, so positions stay the same.
+    let end = old
+        .to_ascii_lowercase()
+        .rfind("</body")
+        .unwrap_or(old.len());
+    let content = format!(
+        "{}<p>{}</p>{}",
+        &old[..end],
+        text_to_html(text),
+        &old[end..]
+    );
+    json!({ "contentType": "HTML", "content": content })
 }
 
 /// A 403 on mailbox settings means the login predates the `MailboxSettings` permission.
@@ -3214,6 +3247,71 @@ mod tests {
     }
 
     #[test]
+    fn a_note_added_to_a_long_description_keeps_the_rest_of_it() {
+        use crate::http::tests::answer;
+        let (store, _) = graph_inbox();
+        let start = Utc.with_ymd_and_hms(2026, 1, 5, 9, 0, 0).unwrap();
+        let original = CalendarEvent {
+            id: graph_event_id("m", "E1"),
+            account_id: "m".into(),
+            remote_id: "E1".into(),
+            title: "Team".into(),
+            start_at: start,
+            end_at: start + chrono::Duration::hours(1),
+            location: String::new(),
+            organizer_name: String::new(),
+            organizer_email: String::new(),
+            is_all_day: false,
+            response_status: EventResponseStatus::Organizer,
+            body_preview: "x".repeat(255),
+            meeting_url: None,
+            reminder_minutes: None,
+        };
+        assert!(original.notes_may_be_cut());
+        let draft = NewEventDraft {
+            account_id: "m".into(),
+            title: "Team".into(),
+            start_at: original.start_at,
+            end_at: original.end_at,
+            location: String::new(),
+            attendees: Vec::new(),
+            body: "A < B".into(),
+            body_appends: true,
+            recurrence: RecurrenceRule::None,
+            all_day: false,
+        };
+        let (base, server) = crate::http::tests::serve(vec![
+            json_answer(
+                r#"{"body":{"contentType":"html","content":"<html><body><p>Agenda</p><a href=\"https://teams.example/j\">Join</a></body></html>"}}"#,
+            ),
+            answer("200 OK", "", "{}"),
+        ]);
+        let saved = backend_at(base)
+            .update_event(&store, &original, &draft)
+            .unwrap();
+        let seen = server.join().unwrap();
+        assert!(
+            seen[1].contains(
+                r#"<p>Agenda</p><a href=\"https://teams.example/j\">Join</a><p>A &lt; B</p></body></html>"#
+            ),
+            "{}",
+            seen[1]
+        );
+        assert_eq!(saved.body_preview, original.body_preview);
+        // Nothing typed: the description is not touched.
+        let quiet = NewEventDraft {
+            title: "Team 2".into(),
+            body: String::new(),
+            ..draft
+        };
+        let (base, server) = crate::http::tests::serve(vec![answer("200 OK", "", "{}")]);
+        backend_at(base)
+            .update_event(&store, &original, &quiet)
+            .unwrap();
+        assert!(!server.join().unwrap()[0].contains("\"body\""));
+    }
+
+    #[test]
     fn a_series_starts_on_the_day_its_first_event_does() {
         let monday = Utc.with_ymd_and_hms(2026, 1, 5, 0, 30, 0).unwrap();
         for hour in 0..24 {
@@ -3225,6 +3323,7 @@ mod tests {
                 location: String::new(),
                 attendees: Vec::new(),
                 body: String::new(),
+                body_appends: false,
                 recurrence: RecurrenceRule::Weekly,
                 all_day: false,
             };

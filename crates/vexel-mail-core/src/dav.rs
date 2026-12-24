@@ -16,7 +16,9 @@ use crate::error::{CoreError, Result};
 use crate::http::{self, HttpError};
 use crate::i18n::{t, tf};
 use crate::ical_edit;
-use crate::model::{CalendarEvent, Contact, ContactSource, EventResponseStatus, NewEventDraft};
+use crate::model::{
+    CalendarEvent, Contact, ContactSource, EventResponseStatus, NewEventDraft, DAV_NOTES_CHARS,
+};
 use crate::rich_html::{expand_ics_events, parse_ics_events};
 use crate::secrets::CredentialStore;
 use crate::store::{DavCollection, MailStore};
@@ -351,7 +353,7 @@ impl DavClient {
                 organizer_email: ev.organizer_email,
                 is_all_day: ev.all_day,
                 response_status: EventResponseStatus::None,
-                body_preview: ev.description.chars().take(2000).collect(),
+                body_preview: ev.description.chars().take(DAV_NOTES_CHARS).collect(),
                 meeting_url: ev.url,
                 reminder_minutes: None,
             };
@@ -780,7 +782,11 @@ impl DavClient {
             end_at: draft.end_at,
             location: draft.location.trim().to_string(),
             is_all_day: draft.all_day,
-            body_preview: draft.body.clone(),
+            body_preview: if draft.body_appends {
+                original.body_preview.clone()
+            } else {
+                draft.body.clone()
+            },
             ..original.clone()
         })
     }
@@ -997,7 +1003,7 @@ fn patch_event_ics(
     draft: &NewEventDraft,
     organizer: (&str, &str),
 ) -> Result<PatchedEvent> {
-    use ical_edit::{escape_text, find_prop, set_prop, utc_stamp};
+    use ical_edit::{escape_text, find_prop, own_props, set_prop, split_prop, utc_stamp};
     let mut lines = ical_edit::unfold_lines(ics);
     let loc = locate_event(&lines, original);
     let mut new_override = false;
@@ -1047,7 +1053,19 @@ fn patch_event_ics(
         set(&mut lines, &mut range, "LOCATION", line);
     }
     let body = draft.body.trim();
-    if body != original.body_preview.trim() {
+    if draft.body_appends {
+        if !body.is_empty() {
+            let line = own_props(&lines, range)
+                .into_iter()
+                .map(|i| lines[i].as_str())
+                .find(|l| split_prop(l).is_some_and(|p| p.name == "DESCRIPTION"))
+                .map_or_else(
+                    || format!("DESCRIPTION:{}", escape_text(body)),
+                    |old| format!("{old}\\n\\n{}", escape_text(body)),
+                );
+            set(&mut lines, &mut range, "DESCRIPTION", Some(line));
+        }
+    } else if body != original.body_preview.trim() {
         let line = (!body.is_empty()).then(|| format!("DESCRIPTION:{}", escape_text(body)));
         set(&mut lines, &mut range, "DESCRIPTION", line);
     }
@@ -2604,6 +2622,7 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
             location: String::new(),
             attendees: vec!["b@x.de".into()],
             body: "Zeile\nZwei".into(),
+            body_appends: false,
             recurrence: crate::model::RecurrenceRule::Weekly,
             all_day: false,
         };
@@ -2655,6 +2674,7 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
             location: ev.location.clone(),
             attendees: Vec::new(),
             body: ev.body_preview.clone(),
+            body_appends: false,
             recurrence: crate::model::RecurrenceRule::None,
             all_day: false,
         }
@@ -2695,6 +2715,34 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
         assert!(ics.contains("mailto:eve@x.de"));
         assert!(ics.contains("ORGANIZER;CN=Anna:mailto:anna@x.de"));
         assert!(ics.contains("SEQUENCE:1\r\n"));
+    }
+
+    #[test]
+    fn a_note_added_to_a_long_description_keeps_the_rest_of_it() {
+        let long = "Punkt; ".repeat(400) + "Einwahl 0123";
+        let ics = SERIES.replace("RRULE:FREQ=WEEKLY\r\n", "").replace(
+            "DESCRIPTION:Agenda",
+            &format!("DESCRIPTION;LANGUAGE=de:{}", ical_edit::escape_text(&long)),
+        );
+        let mut orig = cached(
+            "/cal/s1.ics#2026-12-14T09:00:00+00:00",
+            "2026-12-14T09:00:00Z",
+            "2026-12-14T10:00:00Z",
+        );
+        assert!(!orig.notes_may_be_cut());
+        orig.body_preview = long.chars().take(DAV_NOTES_CHARS).collect();
+        assert!(orig.notes_may_be_cut());
+        let mut draft = draft_from(&orig);
+        draft.body_appends = true;
+        draft.body = String::new();
+        let same = patch_event_ics(&ics, &orig, &draft, ("Anna", "anna@x.de")).unwrap();
+        assert_eq!(parse_ics_events(&same.ics)[0].description, long);
+        draft.body = "Laptop mitbringen".into();
+        let out = patch_event_ics(&ics, &orig, &draft, ("Anna", "anna@x.de")).unwrap();
+        assert_eq!(
+            parse_ics_events(&out.ics)[0].description,
+            format!("{long}\n\nLaptop mitbringen")
+        );
     }
 
     #[test]

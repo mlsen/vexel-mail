@@ -1853,6 +1853,7 @@ impl MailApp {
             location: self.event_modal.location.text().trim().to_string(),
             attendees,
             body: self.event_modal.notes.text().trim().to_string(),
+            body_appends: self.event_modal.notes_append,
             recurrence: self.event_modal.recurrence,
             all_day,
         };

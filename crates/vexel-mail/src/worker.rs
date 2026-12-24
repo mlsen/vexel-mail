@@ -1635,7 +1635,13 @@ fn run_worker_loop(
                     end_at: draft.end_at,
                     location: draft.location.trim().to_string(),
                     is_all_day: draft.all_day,
-                    body_preview: draft.body.clone(),
+                    body_preview: match draft.body.trim() {
+                        "" if draft.body_appends => original.body_preview.clone(),
+                        added if draft.body_appends => {
+                            format!("{}\n\n{added}", original.body_preview.trim_end())
+                        }
+                        _ => draft.body.clone(),
+                    },
                     ..original.clone()
                 };
                 let result = match acc.as_ref() {

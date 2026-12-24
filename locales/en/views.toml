@@ -97,6 +97,7 @@ attendees = "Attendees"
 attendees_placeholder = "optional: a@b.com, c@d.com"
 notes = "Notes"
 notes_placeholder = "Agenda / description…"
+notes_append_placeholder = "Added at the end of the description"
 
 # "New contact" dialog.
 [mail.views.contact_form]
