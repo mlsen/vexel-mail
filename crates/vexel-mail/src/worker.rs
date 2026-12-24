@@ -249,10 +249,13 @@ impl SyncWorker {
         let stop_clone = Arc::clone(&stop_all);
         let oauth_cancel_clone = Arc::clone(&oauth_cancel);
         let waker_clone = waker.clone();
+        // Read here: the caller may go on to change it while the thread starts.
+        let open_draft = open_compose_draft();
 
         thread::Builder::new()
             .name("vexel-mail-sync".into())
             .spawn(move || {
+                clean_up_attachments(&db_path, &attachments_dir, &open_draft);
                 let mut watchers = Watchers::default();
                 for acc in &initial_accounts {
                     watchers.start(acc, &idle_tx);
@@ -340,6 +343,47 @@ impl SyncWorker {
         let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
         let _ = self.done_rx.recv_timeout(timeout);
         self.stop_all.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The mail in the open compose window as text (its autosave), so its files are not taken for
+/// unused.
+fn open_compose_draft() -> Vec<String> {
+    std::fs::read_to_string(crate::app::compose_autosave_path())
+        .into_iter()
+        .collect()
+}
+
+/// Deletes attachments whose mail is gone, once per start. Not for a cache in another place
+/// (`--db`): it does not know the mails the attachment directory belongs to.
+fn clean_up_attachments(db_path: &Path, attachments_dir: &Path, in_use: &[String]) {
+    if db_path.file_name() != Some("cache.db".as_ref())
+        || db_path.parent() != attachments_dir.parent()
+    {
+        return;
+    }
+    let removed = MailStore::open(db_path).and_then(|store| {
+        store.remove_unused_attachments(attachments_dir, None, in_use, Duration::from_secs(3600))
+    });
+    match removed {
+        Ok(0) => {}
+        Ok(removed) => info!(removed, "removed attachments of mails that are gone"),
+        Err(err) => warn!(error = %err, "could not clean up old attachments"),
+    }
+}
+
+/// Drops everything cached of an account, its downloaded attachments included.
+pub(crate) fn remove_cached_account(store: &MailStore, attachments_dir: &Path, account_id: &str) {
+    let removed = store.remove_account(account_id).and_then(|()| {
+        store.remove_unused_attachments(
+            attachments_dir,
+            Some(account_id),
+            &open_compose_draft(),
+            Duration::ZERO,
+        )
+    });
+    if let Err(err) = removed {
+        warn!(account = %account_id, error = %err, "could not remove everything of the account");
     }
 }
 
@@ -1810,7 +1854,7 @@ fn run_worker_loop(
                 watchers.stop(&account_id);
                 secrets.delete_password(&account_id);
                 delete_token_bundle(&secrets, &account_id);
-                let _ = store.remove_account(&account_id);
+                remove_cached_account(&store, &attachments_dir, &account_id);
                 accounts.retain(|a| a.id != account_id);
                 emit(WorkerEvent::AccountRemoved(account_id));
             }

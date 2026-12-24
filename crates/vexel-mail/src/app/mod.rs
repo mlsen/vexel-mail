@@ -1449,7 +1449,7 @@ pub(crate) fn reminder_text(ev: &CalendarEvent, now: chrono::DateTime<Utc>) -> (
     (summary, body)
 }
 
-pub(super) fn compose_autosave_path() -> PathBuf {
+pub(crate) fn compose_autosave_path() -> PathBuf {
     AppConfig::default_data_dir().join("compose-autosave.json")
 }
 

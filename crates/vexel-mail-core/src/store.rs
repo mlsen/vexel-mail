@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::error::{CoreError, Result};
+use crate::mime::sanitize_filename;
 use crate::model::{
     Account, Attachment, CalendarEvent, Contact, ContactSource, EventResponseStatus, Folder,
     FolderRole, FolderSelection, ListFilter, MailboxCounts, MeetingInvite, Message, OutboxItem,
@@ -891,6 +892,80 @@ impl MailStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Deletes the downloaded attachments (`attachments_dir/<mail id>/`) of mails that are not
+    /// cached any more: deleted, moved (the mail got a new id and its own copy) or with their
+    /// account removed. Returns how many directories went.
+    ///
+    /// Files that a draft kept here or a mail in the outbox still uses stay, as do those named
+    /// in `in_use` (drafts kept elsewhere, as text). So do directories changed within `min_age`:
+    /// another process may be storing their mail right now. With `account_id` only the
+    /// directories of that account are looked at.
+    pub fn remove_unused_attachments(
+        &self,
+        attachments_dir: &Path,
+        account_id: Option<&str>,
+        in_use: &[String],
+        min_age: std::time::Duration,
+    ) -> Result<usize> {
+        let texts = |sql: &str| -> Result<Vec<String>> {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        };
+        let mut used: HashSet<String> = texts("SELECT id FROM messages")?
+            .iter()
+            .map(|id| sanitize_filename(id))
+            .collect();
+        for path in texts("SELECT local_path FROM attachments WHERE local_path IS NOT NULL")? {
+            if let Some(dir) = Path::new(&path)
+                .strip_prefix(attachments_dir)
+                .ok()
+                .and_then(|rest| rest.components().next())
+            {
+                used.insert(dir.as_os_str().to_string_lossy().into_owned());
+            }
+        }
+        let mut drafts = texts("SELECT draft_json FROM outbox")?;
+        drafts.extend(texts(
+            "SELECT body_text FROM messages WHERE remote_uid LIKE 'LOCAL-%'",
+        )?);
+        drafts.extend_from_slice(in_use);
+
+        let prefix = account_id.map(|id| sanitize_filename(&format!("{id}:")));
+        let entries = match fs::read_dir(attachments_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let ours = entry.file_type().is_ok_and(|t| t.is_dir())
+                && match &prefix {
+                    Some(prefix) => name.starts_with(prefix.as_str()),
+                    // Every id has its account in front.
+                    None => name.contains(':'),
+                };
+            if !ours || used.contains(&name) || drafts.iter().any(|text| text.contains(&name)) {
+                continue;
+            }
+            let old_enough = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= min_age));
+            if !old_enough {
+                continue;
+            }
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(err) => {
+                    tracing::warn!(dir = %entry.path().display(), error = %err, "could not remove old attachments")
+                }
+            }
+        }
+        Ok(removed)
     }
 
     pub fn delete_message(&self, message_id: &str) -> Result<()> {
@@ -3717,6 +3792,75 @@ pub(crate) mod tests {
             .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "50,10")
             .unwrap();
         assert!(hits.iter().all(|(m, _)| m.id != id));
+    }
+
+    #[test]
+    fn attachments_go_with_their_mail_unless_a_draft_uses_them() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_mailbox(&store).unwrap();
+        let base = std::env::temp_dir().join(format!("vexel-att-{}", Uuid::new_v4()));
+        let file_of = |id: &str| base.join(sanitize_filename(id)).join("0-a.pdf");
+        let headers = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+            .unwrap();
+        let template = store.get_message(&headers[0].0.id).unwrap().unwrap();
+        let account = template.account_id.clone();
+        let ids: Vec<String> = ["kept", "gone", "draft", "outbox", "window"]
+            .iter()
+            .map(|n| format!("{account}:{account}:inbox:{n}"))
+            .collect();
+        for id in &ids {
+            let file = file_of(id);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"%PDF").unwrap();
+            let mut msg = template.clone();
+            msg.id = id.clone();
+            msg.attachments = vec![Attachment {
+                id: format!("{id}:att:0"),
+                filename: "a.pdf".into(),
+                mime_type: "application/pdf".into(),
+                size_bytes: 4,
+                local_path: Some(file.to_string_lossy().into_owned()),
+            }];
+            store.upsert_message(&msg).unwrap();
+        }
+        let draft_with = |id: &str| OutgoingDraft {
+            account_id: account.clone(),
+            subject: "Weiter".into(),
+            attachments: vec![file_of(id).to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        store.record_local_draft(&draft_with(&ids[2])).unwrap();
+        store.outbox_add("o1", &draft_with(&ids[3]), "").unwrap();
+        let window = [serde_json::to_string(&draft_with(&ids[4])).unwrap()];
+        fs::create_dir_all(base.join("not-ours")).unwrap();
+        for id in &ids[1..] {
+            store.delete_message(id).unwrap();
+        }
+
+        let sweep = |account: Option<&str>, in_use: &[String], secs| {
+            store
+                .remove_unused_attachments(
+                    &base,
+                    account,
+                    in_use,
+                    std::time::Duration::from_secs(secs),
+                )
+                .unwrap()
+        };
+        assert_eq!(sweep(None, &window, 3600), 0, "just written");
+        assert_eq!(sweep(Some("other"), &window, 0), 0);
+        assert_eq!(sweep(None, &window, 0), 1);
+        let there: Vec<bool> = ids.iter().map(|id| file_of(id).exists()).collect();
+        assert_eq!(there, [true, false, true, true, true]);
+        assert!(base.join("not-ours").exists());
+
+        // The account goes, and with it what is not in the outbox.
+        store.remove_account(&account).unwrap();
+        assert_eq!(sweep(Some(&account), &[], 0), 3);
+        let there: Vec<bool> = ids.iter().map(|id| file_of(id).exists()).collect();
+        assert_eq!(there, [false, false, false, true, false]);
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

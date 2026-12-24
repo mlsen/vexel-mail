@@ -350,7 +350,7 @@ pub(crate) fn run_account_cli(action: AccountCommand) -> i32 {
             secrets.delete_password(&id);
             delete_token_bundle(&secrets, &id);
             if let Ok(store) = MailStore::open(&cfg.resolved_db_path()) {
-                let _ = store.remove_account(&id);
+                crate::worker::remove_cached_account(&store, &cfg.attachments_dir(), &id);
             }
             println!("{}", tf("mail.app.cli.account_removed", &[("id", &id)]));
             0
