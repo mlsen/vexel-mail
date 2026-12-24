@@ -701,8 +701,12 @@ impl MailApp {
                         m.color = None;
                         m.added = Some((*cfg).clone());
                         self.focus = FocusTarget::AccountLabel;
-                    } else {
+                    } else if !self.compose.open {
                         self.focus = FocusTarget::None;
+                    }
+                    if self.compose.open && self.compose.account_id.is_empty() {
+                        // Begun before there was any account to send it from.
+                        self.compose.set_account(&cfg.to_account());
                     }
                     self.selection = FolderSelection::AccountInbox(cfg.id);
                     self.reset_selection();

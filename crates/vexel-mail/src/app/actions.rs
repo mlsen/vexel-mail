@@ -895,7 +895,7 @@ impl MailApp {
         }
         self.account_modal.open = false;
         self.account_modal.added = None;
-        self.focus = FocusTarget::None;
+        self.focus = self.focus_behind_dialog();
         self.dirty = true;
     }
 
@@ -907,7 +907,7 @@ impl MailApp {
         self.discover_rx = None;
         self.account_modal.detecting = false;
         self.account_modal.open = false;
-        self.focus = FocusTarget::None;
+        self.focus = self.focus_behind_dialog();
         self.dirty = true;
     }
 
@@ -1310,9 +1310,19 @@ impl MailApp {
         self.settings.open = false;
         self.settings.form.confirm_remove = false;
         if self.focus.is_account_form() {
-            self.focus = FocusTarget::None;
+            self.focus = self.focus_behind_dialog();
         }
         self.dirty = true;
+    }
+
+    /// What gets the keys when the settings or the account wizard close: the mail being
+    /// written, if there is one behind them.
+    fn focus_behind_dialog(&self) -> FocusTarget {
+        if self.compose.open {
+            FocusTarget::ComposeBody
+        } else {
+            FocusTarget::None
+        }
     }
 
     pub(super) fn pick_signature_file(&mut self) {
@@ -2698,7 +2708,7 @@ impl MailApp {
                 }
             }
             UiHit::AddAccountBtn => {
-                self.compose.open = false;
+                // An open compose window stays as it is behind the wizard.
                 self.move_modal.open = false;
                 self.account_modal.open_fresh();
                 self.account_modal.has_default_client_id = AppConfig::load_or_default()
