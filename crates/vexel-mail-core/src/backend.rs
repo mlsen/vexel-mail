@@ -12,7 +12,7 @@ pub struct SyncSummary {
 
 /// Whether unread mail that turns up in such a folder is new to the user. Not what he wrote
 /// himself, and neither junk nor what someone has put away.
-pub(crate) fn mail_arrives_in(role: FolderRole) -> bool {
+pub fn mail_arrives_in(role: FolderRole) -> bool {
     matches!(role, FolderRole::Inbox | FolderRole::Custom)
 }
 

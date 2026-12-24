@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use tracing::{info, warn};
+use vexel_mail_core::backend::mail_arrives_in;
 use vexel_mail_core::i18n::{t, tf, tn, tnf};
 use vexel_mail_core::{
     delete_token_bundle, fetch_profile, is_transient_send_error, login_pkce_loopback,
@@ -1287,10 +1288,13 @@ fn run_worker_loop(
                         Ok(()) => {
                             // The server assigned new UIDs in the target folder: drop the
                             // stale rows and fetch the moved mails from there.
+                            let target = list
+                                .first()
+                                .and_then(|m| store.folder_by_id(&m.to_folder_id).ok().flatten());
                             for mv in &list {
                                 if let Ok(Some(mail)) = store.get_message(&mv.message_id) {
-                                    if mail.unread {
-                                        moved_in.add(&mv.to_folder_id, &acc.id);
+                                    if let Some(folder) = target.as_ref().filter(|_| mail.unread) {
+                                        moved_in.add(folder);
                                     }
                                 }
                                 let _ = store.delete_message(&mv.message_id);
@@ -2613,7 +2617,8 @@ impl UploadedDrafts {
 }
 
 /// Unread mails moved on an IMAP server from here, per target folder. The next sync finds them
-/// there under new ids, but they are not new to the user.
+/// there under new ids, but they are not new to the user. Folders whose mails are not counted as
+/// new anyway (trash, archive) stay out: they would be taken off the new mails elsewhere.
 #[derive(Default)]
 struct MovedIn {
     /// Folder id → account id and number of mails.
@@ -2621,10 +2626,13 @@ struct MovedIn {
 }
 
 impl MovedIn {
-    fn add(&mut self, folder_id: &str, account_id: &str) {
+    fn add(&mut self, folder: &Folder) {
+        if !mail_arrives_in(folder.role) {
+            return;
+        }
         self.by_folder
-            .entry(folder_id.to_string())
-            .or_insert_with(|| (account_id.to_string(), 0))
+            .entry(folder.id.clone())
+            .or_insert_with(|| (folder.account_id.clone(), 0))
             .1 += 1;
     }
 
@@ -3168,17 +3176,28 @@ mod tests {
     #[test]
     fn mails_moved_here_are_not_announced_as_new() {
         let mut moved = MovedIn::default();
-        moved.add("a:projects", "a");
-        moved.add("a:projects", "a");
-        moved.add("b:projects", "b");
+        let folder = |account: &str, name: &str, role| Folder {
+            id: format!("{account}:{name}"),
+            account_id: account.into(),
+            name: name.into(),
+            remote_name: name.into(),
+            role,
+            unread_count: 0,
+        };
+        moved.add(&folder("a", "projects", FolderRole::Custom));
+        moved.add(&folder("a", "projects", FolderRole::Custom));
+        moved.add(&folder("b", "projects", FolderRole::Custom));
         // Two were moved there, a third one has arrived.
         assert_eq!(moved.settle_folder("a:projects", 3), 1);
         assert_eq!(moved.settle_folder("a:projects", 1), 1);
-        moved.add("a:inbox", "a");
+        moved.add(&folder("a", "inbox", FolderRole::Inbox));
         assert_eq!(moved.settle_account("a", 1), 0);
         assert_eq!(moved.settle_account("a", 1), 1);
         assert_eq!(moved.settle_account("b", 0), 0);
         assert_eq!(moved.settle_account("b", 2), 2);
+        // An unread mail put in the trash hides no new one in the inbox.
+        moved.add(&folder("a", "trash", FolderRole::Trash));
+        assert_eq!(moved.settle_account("a", 1), 1);
     }
 
     /// The program ends right after the server took the mail: it is not in the outbox to be
