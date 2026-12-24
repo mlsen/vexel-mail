@@ -1773,7 +1773,8 @@ impl MailApp {
             self.dirty = true;
             return;
         };
-        let end_date = if self.event_modal.end_date.text().trim().is_empty() {
+        let one_day = self.event_modal.end_date.text().trim().is_empty();
+        let end_date = if one_day {
             date
         } else {
             match parse_local_date(self.event_modal.end_date.text()) {
@@ -1818,7 +1819,7 @@ impl MailApp {
                 return;
             };
             let start_at = local_to_utc(NaiveDateTime::new(date, st));
-            let end_at = local_to_utc(NaiveDateTime::new(end_date, et));
+            let end_at = local_to_utc(super::event_end(end_date, one_day, et));
             if end_at <= start_at {
                 self.event_modal.error_msg = Some(t("mail.app.event.end_before_start"));
                 self.focus = FocusTarget::EventEnd;

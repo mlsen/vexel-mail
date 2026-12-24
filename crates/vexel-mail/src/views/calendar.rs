@@ -115,7 +115,11 @@ impl NewEventModalState {
         let st = ev.start_at.with_timezone(&Local);
         let en = ev.end_at.with_timezone(&Local);
         // All-day events carry UTC-labelled dates; the end is exclusive.
-        let (first, last) = ev.day_span();
+        let (first, mut last) = ev.day_span();
+        if !ev.is_all_day {
+            // Until midnight ends on the next day, though that day is not part of the event.
+            last = last.max(en.date_naive());
+        }
         self.account_id = ev.account_id.clone();
         self.editing = Some(ev.clone());
         self.title.set_text(&ev.title);

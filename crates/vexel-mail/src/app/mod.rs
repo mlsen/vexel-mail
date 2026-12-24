@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use smithay_client_toolkit::{
     activation::ActivationState,
     compositor::{CompositorState, FrameCallbackData},
@@ -1646,6 +1646,17 @@ fn kept_event_selection(
         .or_else(|| visible_events(events, hidden).find(|e| e.end_at > now))
         .or_else(|| visible_events(events, hidden).last())
         .map(|e| e.id.clone())
+}
+
+/// End of an event with times. Without a date of its own (`one_day`), 00:00 is the end of the
+/// day, not its beginning.
+fn event_end(end_date: NaiveDate, one_day: bool, time: NaiveTime) -> NaiveDateTime {
+    let end = end_date.and_time(time);
+    if one_day && time == NaiveTime::MIN {
+        end + chrono::Duration::days(1)
+    } else {
+        end
+    }
 }
 
 /// See [`MailApp::is_remote_images_allowed`].

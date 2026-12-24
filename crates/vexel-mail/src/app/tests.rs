@@ -179,6 +179,27 @@ fn the_calendar_selects_what_comes_next_and_after_a_delete_the_neighbour() {
 }
 
 #[test]
+fn an_event_until_midnight_can_be_saved_as_it_is() {
+    use super::{event_end, local_to_utc};
+    use chrono::NaiveTime;
+    let day = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let ev = vexel_mail_core::CalendarEvent {
+        start_at: local_to_utc(day.and_hms_opt(20, 0, 0).unwrap()),
+        end_at: local_to_utc(day.succ_opt().unwrap().and_time(NaiveTime::MIN)),
+        ..event_soon(chrono::Utc::now())
+    };
+    let mut modal = crate::views::NewEventModalState::new();
+    modal.open_edit(&ev);
+    let end_date = parse_local_date(modal.end_date.text()).unwrap();
+    let time = NaiveTime::parse_from_str(modal.end_time.text(), "%H:%M").unwrap();
+    assert_eq!(local_to_utc(event_end(end_date, false, time)), ev.end_at);
+    // Typed without an end date.
+    assert_eq!(local_to_utc(event_end(day, true, time)), ev.end_at);
+    let ten = NaiveTime::from_hms_opt(22, 0, 0).unwrap();
+    assert_eq!(event_end(day, true, ten), day.and_time(ten));
+}
+
+#[test]
 fn reminder_texts() {
     use vexel_mail_core::CalendarEvent;
     let now = chrono::Utc::now();
