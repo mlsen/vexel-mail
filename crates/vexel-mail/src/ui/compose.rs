@@ -229,6 +229,75 @@ impl MultiLineBody {
         self.lines[self.row].push_str(&tail);
     }
 
+    /// Puts the signature `new` in the place of `old`, as one undo step. A signature that was
+    /// changed or deleted in the text is left alone; without an `old` one, `new` goes where it
+    /// would be in a mail just opened: below the text, above the quoted mail.
+    fn swap_signature(&mut self, old: Option<&str>, new: Option<&str>) {
+        let block = |sig: Option<&str>| -> Vec<String> {
+            let Some(sig) = sig.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Vec::new();
+            };
+            let mut b = Self::new();
+            b.insert_str(&format!("-- \n{}", sig.replace("\\n", "\n")));
+            b.lines
+        };
+        let (old, mut new) = (block(old), block(new));
+        if old == new {
+            return;
+        }
+        let (at, len) = if old.is_empty() {
+            let checkable = crate::spell::checkable_lines(&self.lines);
+            let mut at = checkable.iter().position(|own| !own);
+            if at.is_some_and(|i| self.lines[i] == "-- ") {
+                return;
+            }
+            // The line above a quote ("Am … schrieb …:") belongs to it.
+            if let Some(i) = at.as_mut().filter(|i| **i > 0) {
+                if self.lines[*i].starts_with('>') && !self.lines[*i - 1].is_empty() {
+                    *i -= 1;
+                }
+            }
+            let own_text = &self.lines[..at.unwrap_or(self.lines.len())];
+            if own_text.len() < 2 || own_text.last().is_some_and(|l| !l.is_empty()) {
+                new.insert(0, String::new());
+            }
+            if at.is_some() {
+                new.push(String::new());
+            }
+            (at.unwrap_or(self.lines.len()), 0)
+        } else {
+            let Some(at) = self.lines.windows(old.len()).position(|w| w == old) else {
+                return;
+            };
+            if new.is_empty() {
+                // The blank lines set above it go too.
+                let max = if at + old.len() < self.lines.len() {
+                    1
+                } else {
+                    2
+                };
+                let above = &self.lines[..at];
+                let blank = above.iter().rev().take_while(|l| l.is_empty()).count();
+                let blank = blank.min(max).min(at.saturating_sub(1));
+                (at - blank, old.len() + blank)
+            } else {
+                (at, old.len())
+            }
+        };
+        self.record(false, |b| {
+            let added = new.len();
+            b.lines.splice(at..at + len, new);
+            if b.lines.is_empty() {
+                b.lines.push(String::new());
+            }
+            if b.row >= at + len {
+                b.row = b.row + added - len;
+            }
+            b.anchor = None;
+            (b.row, b.col) = b.clamp_pos((b.row, b.col));
+        });
+    }
+
     pub fn apply_format(&mut self, fmt: ComposeFormat) {
         self.record(false, |b| match fmt {
             ComposeFormat::Bold => b.wrap_selection("**", "**"),
@@ -753,6 +822,22 @@ impl ComposeState {
         self.account_id = acc.id.clone();
         self.account_email = acc.email.clone();
         self.account_protocol = acc.protocol;
+    }
+
+    /// Sends from another account: its signature takes the place of the old account's. A mail
+    /// in which nothing was typed yet still counts as untouched.
+    pub fn switch_account(
+        &mut self,
+        acc: &Account,
+        old_signature: Option<&str>,
+        new_signature: Option<&str>,
+    ) {
+        let untouched = self.draft_id.is_none() && self.is_unchanged();
+        self.set_account(acc);
+        self.body.swap_signature(old_signature, new_signature);
+        if untouched {
+            self.mark_pristine();
+        }
     }
 
     pub fn open_new(&mut self, account: Option<&Account>, signature: Option<&str>) {
@@ -2109,7 +2194,8 @@ impl MailRenderer {
             );
             self.hits.push((disc_r, UiHit::ComposeDiscard));
             self.hits.push((send_r, UiHit::ComposeSend));
-            if let Some(kind) = input.compose_crypto {
+            // Shown as well while on for an account that has none: it has to be switched off.
+            if input.compose_crypto.is_some() || compose.sign || compose.encrypt {
                 let mut tx = mx0 + 12.0 * s;
                 for (label, on, hit) in [
                     (
@@ -2145,7 +2231,10 @@ impl MailRenderer {
                     self.hits.push((r, hit));
                     tx += w + 6.0 * s;
                 }
-                if compose.sign || compose.encrypt {
+                if let Some(kind) = input
+                    .compose_crypto
+                    .filter(|_| compose.sign || compose.encrypt)
+                {
                     text.draw_ellipsized(
                         canvas,
                         kind,

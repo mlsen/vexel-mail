@@ -33,6 +33,87 @@ fn autocomplete_prefers_word_starts_and_skips_taken_addresses() {
     assert!(names("lukas@example.org").is_empty());
 }
 
+/// Changing the sender changes the signature with it, wherever it stands.
+#[test]
+fn another_sender_brings_its_own_signature() {
+    let store = MailStore::open_in_memory().unwrap();
+    seed_mailbox(&store).unwrap();
+    let accounts = store.list_accounts().unwrap();
+    let (work, private) = (&accounts[0], &accounts[1]);
+    let msg = store
+        .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+        .unwrap()[0]
+        .0
+        .id
+        .clone();
+    let msg = store.get_message(&msg).unwrap().unwrap();
+    let firm = Some("Firma GmbH\\nAnna Weber");
+    let home = Some("Anna");
+
+    type Open<'a> = Box<dyn Fn(&mut ComposeState, &Account, Option<&str>) + 'a>;
+    let kinds: [Open; 3] = [
+        Box::new(|c, a, sig| c.open_new(Some(a), sig)),
+        Box::new(|c, a, sig| c.open_reply(&msg, Some(a), sig)),
+        Box::new(|c, a, sig| c.open_forward(&msg, Some(a), sig)),
+    ];
+    for open in &kinds {
+        // Untouched, each way gives the mail the other account would have opened.
+        for (old, new) in [(firm, home), (firm, None), (None, home)] {
+            let mut want = ComposeState::new();
+            open(&mut want, private, new);
+            let mut c = ComposeState::new();
+            open(&mut c, work, old);
+            c.mark_pristine();
+            c.switch_account(private, old, new);
+            assert_eq!(c.body.lines, want.body.lines, "{old:?} -> {new:?}");
+            assert_eq!(c.account_id, private.id);
+            assert!(c.is_unchanged());
+        }
+    }
+
+    // With text around it: only the signature changes, the caret stays in its line.
+    let mut c = ComposeState::new();
+    c.open_new(Some(work), firm);
+    c.mark_pristine();
+    c.body.insert_str("Hallo Ben");
+    c.body.move_to(4, 4, false);
+    c.body.move_to(0, 5, false);
+    c.switch_account(private, firm, home);
+    assert_eq!(c.body.text(), "Hallo Ben\n\n-- \nAnna");
+    assert_eq!((c.body.row, c.body.col), (0, 5));
+    assert!(!c.is_unchanged());
+    assert!(c.body.undo());
+    assert!(c.body.text().ends_with("Firma GmbH\nAnna Weber"));
+
+    // A signature the user rewrote is his text.
+    let mut c = ComposeState::new();
+    c.open_new(Some(work), firm);
+    c.body.move_to(3, 0, false);
+    c.body.insert_str("Die ");
+    let before = c.body.text();
+    c.switch_account(private, firm, home);
+    assert_eq!(c.body.text(), before);
+    c.switch_account(work, None, firm);
+    assert_eq!(c.body.text(), before);
+}
+
+/// Encryption that is on stays visible for an account without it, to switch it off.
+#[test]
+fn encryption_can_be_switched_off_for_an_account_without_it() {
+    let fx = Fixture::mailbox();
+    let mut stage = Stage::new(1220, 740);
+    stage.compose.open_new(Some(&fx.accounts[0]), None);
+    let shown = |stage: &Stage| {
+        let hits = &stage.renderer.hits;
+        hits.iter().any(|(_, h)| *h == UiHit::ComposeToggleEncrypt)
+    };
+    stage.render(&fx.input());
+    assert!(!shown(&stage));
+    stage.compose.encrypt = true;
+    stage.render(&fx.input());
+    assert!(shown(&stage));
+}
+
 #[test]
 fn compose_body_survives_empty_selection_then_backspace() {
     // Shift+End at the end of the line leaves anchor == cursor; Backspace then shortened

@@ -633,9 +633,21 @@ impl MailApp {
         self.enqueue_or_send_draft(draft, label);
     }
 
+    /// Signing or encryption is on (from a reply to an encrypted mail, say), but the sender
+    /// account has neither set up. It is not switched off behind the user's back: the mail
+    /// may quote something that was encrypted.
+    fn compose_lacks_crypto(&self) -> bool {
+        (self.compose.sign || self.compose.encrypt)
+            && self.crypto_label_for(&self.compose.account_id).is_none()
+    }
+
     pub(super) fn send_compose(&mut self) {
         if self.compose.account_id.is_empty() {
             self.set_status(t("mail.app.compose.no_sender_account"));
+            return;
+        }
+        if self.compose_lacks_crypto() {
+            self.set_status(t("mail.app.compose.no_crypto"));
             return;
         }
         let draft = self.compose_to_draft();
@@ -3011,8 +3023,16 @@ impl MailApp {
                         .unwrap_or(0);
                     let next = (cur + 1) % self.accounts.len();
                     let acc = self.accounts[next].clone();
-                    self.compose.set_account(&acc);
-                    self.set_status(tf("mail.app.compose.sender", &[("email", &acc.email)]));
+                    let old_sig = self.signature_for(&self.compose.account_id);
+                    let new_sig = self.signature_for(&acc.id);
+                    self.compose
+                        .switch_account(&acc, old_sig.as_deref(), new_sig.as_deref());
+                    self.compose_goal_x = None;
+                    if self.compose_lacks_crypto() {
+                        self.set_status(t("mail.app.compose.no_crypto"));
+                    } else {
+                        self.set_status(tf("mail.app.compose.sender", &[("email", &acc.email)]));
+                    }
                 }
             }
             UiHit::ComposeFieldCc => {
