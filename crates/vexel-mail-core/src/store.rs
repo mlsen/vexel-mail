@@ -61,6 +61,12 @@ const SQL_COUNT_SENT: &str =
     "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'sent'";
 const SQL_RULES_UNCHECKED: &str = "SELECT id FROM messages WHERE rules_checked = 0";
 
+/// Which folder of account `?1` has the role `?2` if several do: one of the server's
+/// (`<account>:…`) before the local stand-in, the one nearest to the top, always the same.
+const SQL_FOLDER_OF_ROLE: &str = "WHERE account_id = ?1 AND role = ?2
+    ORDER BY substr(id, 1, length(account_id) + 1) != account_id || ':', length(remote_name), id
+    LIMIT 1";
+
 pub struct MailStore {
     pub(crate) conn: Connection,
 }
@@ -633,7 +639,7 @@ impl MailStore {
     pub fn folder_by_role(&self, account_id: &str, role: FolderRole) -> Result<Option<Folder>> {
         self.conn
             .query_row(
-                "SELECT id, account_id, name, remote_name, role FROM folders WHERE account_id = ?1 AND role = ?2 LIMIT 1",
+                &format!("SELECT id, account_id, name, remote_name, role FROM folders {SQL_FOLDER_OF_ROLE}"),
                 params![account_id, role.as_db_str()],
                 |row| {
                     let role_s: String = row.get(4)?;
@@ -847,7 +853,7 @@ impl MailStore {
         Ok(())
     }
 
-    /// A folder got a new name (and, on IMAP, a new id): keep its cached mails.
+    /// A folder got a new name (and maybe a new id): keep its cached mails.
     pub fn rename_folder(&self, old_id: &str, renamed: &Folder) -> Result<()> {
         if old_id == renamed.id {
             self.conn.execute(
@@ -1500,7 +1506,7 @@ impl MailStore {
         let target_folder: Option<String> = self
             .conn
             .query_row(
-                "SELECT id FROM folders WHERE account_id = ?1 AND role = ?2 LIMIT 1",
+                &format!("SELECT id FROM folders {SQL_FOLDER_OF_ROLE}"),
                 params![account_id, target_role.as_db_str()],
                 |r| r.get(0),
             )
@@ -3428,6 +3434,36 @@ pub(crate) mod tests {
         assert!(store
             .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
             .is_ok());
+    }
+
+    #[test]
+    fn the_folder_of_a_role_is_the_servers_main_one() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_mailbox(&store).unwrap();
+        let account_id = store.list_accounts().unwrap()[0].id.clone();
+        let by_role = |store: &MailStore| {
+            store
+                .folder_by_role(&account_id, FolderRole::Spam)
+                .unwrap()
+                .map(|f| f.id)
+        };
+        for (id, remote) in [
+            (format!("{account_id}-spam"), "Spam"),
+            (format!("{account_id}:inbox-junk"), "INBOX/Junk"),
+            (format!("{account_id}:junk"), "Junk"),
+        ] {
+            store
+                .upsert_folder(&Folder {
+                    id: id.clone(),
+                    account_id: account_id.clone(),
+                    name: remote.into(),
+                    remote_name: remote.into(),
+                    role: FolderRole::Spam,
+                    unread_count: 0,
+                })
+                .unwrap();
+            assert_eq!(by_role(&store), Some(id));
+        }
     }
 
     #[test]

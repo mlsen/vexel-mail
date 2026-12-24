@@ -298,32 +298,26 @@ impl ImapBackend {
             .list(None, Some("*"))
             .map_err(|e| CoreError::Backend(format!("IMAP LIST failed: {e}")))?;
 
-        let mut folders = Vec::new();
+        let mut listed: Vec<ListedMailbox<'_>> = Vec::new();
         for mb in mailboxes.iter() {
             if mb
                 .attributes()
                 .iter()
                 .any(|a| matches!(a, NameAttribute::NoSelect))
+                || listed.iter().any(|l| l.remote_name == mb.name())
             {
                 continue;
             }
-            let remote_name = mb.name().to_string();
-            // Folder names arrive in modified UTF-7 (`Entw&APw-rfe`); decode for
-            // classification & display, keep the raw name for SELECT/MOVE.
-            let decoded_name = decode_modified_utf7(&remote_name);
-            let role = classify_imap_folder(&decoded_name, mb.attributes());
-            let display_name = display_name_for_folder(&decoded_name, mb.delimiter());
-            let folder = Folder {
-                id: folder_id_for(&self.cfg.id, &remote_name),
-                account_id: self.cfg.id.clone(),
-                name: display_name,
-                remote_name,
-                role,
-                unread_count: 0,
-            };
-            store.upsert_folder(&folder)?;
-            folders.push(folder);
+            listed.push(ListedMailbox {
+                remote_name: mb.name(),
+                // Folder names arrive in modified UTF-7 (`Entw&APw-rfe`); decode for
+                // classification & display, keep the raw name for SELECT/MOVE.
+                name: decode_modified_utf7(mb.name()),
+                delimiter: mb.delimiter(),
+                attributes: mb.attributes(),
+            });
         }
+        let folders = self.cache_folders(store, &listed)?;
         let vanished = prune_vanished_folders(store, &self.cfg.id, &folders)?;
         if vanished > 0 {
             info!(account = %self.cfg.id, vanished, "dropped folders that are gone on the server");
@@ -402,6 +396,42 @@ impl ImapBackend {
         Ok(total)
     }
 
+    /// Puts the server's folder list into the cache, each folder with its own id and role.
+    fn cache_folders(
+        &self,
+        store: &MailStore,
+        listed: &[ListedMailbox<'_>],
+    ) -> Result<Vec<Folder>> {
+        let cached = server_folders(store, &self.cfg.id)?;
+        let names: Vec<&str> = listed.iter().map(|l| l.remote_name).collect();
+        let ids = folder_ids(&self.cfg.id, &cached, &names);
+        let roles = folder_roles(listed);
+        let mut folders = Vec::new();
+        for ((mb, id), role) in listed.iter().zip(ids).zip(roles) {
+            // Another folder went by this folder's id so far: earlier versions kept the
+            // mails of both in it. Which mail is whose cannot be told, so load them again.
+            let plain_id = folder_id_for(&self.cfg.id, mb.remote_name);
+            if id != plain_id
+                && !cached.iter().any(|f| f.id == id)
+                && cached.iter().any(|f| f.id == plain_id)
+            {
+                info!(account = %self.cfg.id, folder = %mb.name, "folder shared its cache with another one");
+                forget_server_mails(store, &self.cfg.id, &plain_id)?;
+            }
+            let folder = Folder {
+                id,
+                account_id: self.cfg.id.clone(),
+                name: display_name_for_folder(&mb.name, mb.delimiter),
+                remote_name: mb.remote_name.to_string(),
+                role,
+                unread_count: 0,
+            };
+            store.upsert_folder(&folder)?;
+            folders.push(folder);
+        }
+        Ok(folders)
+    }
+
     pub fn sync_single_folder(
         &self,
         store: &MailStore,
@@ -454,19 +484,8 @@ impl ImapBackend {
                         validity,
                         "IMAP UIDVALIDITY changed, dropping cached folder"
                     );
-                    // Only what came from the server (numeric UIDs): a draft or sent copy
-                    // that is kept just locally has nothing to do with the server's UIDs.
-                    for (uid_s, (msg_id, ..)) in
-                        &store.existing_remote_uids(&self.cfg.id, &folder.id)?
-                    {
-                        if uid_s.parse::<u32>().is_ok() {
-                            store.delete_message(msg_id)?;
-                        }
-                    }
+                    forget_server_mails(store, &self.cfg.id, &folder.id)?;
                     store.set_folder_uid_validity(&folder.id, validity)?;
-                    // Mod-sequences and counts of the old incarnation say nothing about
-                    // this one.
-                    store.set_folder_flag_sync(&folder.id, &FolderFlagSync::default())?;
                 }
                 Some(_) => {}
                 None => store.set_folder_uid_validity(&folder.id, validity)?,
@@ -1099,10 +1118,10 @@ impl ImapBackend {
         ))
     }
 
-    fn folder_for(&self, remote_name: String, delim: &str) -> Folder {
+    fn folder_for(&self, id: String, remote_name: String, delim: &str) -> Folder {
         let decoded = decode_modified_utf7(&remote_name);
         Folder {
-            id: folder_id_for(&self.cfg.id, &remote_name),
+            id,
             account_id: self.cfg.id.clone(),
             name: display_name_for_folder(&decoded, Some(delim)),
             remote_name,
@@ -1112,7 +1131,7 @@ impl ImapBackend {
     }
 
     /// Creates (and subscribes) a top-level folder; returns it for the local cache.
-    pub fn create_folder(&self, name: &str) -> Result<Folder> {
+    pub fn create_folder(&self, store: &MailStore, name: &str) -> Result<Folder> {
         let mut session = self.connect()?;
         let res = (|| {
             let (delim, prefix) = Self::folder_layout(&mut session)?;
@@ -1122,14 +1141,22 @@ impl ImapBackend {
                 .create(&remote)
                 .map_err(|e| CoreError::Backend(format!("IMAP CREATE {name}: {e}")))?;
             let _ = session.subscribe(&remote);
-            Ok(self.folder_for(remote, &delim))
+            let cached = server_folders(store, &self.cfg.id)?;
+            let mut names: Vec<&str> = cached.iter().map(|f| f.remote_name.as_str()).collect();
+            names.push(&remote);
+            let id = folder_ids(&self.cfg.id, &cached, &names)
+                .pop()
+                .unwrap_or_else(|| folder_id_for(&self.cfg.id, &remote));
+            Ok(self.folder_for(id, remote, &delim))
         })();
         let _ = session.logout();
         res
     }
 
-    /// Renames a folder in place (same parent); returns the folder under its new name.
-    pub fn rename_folder(&self, old_remote: &str, new_name: &str) -> Result<Folder> {
+    /// Renames a folder in place (same parent); returns the folder under its new name. It
+    /// keeps its id: that only has to be unique, not to match the name.
+    pub fn rename_folder(&self, folder: &Folder, new_name: &str) -> Result<Folder> {
+        let old_remote = folder.remote_name.as_str();
         let mut session = self.connect()?;
         let res = (|| {
             let (delim, _) = Self::folder_layout(&mut session)?;
@@ -1144,7 +1171,7 @@ impl ImapBackend {
                 .map_err(|e| CoreError::Backend(format!("IMAP RENAME: {e}")))?;
             let _ = session.unsubscribe(old_remote);
             let _ = session.subscribe(&remote);
-            Ok(self.folder_for(remote, &delim))
+            Ok(self.folder_for(folder.id.clone(), remote, &delim))
         })();
         let _ = session.logout();
         res
@@ -2123,7 +2150,9 @@ fn parse_imap_flags(flags: &[Flag<'_>]) -> (bool, bool) {
     (!seen, flagged)
 }
 
-pub fn folder_id_for(account_id: &str, remote_name: &str) -> String {
+/// The id a server folder gets if no other folder has it. Different names can lead to the
+/// same one (`Kunden/Meyer` and `Kunden-Meyer`), see [`folder_ids`].
+fn folder_id_for(account_id: &str, remote_name: &str) -> String {
     let slug: String = remote_name
         .chars()
         .map(|c| {
@@ -2137,24 +2166,165 @@ pub fn folder_id_for(account_id: &str, remote_name: &str) -> String {
     format!("{account_id}:{slug}")
 }
 
-pub fn classify_imap_folder(remote_name: &str, attrs: &[NameAttribute<'_>]) -> FolderRole {
-    for attr in attrs {
-        if let NameAttribute::Custom(tag) = attr {
-            match tag.to_ascii_lowercase().as_str() {
-                "\\sent" => return FolderRole::Sent,
-                "\\drafts" => return FolderRole::Drafts,
-                "\\trash" => return FolderRole::Trash,
-                "\\junk" => return FolderRole::Spam,
-                "\\archive" | "\\all" => return FolderRole::Archive,
-                _ => {}
-            }
+/// The ids of the server's folders `names`: a folder that is cached keeps its id, a new one
+/// gets [`folder_id_for`], or that with a hash of its name if another folder has it.
+fn folder_ids(account_id: &str, cached: &[Folder], names: &[&str]) -> Vec<String> {
+    let mut ids: Vec<Option<String>> = Vec::with_capacity(names.len());
+    let mut taken: HashSet<String> = HashSet::new();
+    for name in names {
+        let known = cached
+            .iter()
+            .find(|f| f.remote_name == *name && !taken.contains(&f.id))
+            .map(|f| f.id.clone());
+        taken.extend(known.clone());
+        ids.push(known);
+    }
+    names
+        .iter()
+        .zip(ids)
+        .map(|(name, known)| {
+            known.unwrap_or_else(|| {
+                use sha2::{Digest, Sha256};
+                let plain = folder_id_for(account_id, name);
+                if taken.insert(plain.clone()) {
+                    return plain;
+                }
+                let hash = Sha256::digest(name.as_bytes());
+                let hex: String = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
+                let id = format!("{plain}-{hex}");
+                taken.insert(id.clone());
+                id
+            })
+        })
+        .collect()
+}
+
+/// The cached folders of an account that are the server's (not the local stand-ins for Sent
+/// and Drafts, see [`prune_vanished_folders`]).
+fn server_folders(store: &MailStore, account_id: &str) -> Result<Vec<Folder>> {
+    let prefix = format!("{account_id}:");
+    Ok(store
+        .list_folders()?
+        .into_iter()
+        .filter(|f| f.account_id == account_id && f.id.starts_with(&prefix))
+        .collect())
+}
+
+/// Drops the cached server mails of a folder and what is known about its sync state, so it is
+/// loaded again. Only what came from the server (numeric UIDs): a draft or sent copy that is
+/// kept just locally has nothing to do with the server's UIDs.
+fn forget_server_mails(store: &MailStore, account_id: &str, folder_id: &str) -> Result<()> {
+    for (uid, (msg_id, ..)) in &store.existing_remote_uids(account_id, folder_id)? {
+        if uid.parse::<u32>().is_ok() {
+            store.delete_message(msg_id)?;
         }
     }
+    store.set_folder_status_key(folder_id, "")?;
+    store.set_folder_flag_sync(folder_id, &FolderFlagSync::default())
+}
 
-    let lower = remote_name.to_ascii_lowercase();
-    let leaf = lower.rsplit(['/', '.']).next().unwrap_or(&lower);
-    match leaf {
-        "inbox" => FolderRole::Inbox,
+/// A folder as `LIST` names it.
+struct ListedMailbox<'a> {
+    remote_name: &'a str,
+    /// The decoded name.
+    name: String,
+    delimiter: Option<&'a str>,
+    attributes: &'a [NameAttribute<'a>],
+}
+
+/// The role of each listed folder. What the server says (special-use flags, RFC 6154) goes
+/// before names: if it names a Sent folder, no other one is taken for it because of its name.
+fn folder_roles(listed: &[ListedMailbox<'_>]) -> Vec<FolderRole> {
+    let flagged: Vec<Option<FolderRole>> = listed
+        .iter()
+        .map(|mb| special_use_role(mb.attributes))
+        .collect();
+    let has_archive = flagged.contains(&Some(FolderRole::Archive));
+    // Gmail has no archive, but "All mail" is where archived mails are.
+    let is_all = |mb: &ListedMailbox<'_>| {
+        mb.attributes
+            .iter()
+            .any(|a| matches!(a, NameAttribute::Custom(tag) if tag.eq_ignore_ascii_case("\\all")))
+    };
+    let flagged: Vec<Option<FolderRole>> = listed
+        .iter()
+        .zip(flagged)
+        .map(|(mb, role)| role.or((!has_archive && is_all(mb)).then_some(FolderRole::Archive)))
+        .collect();
+    let prefix = common_prefix(listed);
+    listed
+        .iter()
+        .zip(&flagged)
+        .map(|(mb, role)| {
+            role.unwrap_or_else(|| {
+                let role = role_by_name(&mb.name, mb.delimiter, prefix.as_deref());
+                if flagged.contains(&Some(role)) {
+                    FolderRole::Custom
+                } else {
+                    role
+                }
+            })
+        })
+        .collect()
+}
+
+fn special_use_role(attrs: &[NameAttribute<'_>]) -> Option<FolderRole> {
+    attrs.iter().find_map(|attr| match attr {
+        NameAttribute::Custom(tag) => match tag.to_ascii_lowercase().as_str() {
+            "\\sent" => Some(FolderRole::Sent),
+            "\\drafts" => Some(FolderRole::Drafts),
+            "\\trash" => Some(FolderRole::Trash),
+            "\\junk" => Some(FolderRole::Spam),
+            "\\archive" => Some(FolderRole::Archive),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// The first name part that all folders but the inbox lie below without being a folder
+/// itself: some servers keep every folder in `Mail/`.
+fn common_prefix(listed: &[ListedMailbox<'_>]) -> Option<String> {
+    let mut prefix: Option<String> = None;
+    for mb in listed {
+        if mb.name.eq_ignore_ascii_case("INBOX") {
+            continue;
+        }
+        let first = mb
+            .delimiter
+            .filter(|d| !d.is_empty())
+            .and_then(|d| mb.name.split_once(d))
+            .map(|(first, _)| first)?;
+        match &prefix {
+            Some(p) if p != first => return None,
+            Some(_) => {}
+            None => prefix = Some(first.to_string()),
+        }
+    }
+    prefix
+}
+
+/// The role a folder has because of its name. Only at the top (or directly below `INBOX`,
+/// where some servers keep all folders): "Archiv" inside another folder is a folder of the
+/// user's, not the mailbox's archive, and only `INBOX` itself is the inbox.
+fn role_by_name(name: &str, delimiter: Option<&str>, prefix: Option<&str>) -> FolderRole {
+    if name.eq_ignore_ascii_case("INBOX") {
+        return FolderRole::Inbox;
+    }
+    let mut own = name;
+    if let Some(delim) = delimiter.filter(|d| !d.is_empty()) {
+        if let Some((first, rest)) = name.split_once(delim) {
+            let at_the_top = ["INBOX", "[Gmail]", "[Google Mail]"]
+                .iter()
+                .any(|top| first.eq_ignore_ascii_case(top))
+                || Some(first) == prefix;
+            if !at_the_top || rest.contains(delim) {
+                return FolderRole::Custom;
+            }
+            own = rest;
+        }
+    }
+    match own.to_lowercase().as_str() {
         "sent" | "sent items" | "sent messages" | "gesendet" | "gesendete elemente"
         | "gesendete objekte" => FolderRole::Sent,
         "drafts" | "entwürfe" | "entwuerfe" => FolderRole::Drafts,
@@ -2399,19 +2569,169 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Roles of folders on a server that separates with `delimiter`.
+    fn roles_of(delimiter: &str, folders: &[(&str, &'static str)]) -> Vec<FolderRole> {
+        let attributes: Vec<Vec<NameAttribute<'static>>> = folders
+            .iter()
+            .map(|(_, tag)| match *tag {
+                "" => Vec::new(),
+                tag => vec![NameAttribute::Custom(tag.into())],
+            })
+            .collect();
+        let listed: Vec<ListedMailbox<'_>> = folders
+            .iter()
+            .zip(&attributes)
+            .map(|((name, _), attributes)| ListedMailbox {
+                remote_name: name,
+                name: decode_modified_utf7(name),
+                delimiter: Some(delimiter),
+                attributes,
+            })
+            .collect();
+        folder_roles(&listed)
+    }
+
     #[test]
     fn classifies_common_german_and_english_imap_folders() {
-        assert_eq!(classify_imap_folder("INBOX", &[]), FolderRole::Inbox);
-        assert_eq!(classify_imap_folder("INBOX.Sent", &[]), FolderRole::Sent);
-        assert_eq!(classify_imap_folder("Gesendet", &[]), FolderRole::Sent);
-        assert_eq!(classify_imap_folder("Entwürfe", &[]), FolderRole::Drafts);
-        assert_eq!(classify_imap_folder("Papierkorb", &[]), FolderRole::Trash);
-        assert_eq!(classify_imap_folder("Archiv", &[]), FolderRole::Archive);
-        assert_eq!(classify_imap_folder("Rechnungen", &[]), FolderRole::Custom);
+        use FolderRole::*;
         assert_eq!(
-            classify_imap_folder("CustomOutbox", &[NameAttribute::Custom("\\Sent".into())]),
-            FolderRole::Sent
+            roles_of(
+                "/",
+                &[
+                    ("INBOX", ""),
+                    ("Gesendet", ""),
+                    ("Entw&APw-rfe", ""),
+                    ("Papierkorb", ""),
+                    ("Archiv", ""),
+                    ("Rechnungen", ""),
+                ]
+            ),
+            [Inbox, Sent, Drafts, Trash, Archive, Custom]
         );
+        // Servers that keep everything below the inbox, or below a folder of their own.
+        assert_eq!(
+            roles_of(
+                ".",
+                &[
+                    ("INBOX", ""),
+                    ("INBOX.Sent", ""),
+                    ("INBOX.Entw&APw-rfe", "")
+                ]
+            ),
+            [Inbox, Sent, Drafts]
+        );
+        assert_eq!(
+            roles_of(
+                "/",
+                &[("INBOX", ""), ("Mail/Sent", ""), ("Mail/Kunden/Sent", "")]
+            ),
+            [Inbox, Sent, Custom]
+        );
+        // Gmail: "All mail" is the archive.
+        assert_eq!(
+            roles_of(
+                "/",
+                &[
+                    ("INBOX", ""),
+                    ("Archiv", ""),
+                    ("[Gmail]/Alle Nachrichten", "\\All"),
+                    ("[Gmail]/Gesendet", "\\Sent"),
+                ]
+            ),
+            [Inbox, Custom, Archive, Sent]
+        );
+    }
+
+    #[test]
+    fn nested_folders_do_not_take_the_role_of_the_main_ones() {
+        use FolderRole::*;
+        assert_eq!(
+            roles_of(
+                "/",
+                &[
+                    ("INBOX", ""),
+                    ("Archive", ""),
+                    ("Projekte", ""),
+                    ("Projekte/Archiv", ""),
+                    ("Altes Konto/INBOX", ""),
+                    ("INBOX/Kunden/Papierkorb", ""),
+                    ("Rechnungen v1.Archiv", ""),
+                ]
+            ),
+            [Inbox, Archive, Custom, Custom, Custom, Custom, Custom]
+        );
+        // What the server says goes before names, at any depth.
+        assert_eq!(
+            roles_of(
+                "/",
+                &[
+                    ("CustomOutbox", "\\Sent"),
+                    ("Gesendet", ""),
+                    ("System/Ablage", "\\Archive"),
+                    ("Archiv", ""),
+                    ("Alle", "\\All"),
+                ]
+            ),
+            [Sent, Custom, Archive, Custom, Custom]
+        );
+    }
+
+    #[test]
+    fn folders_with_similar_names_stay_apart() {
+        let (backend, store, _) = cached_inbox(&[1]);
+        let sync = |names: &[&str]| -> Vec<Folder> {
+            let listed: Vec<ListedMailbox<'_>> = names
+                .iter()
+                .map(|name| ListedMailbox {
+                    remote_name: name,
+                    name: name.to_string(),
+                    delimiter: Some("/"),
+                    attributes: &[],
+                })
+                .collect();
+            backend.cache_folders(&store, &listed).unwrap()
+        };
+        // An earlier version cached only the last of the two, with the mails of both.
+        let shared = Folder {
+            id: "a:kunden-meyer".into(),
+            account_id: "a".into(),
+            name: "Kunden-Meyer".into(),
+            remote_name: "Kunden-Meyer".into(),
+            role: FolderRole::Custom,
+            unread_count: 0,
+        };
+        store.upsert_folder(&shared).unwrap();
+        cache_mail(&store, &shared, "3");
+        cache_mail(&store, &shared, "LOCAL-1");
+        store.set_folder_status_key(&shared.id, "3:4:0").unwrap();
+
+        let names = ["INBOX", "Kunden/Meyer", "Kunden-Meyer", "C#", "C+"];
+        let first = sync(&names);
+        let ids: HashSet<&str> = first.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids.len(), names.len(), "{ids:?}");
+        assert_eq!(first[0].id, "a:inbox");
+        assert_eq!(first[2].id, shared.id, "the cached folder keeps its id");
+        assert_eq!(cached_uids(&store, &shared), ["LOCAL-1"]);
+        assert_eq!(
+            store.folder_status_key(&shared.id).unwrap().as_deref(),
+            Some(""),
+            "loaded again"
+        );
+        assert_eq!(
+            cached_uids(&store, &first[0]),
+            ["1"],
+            "others are left alone"
+        );
+
+        // The next sync gives the same ids, in whatever order the server lists them, and
+        // keeps what was loaded.
+        cache_mail(&store, &shared, "3");
+        let mut turned = names;
+        turned.reverse();
+        let mut second = sync(&turned);
+        second.reverse();
+        assert_eq!(second, first);
+        assert_eq!(cached_uids(&store, &shared), ["3", "LOCAL-1"]);
     }
 
     /// A scripted IMAP server on localhost. After the greeting and the login, each further
@@ -3222,10 +3542,6 @@ mod tests {
         assert_eq!(decode_modified_utf7("Tom &- Jerry"), "Tom & Jerry");
         assert_eq!(decode_modified_utf7("&ZeVnLIqe-"), "日本語");
         assert_eq!(decode_modified_utf7("broken&xyz"), "broken&xyz");
-        assert_eq!(
-            classify_imap_folder(&decode_modified_utf7("INBOX.Entw&APw-rfe"), &[]),
-            FolderRole::Drafts
-        );
     }
 
     #[test]

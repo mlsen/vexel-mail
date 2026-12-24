@@ -1037,7 +1037,7 @@ fn run_worker_loop(
                 };
                 let res = match acc.protocol {
                     ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
-                        .and_then(|b| b.create_folder(&name)),
+                        .and_then(|b| b.create_folder(&store, &name)),
                     ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
                         .and_then(|b| b.create_folder(&name)),
                     ProtocolKind::ExchangeOnPrem => Err(vexel_mail_core::CoreError::Backend(t(
@@ -1069,7 +1069,7 @@ fn run_worker_loop(
                 };
                 let res = match acc.protocol {
                     ProtocolKind::Imap => ImapBackend::from_config(&acc, &secrets)
-                        .and_then(|b| b.rename_folder(&folder.remote_name, &new_name)),
+                        .and_then(|b| b.rename_folder(&folder, &new_name)),
                     ProtocolKind::Exchange365 => GraphBackend::from_config(&acc, &secrets)
                         .and_then(|b| b.rename_folder(&folder.remote_name, &new_name))
                         .map(|()| Folder {
