@@ -771,6 +771,10 @@ fn compose_state_reply_reply_all_forward_and_pristine() {
     assert!(compose.open);
     assert!(compose.is_unchanged());
     assert!(compose.body.text().contains("Viele Grüße"));
+    compose.encrypt = true;
+    assert!(!compose.is_unchanged());
+    compose.encrypt = false;
+    assert!(compose.is_unchanged());
     compose.subject.set_text("Geändert");
     assert!(!compose.is_unchanged());
 

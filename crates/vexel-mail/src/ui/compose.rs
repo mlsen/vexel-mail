@@ -830,6 +830,7 @@ impl ComposeState {
         self.subject.text().hash(&mut h);
         self.body.text().hash(&mut h);
         self.attachments.hash(&mut h);
+        (self.sign, self.encrypt).hash(&mut h);
         h.finish()
     }
 
