@@ -2746,17 +2746,22 @@ fn local_day_start(date: chrono::NaiveDate) -> Option<String> {
 }
 
 /// Converts user search text into a safe FTS5 prefix query (e.g. `anna roadmap` -> `"anna"* AND "roadmap"*`).
+/// The index splits words at punctuation, so a word with some in it is searched as a phrase
+/// (`10,50` -> `"10 50"*`).
 fn build_fts_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
         .split_whitespace()
         .filter_map(|tok| {
             let clean: String = tok
                 .chars()
-                .filter(|c| c.is_alphanumeric() || matches!(c, '@' | '.' | '-' | '_'))
+                // Loose accents (`u` + U+0308) belong to the letter; the index drops them.
+                .filter(|c| !matches!(c, '\u{300}'..='\u{36F}'))
+                .map(|c| if c.is_alphanumeric() { c } else { ' ' })
                 .collect();
+            let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
             // A token without letters/digits ("-", "…") tokenizes to nothing in FTS5 and
             // would make the whole AND query match nothing.
-            if !clean.chars().any(char::is_alphanumeric) {
+            if clean.is_empty() {
                 None
             } else {
                 Some(format!("\"{clean}\"*"))
@@ -3674,6 +3679,44 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(body_hits.len(), 1);
         assert_eq!(body_hits[0].sender_name, "Lukas Hartmann");
+    }
+
+    #[test]
+    fn words_with_punctuation_are_found() {
+        let store = MailStore::open_in_memory().unwrap();
+        seed_mailbox(&store).unwrap();
+        let id = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
+            .unwrap()[0]
+            .0
+            .id
+            .clone();
+        let mut msg = store.get_message(&id).unwrap().unwrap();
+        msg.body_text =
+            "Rechnung RE2026/1234 über 10,50 € von Müller/Schmidt & AT&T, wie geht's? a_b@c-d.example"
+                .into();
+        store.upsert_message(&msg).unwrap();
+        for query in [
+            "RE2026/1234",
+            "RE2026/12",
+            "10,50",
+            "müller/schmidt",
+            "mu\u{308}ller",
+            "AT&T",
+            "geht's",
+            "geht’s",
+            "a_b@c-d.example",
+            "(Rechnung) - 10,50",
+        ] {
+            let hits = store
+                .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, query)
+                .unwrap();
+            assert!(hits.iter().any(|(m, _)| m.id == id), "{query}");
+        }
+        let hits = store
+            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "50,10")
+            .unwrap();
+        assert!(hits.iter().all(|(m, _)| m.id != id));
     }
 
     #[test]
