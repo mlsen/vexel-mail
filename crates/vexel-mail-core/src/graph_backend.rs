@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -183,6 +184,15 @@ struct GraphMessage {
     internet_message_id: Option<String>,
     #[serde(rename = "conversationId", default)]
     conversation_id: Option<String>,
+}
+
+impl GraphMessage {
+    fn received(&self) -> Option<DateTime<Utc>> {
+        self.received_date_time
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+    }
 }
 
 /// What Graph says about a mail's conversation: its `Message-ID` and Exchange's own
@@ -635,6 +645,7 @@ impl GraphBackend {
             folder.remote_name, max_messages, select
         );
         let page: MessagesListResponse = graph_get_json(&url, &self.access_token)?;
+        let reached = page.value.iter().filter_map(GraphMessage::received).min();
         let mut summary = SyncSummary::default();
 
         for gm in page.value {
@@ -661,6 +672,7 @@ impl GraphBackend {
             }
         }
 
+        store.set_folder_loaded_from(&folder.id, reached)?;
         if let Some(dl) = primed_delta {
             store.set_delta_link(&self.cfg.id, &folder.id, &dl)?;
         }
@@ -675,7 +687,8 @@ impl GraphBackend {
         Ok(summary)
     }
 
-    /// Loads up to `count` mails older than the oldest cached one of `folder`.
+    /// Loads up to `count` more mails of `folder`, going on where the gapless part of the
+    /// cache ends. Single older mails from a server search do not count as "loaded up to".
     pub fn load_older(
         &self,
         store: &MailStore,
@@ -684,28 +697,66 @@ impl GraphBackend {
         count: usize,
     ) -> Result<SyncSummary> {
         let base = self.base.as_str();
-        let mut url = format!(
-            "{base}/me/mailFolders/{}/messages?$top={}&$orderby=receivedDateTime%20desc&$select={MESSAGE_SELECT}",
-            folder.remote_name,
-            count.clamp(1, 100)
-        );
-        if let Some(oldest) = store.oldest_received_in_folder(&folder.id)? {
-            url.push_str(&format!(
-                "&$filter=receivedDateTime%20lt%20{}",
-                oldest.format("%Y-%m-%dT%H:%M:%SZ")
-            ));
-        }
-        let page: MessagesListResponse = graph_get_json(&url, &self.access_token)?;
         let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
         let mut summary = SyncSummary::default();
-        for gm in page.value {
-            if existing.contains_key(&gm.id) {
-                continue;
+        let from = match store.folder_loaded_from(&folder.id)? {
+            Some(from) => from,
+            // A cache from before this was recorded: look where the first gap is.
+            None => match self.first_missing(folder, &existing)? {
+                Some(from) => from,
+                None => return Ok(summary),
+            },
+        };
+        // "Up to and including": several mails can have arrived in the same second.
+        let mut next = Some(format!(
+            "{base}/me/mailFolders/{}/messages?$top={}&$orderby=receivedDateTime%20desc&$select={MESSAGE_SELECT}&$filter=receivedDateTime%20le%20{}",
+            folder.remote_name,
+            count.clamp(1, 100),
+            from.format("%Y-%m-%dT%H:%M:%SZ")
+        ));
+        // A page may hold nothing but mails that are cached already: go on to the next one.
+        while let Some(url) = next.take().filter(|_| summary.fetched == 0) {
+            let page: MessagesListResponse = graph_get_json(&url, &self.access_token)?;
+            let reached = page.value.iter().filter_map(GraphMessage::received).min();
+            for gm in page.value {
+                if existing.contains_key(&gm.id) {
+                    continue;
+                }
+                self.store_graph_message(store, attachments_dir, folder, gm)?;
+                summary.fetched += 1;
             }
-            self.store_graph_message(store, attachments_dir, folder, gm)?;
-            summary.fetched += 1;
+            if reached.is_some() {
+                store.set_folder_loaded_from(&folder.id, reached)?;
+            }
+            next = page.next_link;
         }
         Ok(summary)
+    }
+
+    /// Receive time of the newest mail of `folder` that is not cached; `None` if all are.
+    fn first_missing(
+        &self,
+        folder: &Folder,
+        existing: &HashMap<String, (String, bool, bool, bool)>,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let base = self.base.as_str();
+        let mut next = Some(format!(
+            "{base}/me/mailFolders/{}/messages?$top=500&$orderby=receivedDateTime%20desc&$select=id,receivedDateTime",
+            folder.remote_name
+        ));
+        while let Some(url) = next.take() {
+            let page: MessagesListResponse = graph_get_json(&url, &self.access_token)?;
+            let missing = page
+                .value
+                .iter()
+                .filter(|gm| !existing.contains_key(&gm.id))
+                .find_map(GraphMessage::received);
+            if missing.is_some() {
+                return Ok(missing);
+            }
+            next = page.next_link;
+        }
+        Ok(None)
     }
 
     /// Full-text search over the whole mailbox (`$search`); hits that are not cached yet are
@@ -790,6 +841,7 @@ impl GraphBackend {
         gm: GraphMessage,
     ) -> Result<()> {
         let msg_id = graph_message_id(&self.cfg.id, &gm.id);
+        let received_at = gm.received().unwrap_or_else(Utc::now);
         let links = graph_thread_links(
             gm.internet_message_id.as_deref(),
             gm.conversation_id.as_deref(),
@@ -844,13 +896,6 @@ impl GraphBackend {
             .body_preview
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| body_text.chars().take(140).collect());
-
-        let received_at = gm
-            .received_date_time
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(Utc::now);
 
         let unread = !gm.is_read.unwrap_or(true);
         let flagged = gm
@@ -2677,6 +2722,83 @@ mod tests {
             ..Default::default()
         };
         (dir, draft)
+    }
+
+    /// One mail as Graph lists it, received on `day` December 2026.
+    fn mail_json(id: &str, day: u32) -> String {
+        format!(
+            r#"{{"id":"{id}","subject":"Mail {id}","bodyPreview":"hi","body":{{"contentType":"text","content":"hi"}},"from":{{"emailAddress":{{"name":"Anna","address":"anna@example.com"}}}},"toRecipients":[{{"emailAddress":{{"address":"me@example.org"}}}}],"receivedDateTime":"2026-12-{day:02}T08:00:00Z","isRead":true,"hasAttachments":false}}"#
+        )
+    }
+
+    fn mail_page(mails: &[String]) -> String {
+        json_answer(&format!(r#"{{"value":[{}]}}"#, mails.join(",")))
+    }
+
+    /// A cache with the account of [`backend_at`] and its inbox.
+    fn graph_inbox() -> (MailStore, Folder) {
+        let store = MailStore::open_in_memory().unwrap();
+        let cfg = AccountConfig::new_exchange365("m", "Me", "me@example.org", "tenant", "client");
+        store.upsert_account(&cfg.to_account()).unwrap();
+        let folder = Folder {
+            id: graph_folder_id("m", "IN"),
+            account_id: "m".into(),
+            name: "Posteingang".into(),
+            remote_name: "IN".into(),
+            role: FolderRole::Inbox,
+            unread_count: 0,
+        };
+        store.upsert_folder(&folder).unwrap();
+        (store, folder)
+    }
+
+    #[test]
+    fn loading_older_mail_does_not_skip_what_lies_above_a_search_hit() {
+        let dir = std::env::temp_dir();
+        let (store, folder) = graph_inbox();
+        let (base, server) = crate::http::tests::serve(vec![
+            // First sync (no delta link to be had): the newest two.
+            json_answer("{}"),
+            mail_page(&[mail_json("J", 20), mail_json("I", 19)]),
+            // Load older: I again, and the next two.
+            mail_page(&[mail_json("I", 19), mail_json("H", 18), mail_json("G", 17)]),
+            // Nothing new on the last page.
+            mail_page(&[mail_json("G", 17), mail_json("A", 1)]),
+        ]);
+        let backend = backend_at(base);
+        backend.sync_folder(&store, &dir, &folder, 2).unwrap();
+        // A server search caches a mail from far back.
+        let hit: GraphMessage = serde_json::from_str(&mail_json("A", 1)).unwrap();
+        backend
+            .store_graph_message(&store, &dir, &folder, hit)
+            .unwrap();
+        let older = backend.load_older(&store, &dir, &folder, 3).unwrap();
+        assert_eq!(older.fetched, 2);
+        let done = backend.load_older(&store, &dir, &folder, 3).unwrap();
+        assert_eq!(done.fetched, 0);
+        let seen = server.join().unwrap();
+        assert!(seen[2].contains("le%202026-12-19T08:00:00Z"), "{}", seen[2]);
+        assert!(seen[3].contains("le%202026-12-17T08:00:00Z"), "{}", seen[3]);
+    }
+
+    #[test]
+    fn a_cache_without_a_recorded_bound_is_searched_for_its_first_gap() {
+        let dir = std::env::temp_dir();
+        let (store, folder) = graph_inbox();
+        let (base, server) = crate::http::tests::serve(vec![
+            mail_page(&[mail_json("J", 20), mail_json("I", 19), mail_json("A", 1)]),
+            mail_page(&[mail_json("I", 19), mail_json("A", 1)]),
+        ]);
+        let backend = backend_at(base);
+        for (id, day) in [("J", 20), ("A", 1)] {
+            let gm: GraphMessage = serde_json::from_str(&mail_json(id, day)).unwrap();
+            backend
+                .store_graph_message(&store, &dir, &folder, gm)
+                .unwrap();
+        }
+        let older = backend.load_older(&store, &dir, &folder, 50).unwrap();
+        assert_eq!(older.fetched, 1);
+        assert!(server.join().unwrap()[1].contains("le%202026-12-19T08:00:00Z"));
     }
 
     #[test]

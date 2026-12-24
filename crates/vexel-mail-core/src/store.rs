@@ -256,6 +256,10 @@ impl MailStore {
         let _ = self
             .conn
             .execute("ALTER TABLE folders ADD COLUMN parent_id TEXT", []);
+        // Microsoft Graph: down to which receive time every mail of the folder is cached.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE folders ADD COLUMN loaded_from TEXT", []);
         // Where the flags of a folder's older mails were last brought up to date (IMAP):
         // HIGHESTMODSEQ for CONDSTORE, EXISTS/UIDNEXT to notice expunges, and the time.
         for column in [
@@ -671,12 +675,14 @@ impl MailStore {
             .collect())
     }
 
-    /// Receive time of the oldest cached mail of a folder (lower bound for "load older").
-    pub fn oldest_received_in_folder(&self, folder_id: &str) -> Result<Option<DateTime<Utc>>> {
+    /// Down to which receive time every mail of a folder is cached (Microsoft Graph), so
+    /// "load older" goes on from there. Not the oldest cached mail: a server search caches
+    /// single old ones. `None`: not known.
+    pub fn folder_loaded_from(&self, folder_id: &str) -> Result<Option<DateTime<Utc>>> {
         let raw: Option<String> = self
             .conn
             .query_row(
-                "SELECT MIN(received_at) FROM messages WHERE folder_id = ?1",
+                "SELECT loaded_from FROM folders WHERE id = ?1",
                 params![folder_id],
                 |r| r.get(0),
             )
@@ -685,6 +691,18 @@ impl MailStore {
         Ok(raw
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
             .map(|d| d.with_timezone(&Utc)))
+    }
+
+    pub fn set_folder_loaded_from(
+        &self,
+        folder_id: &str,
+        loaded_from: Option<DateTime<Utc>>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE folders SET loaded_from = ?1 WHERE id = ?2",
+            params![loaded_from.map(|t| t.to_rfc3339()), folder_id],
+        )?;
+        Ok(())
     }
 
     pub fn folder_status_key(&self, folder_id: &str) -> Result<Option<String>> {
@@ -2796,7 +2814,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn folders_for_selection_and_oldest_mail() {
+    fn folders_for_selection_and_their_sync_state() {
         let store = MailStore::open_in_memory().unwrap();
         seed_mailbox(&store).unwrap();
         let inboxes = store
@@ -2814,16 +2832,12 @@ pub(crate) mod tests {
             .folders_for_selection(&FolderSelection::UnifiedFlagged)
             .unwrap()
             .is_empty());
-        let oldest = store.oldest_received_in_folder(&inboxes[0].id).unwrap();
-        let all = store
-            .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "")
-            .unwrap();
-        let min = all
-            .iter()
-            .filter(|(m, _)| m.folder_id == inboxes[0].id)
-            .map(|(m, _)| m.received_at)
-            .min();
-        assert_eq!(oldest.map(|d| d.timestamp()), min.map(|d| d.timestamp()));
+        assert_eq!(store.folder_loaded_from(&inboxes[0].id).unwrap(), None);
+        let from = parse_search_date("2026-03-01")
+            .and_then(|d| d.and_hms_opt(8, 0, 0))
+            .map(|d| d.and_utc());
+        store.set_folder_loaded_from(&inboxes[0].id, from).unwrap();
+        assert_eq!(store.folder_loaded_from(&inboxes[0].id).unwrap(), from);
         let limited = store
             .query_message_headers_limited(&FolderSelection::UnifiedInbox, ListFilter::All, "", 1)
             .unwrap();
