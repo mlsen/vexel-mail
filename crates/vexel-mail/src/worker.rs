@@ -65,7 +65,8 @@ pub enum WorkerCmd {
     OutboxSendItem {
         id: String,
     },
-    /// Remove a mail from the outbox and hand it back for editing (as `SendFailed`).
+    /// Hand a mail from the outbox back for editing (as `SendFailed`); it is held there until
+    /// compose has it.
     OutboxTake {
         id: String,
     },
@@ -170,17 +171,13 @@ pub enum WorkerEvent {
     },
     /// Sending failed: the draft comes back so the UI can reopen it instead of losing it.
     SendFailed {
+        /// Where the mail waits (held) in the outbox until it is reopened, so it survives when
+        /// that never happens. `None` only if it could not be stored.
+        outbox_id: Option<String>,
         draft: Box<OutgoingDraft>,
         error: String,
         /// For a scheduled mail taken back for editing: when it was due.
         send_at: Option<chrono::DateTime<chrono::Utc>>,
-    },
-    /// Like `SendFailed`, for a mail sent with [`WorkerCmd::SendParked`]: it is still in the
-    /// outbox (held) under `id`, so it survives when no window is left to reopen it.
-    ParkedSendFailed {
-        id: String,
-        draft: Box<OutgoingDraft>,
-        error: String,
     },
     /// The server rejected an outbox mail; it stays there until edited or deleted.
     OutboxHeld {
@@ -908,21 +905,16 @@ fn run_worker_loop(
                     Err(error) if is_transient_send_error(&error) => {
                         match queue_in_outbox(&store, &draft, &error) {
                             Ok(()) => emit(WorkerEvent::MailSent(t("mail.worker.outbox.queued"))),
-                            Err(err) => emit(WorkerEvent::SendFailed {
-                                draft: Box::new(draft),
-                                error: tf(
+                            Err(err) => {
+                                let error = tf(
                                     "mail.worker.outbox.queue_failed",
                                     &[("error", &error), ("err", &err.to_string())],
-                                ),
-                                send_at: None,
-                            }),
+                                );
+                                emit(send_failed(&store, draft, error));
+                            }
                         }
                     }
-                    Err(error) => emit(WorkerEvent::SendFailed {
-                        draft: Box::new(draft),
-                        error,
-                        send_at: None,
-                    }),
+                    Err(error) => emit(send_failed(&store, draft, error)),
                 }
             }
 
@@ -978,8 +970,8 @@ fn run_worker_loop(
             }
 
             WorkerCmd::OutboxTake { id } => {
-                // Back into compose for editing; leaves the queue. Not while another process
-                // is sending it.
+                // Back into compose for editing. Not while another process is sending it. It
+                // stays here, held, until compose has it.
                 let item = store
                     .outbox_list()
                     .unwrap_or_default()
@@ -987,12 +979,14 @@ fn run_worker_loop(
                     .find(|i| i.id == id);
                 match item {
                     Some(item) if store.outbox_claim(&id, OUTBOX_CLAIM_LEASE).unwrap_or(false) => {
-                        let _ = store.outbox_remove(&id);
+                        let error = t("mail.worker.outbox.taken");
+                        let _ = store.outbox_hold(&id, &error);
                         let send_at =
                             (item.kind == OutboxKind::Scheduled).then_some(item.next_attempt_at);
                         emit(WorkerEvent::SendFailed {
+                            outbox_id: Some(id),
                             draft: Box::new(item.draft),
-                            error: t("mail.worker.outbox.taken"),
+                            error,
                             send_at,
                         });
                     }
@@ -2110,10 +2104,11 @@ fn settle_parked_send(
         }
         Err(error) => {
             let _ = store.outbox_hold(&id, &error);
-            emit(WorkerEvent::ParkedSendFailed {
-                id,
+            emit(WorkerEvent::SendFailed {
+                outbox_id: Some(id),
                 draft: Box::new(draft),
                 error,
+                send_at: None,
             });
         }
     }
@@ -2376,6 +2371,37 @@ fn queue_in_outbox(
     let id = format!("outbox-{}", uuid::Uuid::new_v4());
     let queued = stash_outbox_attachments(&id, draft)?;
     store.outbox_add(&id, &queued, error)
+}
+
+/// Keeps a mail that was rejected in the outbox until the user edits or deletes it. Returns its
+/// id there.
+pub(crate) fn hold_in_outbox(
+    store: &MailStore,
+    draft: &OutgoingDraft,
+    error: &str,
+) -> vexel_mail_core::Result<String> {
+    let id = format!("outbox-{}", uuid::Uuid::new_v4());
+    let kept = stash_outbox_attachments(&id, draft).unwrap_or_else(|err| {
+        // An attachment that is gone must not cost the text.
+        warn!(error = %err, "could not copy attachments for the outbox");
+        draft.clone()
+    });
+    store.outbox_add(&id, &kept, error)?;
+    store.outbox_hold(&id, error)?;
+    Ok(id)
+}
+
+/// The event for a mail that could not be sent and is not in the outbox yet.
+fn send_failed(store: &MailStore, draft: OutgoingDraft, error: String) -> WorkerEvent {
+    let outbox_id = hold_in_outbox(store, &draft, &error)
+        .map_err(|err| warn!(error = %err, "could not keep the failed mail in the outbox"))
+        .ok();
+    WorkerEvent::SendFailed {
+        outbox_id,
+        draft: Box::new(draft),
+        error,
+        send_at: None,
+    }
 }
 
 /// Copies a draft's attachments into the outbox item's own directory, so the mail can still
@@ -2765,7 +2791,9 @@ mod tests {
             draft,
         });
         let (id, draft) = wait_for(&worker, |ev| match ev {
-            WorkerEvent::ParkedSendFailed { id, draft, .. } => Some((id, draft)),
+            WorkerEvent::SendFailed {
+                outbox_id, draft, ..
+            } => Some((outbox_id.unwrap(), draft)),
             _ => None,
         });
         assert_eq!(
@@ -2778,6 +2806,33 @@ mod tests {
             (left[0].id.as_str(), left[0].kind),
             ("undo-bad", OutboxKind::Held)
         );
+
+        // Sent without being parked first: kept there as well.
+        worker.send(WorkerCmd::SendDraft((*draft).clone()));
+        let id = wait_for(&worker, |ev| match ev {
+            WorkerEvent::SendFailed { outbox_id, .. } => outbox_id,
+            _ => None,
+        });
+        assert_eq!(store.outbox_list().unwrap().len(), 2);
+        store.outbox_remove(&id).unwrap();
+
+        // Taken back for editing: it stays, held, until the window has opened it.
+        let due = chrono::Utc::now() + chrono::Duration::hours(3);
+        store.outbox_schedule("sched-1", &draft, due).unwrap();
+        worker.send(WorkerCmd::OutboxTake {
+            id: "sched-1".into(),
+        });
+        let (id, send_at) = wait_for(&worker, |ev| match ev {
+            WorkerEvent::SendFailed {
+                outbox_id, send_at, ..
+            } => Some((outbox_id, send_at)),
+            _ => None,
+        });
+        assert_eq!((id.as_deref(), send_at), (Some("sched-1"), Some(due)));
+        let kept = store.outbox_list().unwrap();
+        let kept = kept.iter().find(|i| i.id == "sched-1").unwrap();
+        assert_eq!(kept.kind, OutboxKind::Held);
+        store.outbox_remove("sched-1").unwrap();
 
         // Undone (removed) before the worker got to it: nothing is sent.
         store.outbox_remove("undo-bad").unwrap();

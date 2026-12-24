@@ -63,7 +63,7 @@ use crate::views::{
 };
 use crate::waker::{Waker, WallTimer};
 use crate::wizard::{default_label, explain_error, WizardStep};
-use crate::worker::{SyncWorker, WorkerCmd, WorkerEvent};
+use crate::worker::{SyncWorker, WorkerCmd, WorkerEvent, OUTBOX_CLAIM_LEASE};
 
 /// Smallest window the views are laid out for, in logical pixels (without the title strip
 /// the window draws itself where the compositor draws none).
@@ -97,6 +97,15 @@ pub(super) struct PendingSend {
     pub(super) label: String,
     pub(super) deadline: Instant,
     pub(super) started: Instant,
+}
+
+/// A mail to reopen in compose: sending it failed, or it was taken out of the outbox. It waits
+/// there (`outbox_id`) until compose has it, so it is not lost with the window.
+pub(super) struct FailedDraft {
+    pub(super) outbox_id: Option<String>,
+    pub(super) draft: Box<OutgoingDraft>,
+    /// Send time of a scheduled mail.
+    pub(super) send_at: Option<chrono::DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,8 +213,8 @@ pub(crate) struct MailApp {
     thread_counts: HashMap<String, usize>,
     /// With grouped threads: for each list row, the mails of its conversation it hides.
     thread_members: HashMap<String, Vec<String>>,
-    /// Drafts to reopen in compose, with the send time of a scheduled one.
-    failed_drafts: std::collections::VecDeque<(Box<OutgoingDraft>, Option<chrono::DateTime<Utc>>)>,
+    /// Mails to reopen in compose as soon as it is free.
+    failed_drafts: std::collections::VecDeque<FailedDraft>,
     /// Last crash-protection snapshot of the open compose window (time, content hash).
     compose_autosave: Option<(Instant, u64)>,
     /// Horizontal caret position kept across consecutive Up/Down presses in the compose body.
@@ -627,27 +636,24 @@ impl MailApp {
                     self.reload_from_store();
                     self.set_status(msg);
                 }
-                WorkerEvent::ParkedSendFailed { id, draft, error } => {
-                    self.syncing = false;
-                    self.sending_parked.remove(&id);
-                    // Back into compose (see `SendFailed`), so out of the outbox.
-                    let _ = self.store.outbox_remove(&id);
-                    self.failed_drafts.push_back((draft, None));
-                    self.reload_from_store();
-                    self.set_status(tf(
-                        "mail.app.compose.send_failed_reopen",
-                        &[("error", &error)],
-                    ));
-                }
                 WorkerEvent::SendFailed {
+                    outbox_id,
                     draft,
                     error,
                     send_at,
                 } => {
                     self.syncing = false;
+                    if let Some(id) = &outbox_id {
+                        self.sending_parked.remove(id);
+                    }
                     // Reopened by `restore_failed_draft` as soon as compose is free (the user
                     // may already be writing another mail, which must not be clobbered).
-                    self.failed_drafts.push_back((draft, send_at));
+                    self.failed_drafts.push_back(FailedDraft {
+                        outbox_id,
+                        draft,
+                        send_at,
+                    });
+                    self.reload_from_store();
                     self.set_status(tf(
                         "mail.app.compose.send_failed_reopen",
                         &[("error", &error)],
@@ -1484,6 +1490,27 @@ pub(crate) fn read_compose_autosave() -> Option<OutgoingDraft> {
     serde_json::from_slice::<OutgoingDraft>(&raw)
         .ok()
         .filter(OutgoingDraft::has_content)
+}
+
+/// Hands a mail over from the outbox to compose: it leaves the outbox only once `save` has
+/// written it to the autosave. `false` if it is not waiting there any more (sent or deleted
+/// meanwhile) and must not be opened.
+pub(super) fn take_from_outbox(
+    store: &MailStore,
+    id: &str,
+    save: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
+    if !store.outbox_claim(id, OUTBOX_CLAIM_LEASE).unwrap_or(false) {
+        return false;
+    }
+    let _ = match save() {
+        Ok(()) => store.outbox_remove(id),
+        Err(err) => {
+            warn!(error = %err, "compose autosave failed; the mail stays in the outbox too");
+            store.outbox_release(id)
+        }
+    };
+    true
 }
 
 pub(super) fn remove_compose_autosave() {

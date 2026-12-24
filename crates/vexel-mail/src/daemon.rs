@@ -155,13 +155,14 @@ pub(crate) fn run_background_daemon() -> i32 {
                         ));
                     }
                     // No compose window to hand a failed draft back to: keep it in the outbox.
-                    WorkerEvent::SendFailed { draft, error, .. } => {
+                    WorkerEvent::SendFailed {
+                        outbox_id: None,
+                        draft,
+                        error,
+                        ..
+                    } => {
                         warn!(%error, "send failed in the daemon, keeping the mail in the outbox");
-                        let id = format!("outbox-{}", uuid::Uuid::new_v4());
-                        let kept = crate::worker::stash_outbox_attachments(&id, &draft)
-                            .and_then(|queued| store.outbox_add(&id, &queued, &error))
-                            .and_then(|()| store.outbox_hold(&id, &error));
-                        if let Err(err) = kept {
+                        if let Err(err) = crate::worker::hold_in_outbox(&store, &draft, &error) {
                             error!(error = %err, subject = %draft.subject, "could not keep failed mail");
                         }
                     }

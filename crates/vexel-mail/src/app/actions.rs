@@ -30,9 +30,9 @@ use crate::worker::{
 
 use super::{
     datetime_field_text, due_reminders, local_to_utc, parse_local_date, parse_local_datetime,
-    reminder_text, remove_compose_autosave, run_native_file_picker, write_compose_autosave,
-    write_private_preview, MailApp, PendingSend, PickerResult, UndoBatch,
-    COMPOSE_AUTOSAVE_INTERVAL, OUTBOX_RETRY_INTERVAL, UNDO_WINDOW,
+    reminder_text, remove_compose_autosave, run_native_file_picker, take_from_outbox,
+    write_compose_autosave, write_private_preview, FailedDraft, MailApp, PendingSend, PickerResult,
+    UndoBatch, COMPOSE_AUTOSAVE_INTERVAL, OUTBOX_RETRY_INTERVAL, UNDO_WINDOW,
 };
 
 impl MailApp {
@@ -430,9 +430,21 @@ impl MailApp {
         if self.compose.open {
             return;
         }
-        let Some((draft, send_at)) = self.failed_drafts.pop_front() else {
+        let Some(FailedDraft {
+            outbox_id,
+            draft,
+            send_at,
+        }) = self.failed_drafts.pop_front()
+        else {
             return;
         };
+        if let Some(id) = outbox_id {
+            let taken = take_from_outbox(&self.store, &id, || write_compose_autosave(&draft));
+            self.reload_from_store();
+            if !taken {
+                return;
+            }
+        }
         let account = self
             .accounts
             .iter()

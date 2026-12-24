@@ -7,6 +7,29 @@ use super::{
     points_at_server_addresses, reminder_text,
 };
 
+/// A rejected mail waits in the outbox until compose has it on disk.
+#[test]
+fn a_failed_mail_leaves_the_outbox_only_for_the_autosave() {
+    use super::take_from_outbox;
+    use vexel_mail_core::{MailStore, OutgoingDraft};
+    let store = MailStore::open_in_memory().unwrap();
+    let draft = OutgoingDraft {
+        subject: "Angebot".into(),
+        ..Default::default()
+    };
+    store.outbox_add("a", &draft, "zu groß").unwrap();
+    store.outbox_hold("a", "zu groß").unwrap();
+
+    // Disk full: opened all the same, but not taken out.
+    let full = || Err(std::io::Error::other("full"));
+    assert!(take_from_outbox(&store, "a", full));
+    assert_eq!(store.outbox_list().unwrap().len(), 1);
+    assert!(take_from_outbox(&store, "a", || Ok(())));
+    assert!(store.outbox_list().unwrap().is_empty());
+    // Deleted (or sent) in the meantime: not opened, the autosave left alone.
+    assert!(!take_from_outbox(&store, "a", || panic!("must not save")));
+}
+
 #[test]
 fn local_datetimes_parse() {
     let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
