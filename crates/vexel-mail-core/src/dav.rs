@@ -17,7 +17,7 @@ use crate::http::{self, HttpError};
 use crate::i18n::{t, tf};
 use crate::ical_edit;
 use crate::model::{CalendarEvent, Contact, ContactSource, EventResponseStatus, NewEventDraft};
-use crate::rich_html::parse_ics_events;
+use crate::rich_html::{expand_ics_events, parse_ics_events};
 use crate::secrets::CredentialStore;
 use crate::store::{DavCollection, MailStore};
 
@@ -316,8 +316,13 @@ impl DavClient {
         store: &MailStore,
         href: &str,
         ics: &str,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
     ) -> Result<(HashSet<String>, bool)> {
-        let events = parse_ics_events(ics);
+        // The server is asked to expand series, but not every one does.
+        let events = match window {
+            Some((from, to)) => expand_ics_events(ics, from, to),
+            None => parse_ics_events(ics),
+        };
         let single = events.len() == 1 && events[0].recurrence_id.is_none();
         let mut ids = HashSet::new();
         for ev in events {
@@ -499,6 +504,7 @@ impl DavClient {
                 (r.href.clone(), etag)
             })
             .collect();
+        let mut stored_as: HashMap<String, String> = HashMap::new();
         for remote in &fetched {
             let Some(data) = remote.data.as_deref() else {
                 continue;
@@ -507,7 +513,7 @@ impl DavClient {
                 .get(&href_key(&remote.href))
                 .map_or(remote.href.as_str(), |r| r.href.as_str());
             let (ids, single) = match kind {
-                Collection::Calendar => self.store_calendar_object(store, href, data)?,
+                Collection::Calendar => self.store_calendar_object(store, href, data, window)?,
                 Collection::AddressBook => (self.store_address_object(store, href, data)?, true),
             };
             // A moved single event leaves no trace at its old time; of a series only what
@@ -515,6 +521,7 @@ impl DavClient {
             let after = if single { None } else { window_from };
             self.drop_rows(store, kind, href, &ids, after)?;
             seen.extend(ids);
+            stored_as.insert(href_key(href), href.to_string());
             let etag = if remote.etag.is_empty() {
                 listed
                     .get(&href_key(&remote.href))
@@ -524,6 +531,15 @@ impl DavClient {
                 remote.etag.clone()
             };
             items.insert(href.to_string(), etag);
+        }
+        // What was made here is cached under the address we gave it. A server that spells it
+        // differently (`%40` for `@`) would have it twice.
+        if !stored_as.is_empty() {
+            for href in store.dav_hrefs(&self.account_id, kind_s)? {
+                if stored_as.get(&href_key(&href)).is_some_and(|h| *h != href) {
+                    self.drop_rows(store, kind, &href, &HashSet::new(), None)?;
+                }
+            }
         }
         // Gone from the server (or, for a calendar, from the window).
         for href in known.keys().filter(|h| !items.contains_key(*h)) {
@@ -682,24 +698,23 @@ impl DavClient {
         }
     }
 
-    /// Creates an event in the first calendar at `url`; returns it for the local cache.
+    /// Creates an event in the first calendar at `url` that takes events and may be written
+    /// to; returns it for the local cache.
     pub fn create_event(
         &self,
         url: &str,
         draft: &NewEventDraft,
         organizer: (&str, &str),
     ) -> Result<CalendarEvent> {
-        let calendar = self
-            .find_collections(url, Collection::Calendar)?
-            .into_iter()
-            .next()
+        let calendar = for_new_objects(self.find_collections(url, Collection::Calendar)?)
             .ok_or_else(|| CoreError::Backend(tf("mail.core.dav.no_calendar", &[("url", url)])))?
             .url;
-        let uid = format!("{}@vexel-mail", uuid::Uuid::new_v4());
-        let ics = event_ics(&uid, draft, organizer);
+        // No '@' in the address: servers spell it differently (`%40`).
+        let name = uuid::Uuid::new_v4();
+        let ics = event_ics(&format!("{name}@vexel-mail"), draft, organizer);
         let target = resolve(
             &format!("{}/", calendar.trim_end_matches('/')),
-            &format!("{uid}.ics"),
+            &format!("{name}.ics"),
         )?;
         self.put_object(&target, "text/calendar; charset=utf-8", &ics, None)?;
         let href = url::Url::parse(&target)
@@ -822,18 +837,16 @@ impl DavClient {
                 (href.to_string(), uid.to_string())
             }
             None => {
-                let book = self
-                    .find_collections(url, Collection::AddressBook)?
-                    .into_iter()
-                    .next()
+                let book = for_new_objects(self.find_collections(url, Collection::AddressBook)?)
                     .ok_or_else(|| {
                         CoreError::Backend(tf("mail.core.dav.no_address_book", &[("url", url)]))
                     })?
                     .url;
-                let uid = format!("{}@vexel-mail", uuid::Uuid::new_v4());
+                let name = uuid::Uuid::new_v4();
+                let uid = format!("{name}@vexel-mail");
                 let target = resolve(
                     &format!("{}/", book.trim_end_matches('/')),
-                    &format!("{uid}.vcf"),
+                    &format!("{name}.vcf"),
                 )?;
                 self.put_object(
                     &target,
@@ -1127,11 +1140,12 @@ fn exclude_occurrence(ics: &str, original: &CalendarEvent) -> Option<String> {
     } else {
         format!("EXDATE:{}", utc_stamp(at))
     };
-    // Remove the override first: it comes after the master, so the master's range holds.
-    if let Some(o) = loc.override_ {
-        lines.drain(o.0..=o.1);
-    }
     lines.insert(master.1, exdate);
+    if let Some((from, to)) = loc.override_ {
+        // Overrides may stand before or after the master.
+        let shift = usize::from(from > master.1);
+        lines.drain(from + shift..=to + shift);
+    }
     Some(ical_edit::join_lines(&lines))
 }
 
@@ -1407,6 +1421,16 @@ struct Found {
     /// `getctag`, else `sync-token`; empty if the server gives neither (then every sync
     /// lists the collection's ETags).
     ctag: String,
+    /// Whether new events or contacts can go there, as far as the server says: not a mere
+    /// task list, not shared for reading only.
+    takes_new: bool,
+}
+
+/// Where new objects go. If the server says no to every collection, the first one all the
+/// same: then its answer to the attempt tells the user why.
+fn for_new_objects(found: Vec<Found>) -> Option<Found> {
+    let best = found.iter().position(|f| f.takes_new).unwrap_or(0);
+    found.into_iter().nth(best)
 }
 
 /// An object as a multistatus answer describes it.
@@ -1436,8 +1460,8 @@ const MULTIGET_BATCH: usize = 50;
 /// A calendar is downloaded in full again once its time window has moved this far.
 const WINDOW_REFRESH_DAYS: i64 = 7;
 
-/// What tells a collection's kind and whether it changed.
-const COLLECTION_PROPS: &str = "<d:resourcetype/><cs:getctag/><d:sync-token/>";
+/// What tells a collection's kind, whether it changed and whether it takes new objects.
+const COLLECTION_PROPS: &str = "<d:resourcetype/><cs:getctag/><d:sync-token/><d:current-user-privilege-set/><c:supported-calendar-component-set/>";
 
 fn propfind(props: &str) -> String {
     format!(
@@ -1497,8 +1521,18 @@ fn collections_in(xml: &str, at: &str, kind: Collection) -> Result<Vec<Found>> {
                 .map(|v| xml_unescape(v).trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        // Empty as well when the server does not know the property.
+        let privileges = xml_elements(resp, "current-user-privilege-set").concat();
+        let writable = privileges.trim().is_empty()
+            || ["all", "write", "write-content", "bind"]
+                .iter()
+                .any(|p| xml_has_element(&privileges, p));
+        let components = xml_elements(resp, "supported-calendar-component-set")
+            .concat()
+            .to_ascii_uppercase();
         out.push(Found {
             url,
+            takes_new: writable && (components.trim().is_empty() || components.contains("VEVENT")),
             ctag: prop("getctag")
                 .or_else(|| prop("sync-token"))
                 .unwrap_or_default(),
@@ -2722,6 +2756,200 @@ X&amp;Y</cal:calendar-data></d:prop></d:propstat></d:response><D:response xmlns:
             exclude_occurrence(&single, &one).is_none(),
             "a single event deletes the resource"
         );
+    }
+
+    #[test]
+    fn deleting_a_moved_occurrence_works_wherever_it_stands() {
+        let moved = "BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID:20261221T090000Z\r\nDTSTART:20261221T130000Z\r\nDTEND:20261221T140000Z\r\nSUMMARY:Verschoben\r\nEND:VEVENT\r\n";
+        let orig = cached(
+            "/cal/s1.ics#20261221T090000Z",
+            "2026-12-21T13:00:00Z",
+            "2026-12-21T14:00:00Z",
+        );
+        let expected = exclude_occurrence(SERIES, &orig).unwrap();
+        assert!(expected.contains("EXDATE:20261221T090000Z\r\nEND:VEVENT"));
+        let before = SERIES.replacen("BEGIN:VEVENT", &format!("{moved}BEGIN:VEVENT"), 1);
+        let after = SERIES.replace("END:VCALENDAR", &format!("{moved}END:VCALENDAR"));
+        assert_eq!(exclude_occurrence(&before, &orig).unwrap(), expected);
+        assert_eq!(exclude_occurrence(&after, &orig).unwrap(), expected);
+    }
+
+    /// A series the server does not expand shows all its dates; one of them can be deleted.
+    #[test]
+    fn a_series_the_server_does_not_expand_is_shown_with_all_its_dates() {
+        use crate::http::tests::serve;
+        let start = Utc::now().date_naive() - Duration::days(371);
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART:{}T090000Z\r\nDTEND:{}T100000Z\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Team\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            start.format("%Y%m%d"),
+            start.format("%Y%m%d"),
+        );
+        let (base, _server) = serve(vec![
+            multistatus(&[collection_response("/cal/", "c:calendar", "1")]),
+            multistatus(&[object_response(
+                "/cal/s.ics",
+                "\"1\"",
+                Some(("c:calendar-data", &ics)),
+            )]),
+        ]);
+        let store = store_with_account();
+        // Its first date only, as an earlier version stored it.
+        let first = format!(
+            "/cal/s.ics#{}",
+            start.and_hms_opt(9, 0, 0).unwrap().and_utc().to_rfc3339()
+        );
+        store
+            .upsert_event(&cached(
+                &first,
+                "2020-01-01T09:00:00Z",
+                "2020-01-01T10:00:00Z",
+            ))
+            .unwrap();
+        client()
+            .sync_calendar(&store, &format!("{base}/cal/"))
+            .unwrap();
+        let events = store.list_events("").unwrap();
+        let next = events
+            .iter()
+            .find(|e| e.start_at.date_naive() == start + Duration::days(378))
+            .unwrap();
+        assert!(events.len() > 55, "{}", events.len());
+        let rest = exclude_occurrence(&ics, next).unwrap();
+        assert!(rest.contains(&format!("EXDATE:{}", ical_edit::utc_stamp(next.start_at))));
+    }
+
+    #[test]
+    fn what_is_made_here_is_not_there_twice_after_the_sync() {
+        use crate::http::tests::{answer, serve};
+        let cal = |ctag| multistatus(&[collection_response("/u%40x/cal/", "c:calendar", ctag)]);
+        let book =
+            |ctag| multistatus(&[collection_response("/u%40x/b/", "card:addressbook", ctag)]);
+        let (base, server) = serve(vec![
+            cal("1"),
+            answer("201 Created", "", ""),
+            book("1"),
+            answer("201 Created", "", ""),
+        ]);
+        let store = store_with_account();
+        let dav = client();
+        let mut draft = draft_from(&cached("", "2026-12-14T09:00:00Z", "2026-12-14T10:00:00Z"));
+        draft.start_at = Utc::now() + Duration::days(1);
+        draft.end_at = draft.start_at + Duration::hours(1);
+        let event = dav
+            .create_event(&format!("{base}/u@x/cal/"), &draft, ("A", "a@x.de"))
+            .unwrap();
+        let contact = dav
+            .upsert_contact(
+                &format!("{base}/u@x/b/"),
+                &Contact {
+                    id: String::new(),
+                    account_id: "a".into(),
+                    remote_id: String::new(),
+                    display_name: "Bob".into(),
+                    email: "bob@example.com".into(),
+                    phone: String::new(),
+                    company: String::new(),
+                    job_title: String::new(),
+                    notes: String::new(),
+                    source: ContactSource::Local,
+                },
+                None,
+            )
+            .unwrap();
+        let seen = server.join().unwrap();
+        let path = |n: usize| seen[n].split(' ').nth(1).unwrap().to_string();
+        for n in [1, 3] {
+            assert!(
+                path(n).starts_with("/u%40x/") && !path(n).contains("vexel"),
+                "{}",
+                path(n)
+            );
+        }
+
+        // The rows stand there as an earlier version wrote them, with '@'.
+        let old = |id: &str| id.replace("%40", "@");
+        store
+            .upsert_event(&CalendarEvent {
+                id: "dav-a-old".into(),
+                remote_id: old(&event.remote_id),
+                ..event.clone()
+            })
+            .unwrap();
+        store
+            .upsert_contact(&Contact {
+                id: "carddav-a-old".into(),
+                remote_id: old(&contact.remote_id),
+                ..contact.clone()
+            })
+            .unwrap();
+        let stamp = draft.start_at.format("%Y%m%dT%H%M%SZ");
+        let ics = format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:n\r\nDTSTART:{stamp}\r\nSUMMARY:Jour fixe\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        let (base, _server) = serve(vec![
+            cal("2"),
+            multistatus(&[object_response(
+                &path(1),
+                "\"1\"",
+                Some(("c:calendar-data", &ics)),
+            )]),
+            book("2"),
+            multistatus(&[object_response(
+                &path(3),
+                "\"1\"",
+                Some(("card:address-data", &vcf("bob", "Bob"))),
+            )]),
+        ]);
+        // As if synced before: only then nothing else tidies up.
+        for (kind, dir) in [("calendar", "cal"), ("addressbook", "b")] {
+            store
+                .save_dav_collection(
+                    "a",
+                    kind,
+                    &DavCollection {
+                        url: format!("{base}/u%40x/{dir}/"),
+                        ctag: "1".into(),
+                        window_from: None,
+                    },
+                    &HashMap::new(),
+                )
+                .unwrap();
+        }
+        dav.sync_calendar(&store, &format!("{base}/u@x/cal/"))
+            .unwrap();
+        dav.sync_contacts(&store, &format!("{base}/u@x/b/"))
+            .unwrap();
+        assert_eq!(titles(&store), ["Jour fixe"]);
+        assert_eq!(names(&store), ["Bob"]);
+    }
+
+    #[test]
+    fn new_events_go_where_events_can_be_written() {
+        let collection = |href: &str, extra: &str| {
+            collection_response(href, "c:calendar", "1")
+                .replace("<cs:getctag>", &format!("{extra}<cs:getctag>"))
+        };
+        let comps = |name: &str| {
+            format!("<c:supported-calendar-component-set><c:comp name=\"{name}\"/></c:supported-calendar-component-set>")
+        };
+        let rights = |name: &str| {
+            format!("<d:current-user-privilege-set><d:privilege><d:read/></d:privilege><d:privilege><d:{name}/></d:privilege></d:current-user-privilege-set>")
+        };
+        let chosen = |list: &[String]| {
+            let xml = multistatus(list);
+            let found = collections_in(&xml, "https://x.de/", Collection::Calendar).unwrap();
+            assert_eq!(found.len(), list.len());
+            for_new_objects(found).unwrap().url
+        };
+        let tasks = collection("/tasks/", &comps("VTODO"));
+        let birthdays = collection("/birthdays/", &(comps("VEVENT") + &rights("read-acl")));
+        let mine = collection("/mine/", &(comps("VEVENT") + &rights("write-content")));
+        let silent = collection("/silent/", "<d:current-user-privilege-set/>");
+        assert_eq!(
+            chosen(&[tasks.clone(), birthdays.clone(), mine]),
+            "https://x.de/mine/"
+        );
+        assert_eq!(chosen(&[tasks.clone(), silent]), "https://x.de/silent/");
+        assert_eq!(chosen(&[tasks, birthdays]), "https://x.de/tasks/");
+        assert!(for_new_objects(Vec::new()).is_none());
     }
 
     #[test]

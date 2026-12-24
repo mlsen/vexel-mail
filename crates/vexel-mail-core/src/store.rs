@@ -1899,6 +1899,25 @@ impl MailStore {
         Ok(removed)
     }
 
+    /// The addresses (`remote_id` up to the '#') of the DAV objects an account has events
+    /// (`"calendar"`) or contacts (`"addressbook"`) of.
+    pub fn dav_hrefs(&self, account_id: &str, kind: &str) -> Result<HashSet<String>> {
+        let sql = if kind == "calendar" {
+            "SELECT remote_id FROM events WHERE account_id = ?1"
+        } else {
+            "SELECT remote_id FROM contacts WHERE account_id = ?1 AND source = 'carddav'"
+        };
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let rows = stmt.query_map(params![account_id], |r| r.get::<_, String>(0))?;
+        let mut hrefs = HashSet::new();
+        for remote_id in rows {
+            if let Some((href, _)) = remote_id?.split_once('#') {
+                hrefs.insert(href.to_string());
+            }
+        }
+        Ok(hrefs)
+    }
+
     /// Removes the cached CardDAV contacts of the address object `href` whose id is not in
     /// `keep`.
     pub fn delete_contacts_of_resource(

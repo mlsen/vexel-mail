@@ -2864,14 +2864,164 @@ pub struct IcsEvent {
 /// Parses every VEVENT of an iCalendar text (CalDAV objects, .ics files). Times with a TZID
 /// use the object's VTIMEZONE, `…Z` is UTC, floating times are taken as local time.
 pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
-    use chrono::Duration;
+    let unfolded = unfold_ics(ics);
+    let zones = parse_vtimezones(&unfolded);
+    parse_vevents(&unfolded, &zones)
+        .into_iter()
+        .map(|(event, _)| event)
+        .collect()
+}
 
-    let unfolded = ics
-        .replace("\r\n ", "")
+/// Like [`parse_ics_events`], with every series that is given as one entry (`RRULE`, `RDATE`)
+/// replaced by its occurrences within `[from, to)`: exceptions left out, moved ones as moved.
+/// An occurrence has its time as `recurrence_id`, in UTC. A rule that cannot be worked out
+/// leaves the first occurrence.
+pub(crate) fn expand_ics_events(
+    ics: &str,
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+) -> Vec<IcsEvent> {
+    use crate::recurrence::Rule;
+    use chrono::{DateTime, Utc};
+    use std::collections::HashSet;
+
+    let unfolded = unfold_ics(ics);
+    let zones = parse_vtimezones(&unfolded);
+    let mut events = parse_vevents(&unfolded, &zones);
+    let id_of = |at: DateTime<Utc>, all_day: bool| {
+        if all_day {
+            at.format("%Y%m%d").to_string()
+        } else {
+            crate::ical_edit::utc_stamp(at)
+        }
+    };
+    let instant = |(_, key, value): &IcsProp, value_part: Option<&str>| {
+        ics_to_utc(
+            &zones,
+            value_part.unwrap_or(value),
+            ics_param(key, "TZID").as_deref(),
+            is_date_value(key),
+        )
+    };
+
+    let mut out = Vec::new();
+    // The occurrences given as entries of their own, by series.
+    let mut moved: HashSet<(String, DateTime<Utc>)> = HashSet::new();
+    let series: HashSet<String> = events
+        .iter()
+        .filter(|(ev, props)| {
+            ev.recurrence_id.is_none() && props.iter().any(|(n, ..)| n == "RRULE" || n == "RDATE")
+        })
+        .map(|(ev, _)| ev.uid.clone())
+        .collect();
+    for (ev, props) in &mut events {
+        if let Some((at, all_day)) = props
+            .iter()
+            .find(|(n, ..)| n == "RECURRENCE-ID" && series.contains(&ev.uid))
+            .and_then(|p| instant(p, None))
+        {
+            ev.recurrence_id = Some(id_of(at, all_day));
+            moved.insert((ev.uid.clone(), at));
+        }
+    }
+    for (ev, props) in events {
+        if ev.recurrence_id.is_some() || !series.contains(&ev.uid) {
+            out.push(ev);
+            continue;
+        }
+        let values = |name: &'static str| {
+            props
+                .iter()
+                .filter(move |(n, ..)| n == name)
+                .flat_map(|p| p.2.split(',').map(move |v| (p, v)))
+        };
+        let mut starts: Vec<DateTime<Utc>> = vec![ev.start];
+        if let Some((_, _, rule)) = props.iter().find(|(n, ..)| n == "RRULE") {
+            let Some(rule) = Rule::parse(rule) else {
+                tracing::debug!(%rule, "recurrence rule not supported");
+                out.push(ev);
+                continue;
+            };
+            let Some((_, key, raw)) = props.iter().find(|(n, ..)| n == "DTSTART") else {
+                continue;
+            };
+            let tzid = ics_param(key, "TZID");
+            let in_utc = raw.trim().ends_with(['Z', 'z']);
+            let to_utc = |wall: chrono::NaiveDateTime| {
+                if ev.all_day || in_utc {
+                    Some(wall.and_utc())
+                } else {
+                    wall_to_utc(&zones, wall, tzid.as_deref())
+                }
+            };
+            // UNTIL is a date (that day included), a UTC time, or the event's own wall time.
+            let until = rule.until.as_deref().map(str::trim);
+            let until_wall = until.and_then(parse_ics_naive);
+            let past_until = |wall: chrono::NaiveDateTime| match (until, until_wall) {
+                (Some(raw), Some(limit)) if raw.len() > 8 => {
+                    if raw.ends_with(['Z', 'z']) && !ev.all_day {
+                        to_utc(wall).is_some_and(|at| at > limit.and_utc())
+                    } else {
+                        wall > limit
+                    }
+                }
+                (_, Some(limit)) => wall.date() > limit.date(),
+                _ => false,
+            };
+            let Some(first) = parse_ics_naive(raw) else {
+                continue;
+            };
+            // A day more: wall time may be ahead of UTC.
+            let last = to.naive_utc() + chrono::Duration::days(1);
+            starts.extend(
+                rule.occurrences(first, last, past_until)
+                    .into_iter()
+                    .skip(1)
+                    .filter_map(to_utc),
+            );
+        }
+        starts.extend(values("RDATE").filter_map(|(p, v)| {
+            // A PERIOD is "start/end".
+            instant(p, v.split('/').next()).map(|(at, _)| at)
+        }));
+        let excluded: HashSet<DateTime<Utc>> = values("EXDATE")
+            .filter_map(|(p, v)| instant(p, Some(v)).map(|(at, _)| at))
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let length = ev.end - ev.start;
+        for start in starts {
+            let end = start + length;
+            // An event without a length counts at its start.
+            let in_window = start < to && (end > from || start >= from);
+            if in_window && !excluded.contains(&start) && !moved.contains(&(ev.uid.clone(), start))
+            {
+                out.push(IcsEvent {
+                    recurrence_id: Some(id_of(start, ev.all_day)),
+                    start,
+                    end,
+                    ..ev.clone()
+                });
+            }
+        }
+    }
+    out
+}
+
+/// A property of a component: upper-case name, name with parameters as written, value.
+type IcsProp = (String, String, String);
+
+fn unfold_ics(ics: &str) -> String {
+    ics.replace("\r\n ", "")
         .replace("\r\n\t", "")
         .replace("\n ", "")
-        .replace("\n\t", "");
-    let zones = parse_vtimezones(&unfolded);
+        .replace("\n\t", "")
+}
+
+/// The events of an unfolded calendar, each with its own properties.
+fn parse_vevents(unfolded: &str, zones: &[IcsTimezone]) -> Vec<(IcsEvent, Vec<IcsProp>)> {
+    use chrono::Duration;
+
     let unescape = |v: &str| {
         v.replace("\\n", "\n")
             .replace("\\N", "\n")
@@ -2880,7 +3030,7 @@ pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
             .replace("\\\\", "\\")
     };
     let to_utc =
-        |raw: &str, tzid: Option<&str>, is_date: bool| ics_to_utc(&zones, raw, tzid, is_date);
+        |raw: &str, tzid: Option<&str>, is_date: bool| ics_to_utc(zones, raw, tzid, is_date);
     // "PT1H30M", "P1D", "P1W"
     let parse_duration = |v: &str| -> Option<Duration> {
         let v = v.trim().trim_start_matches(['+', 'P']);
@@ -2909,7 +3059,7 @@ pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
 
     let mut out = Vec::new();
     let mut depth_other = 0usize;
-    let mut cur: Option<Vec<(String, String, String)>> = None;
+    let mut cur: Option<Vec<IcsProp>> = None;
     for raw_line in unfolded.lines() {
         let line = raw_line.trim_end_matches('\r');
         let upper = line.to_ascii_uppercase();
@@ -2932,30 +3082,14 @@ pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
         if upper == "END:VEVENT" {
             let props = cur.take().unwrap_or_default();
             let get = |name: &str| props.iter().find(|(n, _, _)| n == name);
-            let tz_of = |params: &str| {
-                params.split(';').find_map(|p| {
-                    p.strip_prefix("TZID=")
-                        .map(|v| v.trim_matches('"').to_string())
-                })
+            let time_of = |(_, key, v): &IcsProp| {
+                to_utc(v, ics_param(key, "TZID").as_deref(), is_date_value(key))
             };
-            let is_date = |params: &str| params.to_ascii_uppercase().contains("VALUE=DATE");
-            let Some((start, all_day)) = get("DTSTART").and_then(|(_, params, v)| {
-                to_utc(
-                    v,
-                    tz_of(params).as_deref(),
-                    is_date(params) && !is_date_time(params),
-                )
-            }) else {
+            let Some((start, all_day)) = get("DTSTART").and_then(time_of) else {
                 continue;
             };
             let end = get("DTEND")
-                .and_then(|(_, params, v)| {
-                    to_utc(
-                        v,
-                        tz_of(params).as_deref(),
-                        is_date(params) && !is_date_time(params),
-                    )
-                })
+                .and_then(time_of)
                 .map(|(e, _)| e)
                 .or_else(|| {
                     get("DURATION")
@@ -2968,14 +3102,8 @@ pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
                     start + Duration::hours(1)
                 });
             let (organizer_name, organizer_email) = get("ORGANIZER")
-                .map(|(_, params, v)| {
-                    let cn = params
-                        .split(';')
-                        .find_map(|p| {
-                            p.strip_prefix("CN=")
-                                .map(|c| c.trim_matches('"').to_string())
-                        })
-                        .unwrap_or_default();
+                .map(|(_, key, v)| {
+                    let cn = ics_param(key, "CN").unwrap_or_default();
                     let mail = v
                         .trim()
                         .strip_prefix("mailto:")
@@ -2991,7 +3119,7 @@ pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
                 .map(|(_, _, v)| v.trim().to_string())
                 .or_else(|| find_meeting_url(&description))
                 .filter(|u| !u.is_empty());
-            out.push(IcsEvent {
+            let event = IcsEvent {
                 uid: text("UID"),
                 recurrence_id: get("RECURRENCE-ID").map(|(_, _, v)| v.trim().to_string()),
                 summary: text("SUMMARY"),
@@ -3004,19 +3132,20 @@ pub fn parse_ics_events(ics: &str) -> Vec<IcsEvent> {
                 all_day,
                 cancelled: text("STATUS").eq_ignore_ascii_case("CANCELLED"),
                 url,
-            });
+            };
+            out.push((event, props));
             continue;
         }
         if depth_other > 0 {
             continue;
         }
-        let Some((head, value)) = line.split_once(':') else {
+        let Some((key, value)) = split_ics_line(line) else {
             continue;
         };
-        let (name, params) = head.split_once(';').unwrap_or((head, ""));
+        let name = key.split(';').next().unwrap_or(key);
         props.push((
             name.to_ascii_uppercase(),
-            params.to_string(),
+            key.to_string(),
             value.to_string(),
         ));
     }
@@ -3031,7 +3160,7 @@ fn ics_to_utc(
     tzid: Option<&str>,
     is_date: bool,
 ) -> Option<(chrono::DateTime<chrono::Utc>, bool)> {
-    use chrono::{Duration, Local, NaiveDate, NaiveTime, TimeZone};
+    use chrono::{NaiveDate, NaiveTime};
     let raw = raw.trim();
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     let num = |a: usize, b: usize| digits.get(a..b)?.parse::<u32>().ok();
@@ -3044,14 +3173,24 @@ fn ics_to_utc(
     if raw.ends_with('Z') || raw.ends_with('z') {
         return Some((wall.and_utc(), false));
     }
+    wall_to_utc(zones, wall, tzid).map(|at| (at, false))
+}
+
+fn wall_to_utc(
+    zones: &[IcsTimezone],
+    wall: chrono::NaiveDateTime,
+    tzid: Option<&str>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{Duration, Local, TimeZone};
     let zone = tzid.and_then(|id| zones.iter().find(|z| z.tzid == id));
     if let Some(off) = zone.and_then(|z| z.offset_at(wall)) {
-        return Some(((wall - Duration::seconds(i64::from(off))).and_utc(), false));
+        return Some((wall - Duration::seconds(i64::from(off))).and_utc());
     }
-    Local
-        .from_local_datetime(&wall)
-        .earliest()
-        .map(|d| (d.with_timezone(&chrono::Utc), false))
+    let local = |wall| Local.from_local_datetime(&wall).earliest();
+    // The hour that is skipped when summer time begins: as if the clock had not changed.
+    local(wall)
+        .or_else(|| local(wall - Duration::hours(1)).map(|at| at + Duration::hours(1)))
+        .map(|at| at.with_timezone(&chrono::Utc))
 }
 
 /// UTC instant of a DATE / DATE-TIME property value of the (unfolded) calendar `ics`, e.g. a
@@ -3063,16 +3202,19 @@ pub(crate) fn ics_instant(
     value: &str,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
     let zones = parse_vtimezones(ics);
-    let tzid = params.split(';').find_map(|p| {
-        p.strip_prefix("TZID=")
-            .map(|v| v.trim_matches('"').to_string())
-    });
-    let is_date = params.to_ascii_uppercase().contains("VALUE=DATE") && !is_date_time(params);
-    ics_to_utc(&zones, value, tzid.as_deref(), is_date).map(|(t, _)| t)
+    let key = format!(";{params}");
+    ics_to_utc(
+        &zones,
+        value,
+        ics_param(&key, "TZID").as_deref(),
+        is_date_value(&key),
+    )
+    .map(|(t, _)| t)
 }
 
-fn is_date_time(params: &str) -> bool {
-    params.to_ascii_uppercase().contains("VALUE=DATE-TIME")
+/// Whether the property `key` (name with parameters) holds a date without a time.
+fn is_date_value(key: &str) -> bool {
+    ics_param(key, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
 }
 
 /// First http(s) link in a text that looks like an online meeting.
@@ -3108,6 +3250,79 @@ mod ics_event_tests {
         assert_eq!(evs[1].end.to_rfc3339(), "2026-12-27T00:00:00+00:00");
         assert_eq!(evs[2].end.to_rfc3339(), "2026-12-16T09:30:00+00:00");
         assert_eq!(evs[2].recurrence_id.as_deref(), Some("20261216T090000Z"));
+    }
+
+    /// A calendar with the zone `tzid` (Berlin rules) and `events`.
+    fn calendar(tzid: &str, events: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:{tzid}\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n{events}END:VCALENDAR\r\n")
+    }
+
+    #[test]
+    fn a_colon_or_semicolon_in_a_quoted_parameter_is_part_of_it() {
+        for tzid in ["(UTC+01:00) Amsterdam, Berlin", "Berlin; Europa: Mitte"] {
+            let ics = calendar(
+                tzid,
+                &format!("BEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Termin\r\nDTSTART;TZID=\"{tzid}\":20260715T100000\r\nORGANIZER;CN=\"Weber; Anna: IT\":mailto:anna@x.de\r\nEND:VEVENT\r\n"),
+            );
+            let events = parse_ics_events(&ics);
+            assert_eq!(events.len(), 1, "{tzid}");
+            assert_eq!(events[0].start.to_rfc3339(), "2026-07-15T08:00:00+00:00");
+            assert_eq!(events[0].organizer_name, "Weber; Anna: IT");
+            assert_eq!(events[0].organizer_email, "anna@x.de");
+        }
+    }
+
+    #[test]
+    fn a_series_is_expanded_with_its_exceptions() {
+        let utc = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let ics = calendar(
+            "Europe/Berlin",
+            "BEGIN:VEVENT\r\nUID:s\r\nSUMMARY:Team\r\nRECURRENCE-ID;TZID=Europe/Berlin:20261028T100000\r\nDTSTART;TZID=Europe/Berlin:20261029T140000\r\nDTEND;TZID=Europe/Berlin:20261029T150000\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:s\r\nSUMMARY:Team\r\nDTSTART;TZID=Europe/Berlin:20250903T100000\r\nDTEND;TZID=Europe/Berlin:20250903T110000\r\nRRULE:FREQ=WEEKLY;UNTIL=20261118T090000Z\r\nEXDATE;TZID=Europe/Berlin:20261104T100000,20260101T100000\r\nRDATE;TZID=Europe/Berlin:20261113T080000\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:Einmal\r\nDTSTART:20261020T090000Z\r\nEND:VEVENT\r\n",
+        );
+        let events = expand_ics_events(
+            &ics,
+            utc("2026-10-15T00:00:00Z"),
+            utc("2027-10-15T00:00:00Z"),
+        );
+        let mut seen: Vec<(String, String)> = events
+            .iter()
+            .map(|e| {
+                (
+                    e.start.format("%m-%d %H:%M").to_string(),
+                    e.recurrence_id.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        seen.sort();
+        let expected = [
+            ("10-20 09:00", ""),
+            // 10 o'clock in Berlin, before and after the clocks change.
+            ("10-21 08:00", "20261021T080000Z"),
+            ("10-29 13:00", "20261028T090000Z"),
+            ("11-11 09:00", "20261111T090000Z"),
+            ("11-13 07:00", "20261113T070000Z"),
+            ("11-18 09:00", "20261118T090000Z"),
+        ];
+        assert_eq!(seen, expected.map(|(a, b)| (a.to_string(), b.to_string())));
+        assert!(events.iter().all(|e| (e.end - e.start).num_minutes() == 60));
+
+        // All day, and a rule that is not worked out.
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:b\r\nSUMMARY:Geburtstag\r\nDTSTART;VALUE=DATE:19801224\r\nRRULE:FREQ=YEARLY\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:h\r\nSUMMARY:X\r\nDTSTART:20261224T090000Z\r\nRRULE:FREQ=HOURLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let events = expand_ics_events(
+            ics,
+            utc("2026-10-15T00:00:00Z"),
+            utc("2027-10-15T00:00:00Z"),
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].recurrence_id.as_deref(), Some("20261224"));
+        assert_eq!(events[0].start, utc("2026-12-24T00:00:00Z"));
+        assert_eq!(events[0].end, utc("2026-12-25T00:00:00Z"));
+        assert!(events[0].all_day);
+        assert_eq!(events[1].recurrence_id, None);
     }
 }
 
