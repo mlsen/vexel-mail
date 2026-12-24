@@ -33,7 +33,7 @@ use super::{
     parse_local_datetime, quick_reply_draft, reminder_text, remove_compose_autosave,
     run_native_file_picker, take_from_outbox, write_compose_autosave, write_private_preview,
     FailedDraft, MailApp, PendingSend, PickerResult, UndoBatch, COMPOSE_AUTOSAVE_INTERVAL,
-    OUTBOX_RETRY_INTERVAL, UNDO_WINDOW,
+    FULL_SYNC_INTERVAL, OUTBOX_RETRY_INTERVAL, UNDO_WINDOW,
 };
 
 impl MailApp {
@@ -1489,6 +1489,15 @@ impl MailApp {
             force: false,
             report: false,
         });
+    }
+
+    /// Syncs everything regularly while the window is open; the daemon rests meanwhile.
+    pub(crate) fn tick_full_sync(&mut self) {
+        if self.accounts.is_empty() || Instant::now() < self.next_full_sync {
+            return;
+        }
+        self.next_full_sync = Instant::now() + FULL_SYNC_INTERVAL;
+        self.worker.send(WorkerCmd::SyncAll);
     }
 
     /// Desktop notification when a calendar event's reminder is due. Each occurrence is

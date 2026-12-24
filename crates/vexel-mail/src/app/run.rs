@@ -24,7 +24,10 @@ use vexel_mail_core::{AppConfig, FolderSelection, ListFilter, MailStore, Mailbox
 use vexel_ui::{AppearanceWatcher, FractionalScaling, KeyRepeater, TextEngine, TextInput};
 use wayland_client::{globals::registry_queue_init, Connection};
 
-use super::{read_compose_autosave, MailApp, MIN_HEIGHT, MIN_WIDTH, OUTBOX_RETRY_INTERVAL};
+use super::{
+    read_compose_autosave, MailApp, FULL_SYNC_INTERVAL, MIN_HEIGHT, MIN_WIDTH,
+    OUTBOX_RETRY_INTERVAL,
+};
 use crate::cli::Cli;
 use crate::frame::WindowFrame;
 use crate::images::RemoteImageCache;
@@ -248,6 +251,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         outbox: Vec::new(),
         outbox_open: false,
         next_outbox_flush: Instant::now() + OUTBOX_RETRY_INTERVAL,
+        next_full_sync: Instant::now() + FULL_SYNC_INTERVAL,
         conversation: Vec::new(),
         conversation_for: None,
         store_revision: 0,
@@ -355,6 +359,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         app.poll_remote_images();
         app.check_reminders();
         app.tick_outbox();
+        app.tick_full_sync();
         while let Some(rk) = app.key_repeater.poll() {
             app.handle_key_input(rk.keysym, rk.utf8.as_deref());
         }

@@ -74,6 +74,9 @@ pub(super) const BTN_RIGHT: u32 = 0x111;
 /// How often due reminders are looked for when the wall-clock timer is unavailable.
 pub(crate) const REMINDER_CHECK_INTERVAL: Duration = Duration::from_secs(20);
 pub(crate) const OUTBOX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+/// How often everything is synced. The servers only announce new mail in the inbox; calendars,
+/// contacts and the other folders have to be asked for.
+pub(crate) const FULL_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How long a delete/archive/move can be undone before it is carried out on the server.
 pub(super) const UNDO_WINDOW: Duration = Duration::from_secs(7);
 pub(super) const COMPOSE_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -282,6 +285,7 @@ pub(crate) struct MailApp {
     outbox: Vec<OutboxItem>,
     outbox_open: bool,
     next_outbox_flush: Instant,
+    next_full_sync: Instant,
     /// Other mails of the open mail's thread, and the mail (and its cache revision) they
     /// were looked up for.
     conversation: Vec<Message>,
@@ -1307,6 +1311,7 @@ impl MailApp {
             self.pending_send.as_ref().map(|p| p.deadline),
             // Mails waiting in the outbox are retried every minute.
             (!self.outbox.is_empty()).then_some(self.next_outbox_flush),
+            (!self.accounts.is_empty()).then_some(self.next_full_sync),
             // A frame callback that never comes (hidden window) must not hold a redraw back
             // for good: `can_draw_now` gives up on it after a quarter of a second.
             self.frame_pending_since

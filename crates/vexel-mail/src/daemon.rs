@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 use vexel_mail_core::i18n::{t, tf, tn};
 use vexel_mail_core::{AppConfig, MailStore};
 
-use crate::app::OUTBOX_RETRY_INTERVAL;
+use crate::app::{FULL_SYNC_INTERVAL, OUTBOX_RETRY_INTERVAL};
 use crate::instance;
 use crate::worker::{SyncWorker, WorkerCmd};
 
@@ -90,7 +90,7 @@ pub(crate) fn run_background_daemon() -> i32 {
 
     let now = Instant::now();
     let mut next_outbox = now + OUTBOX_RETRY_INTERVAL;
-    let mut next_periodic_sync = now + Duration::from_secs(300);
+    let mut next_periodic_sync = now + FULL_SYNC_INTERVAL;
     let mut next_reminders = now;
     let mut next_config_check = now + Duration::from_secs(10);
 
@@ -135,7 +135,7 @@ pub(crate) fn run_background_daemon() -> i32 {
             } else {
                 info!("window closed; daemon syncs again");
                 worker = spawn_daemon_worker(&cfg);
-                next_periodic_sync = Instant::now() + Duration::from_secs(300);
+                next_periodic_sync = Instant::now() + FULL_SYNC_INTERVAL;
             }
         }
         if let Some(w) = worker.as_ref() {
@@ -202,7 +202,7 @@ pub(crate) fn run_background_daemon() -> i32 {
                 });
             }
             if !window_open && Instant::now() >= next_periodic_sync {
-                next_periodic_sync = Instant::now() + Duration::from_secs(300);
+                next_periodic_sync = Instant::now() + FULL_SYNC_INTERVAL;
                 w.send(WorkerCmd::SyncAll);
             }
         }
