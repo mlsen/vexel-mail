@@ -215,6 +215,8 @@ pub(crate) struct MailApp {
     thread_members: HashMap<String, Vec<String>>,
     /// Mails to reopen in compose as soon as it is free.
     failed_drafts: std::collections::VecDeque<FailedDraft>,
+    /// The mailto link the program was started with, while a restored mail is in the way.
+    waiting_mailto: Option<vexel_mail_core::MailtoIntent>,
     /// Last crash-protection snapshot of the open compose window (time, content hash).
     compose_autosave: Option<(Instant, u64)>,
     /// Horizontal caret position kept across consecutive Up/Down presses in the compose body.

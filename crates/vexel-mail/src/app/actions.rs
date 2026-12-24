@@ -379,6 +379,22 @@ impl MailApp {
         self.dirty = true;
     }
 
+    /// Opens the mailto link that had to wait for a restored mail, once that one is closed and,
+    /// if it was sent, can no longer be undone (compose would cover the button).
+    pub(crate) fn open_waiting_mailto(&mut self) {
+        if self.waiting_mailto.is_none()
+            || self.any_modal_open()
+            || self.pending_send.is_some()
+            || !self.failed_drafts.is_empty()
+        {
+            return;
+        }
+        if let Some(intent) = self.waiting_mailto.take() {
+            self.show_mail_mode();
+            self.open_mailto_intent(&intent);
+        }
+    }
+
     /// Later starts of the program end up here (see [`crate::instance`]): the window comes to
     /// the front if the start brought an activation token, and a `mailto:` link opens compose.
     pub(crate) fn poll_instance_requests(&mut self) {

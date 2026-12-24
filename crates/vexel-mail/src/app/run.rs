@@ -203,6 +203,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         thread_counts: HashMap::new(),
         thread_members: HashMap::new(),
         failed_drafts: Default::default(),
+        waiting_mailto: None,
         compose_autosave: None,
         compose_goal_x: None,
         armed_delete: None,
@@ -298,7 +299,12 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
             .cloned();
         app.compose.restore_draft(&draft, account.as_ref());
         app.focus = FocusTarget::ComposeBody;
-        app.set_status(t("mail.app.status.autosave_restored"));
+        app.set_status(if mailto_intent.is_some() {
+            t("mail.app.status.autosave_restored_mailto")
+        } else {
+            t("mail.app.status.autosave_restored")
+        });
+        app.waiting_mailto = mailto_intent;
     } else if let Some(intent) = mailto_intent {
         app.open_mailto_intent(&intent);
     } else if app.accounts.is_empty() && config_readable {
@@ -336,6 +342,7 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
         app.restore_failed_draft();
         app.tick_undo();
         app.tick_pending_send();
+        app.open_waiting_mailto();
         app.autosave_compose();
         app.poll_attachment_picker();
         app.poll_sig_picker();
