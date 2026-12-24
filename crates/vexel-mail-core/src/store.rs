@@ -999,6 +999,23 @@ impl MailStore {
         Ok(())
     }
 
+    /// Whether a folder holds mails that no server has (drafts, sent mails kept only here).
+    pub(crate) fn has_local_mails(&self, folder_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id = ?1 AND remote_uid LIKE 'LOCAL-%')",
+            params![folder_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn move_local_mails(&self, from: &str, to: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET folder_id = ?2 WHERE folder_id = ?1 AND remote_uid LIKE 'LOCAL-%'",
+            params![from, to],
+        )?;
+        Ok(())
+    }
+
     /// Removes a folder and every cached mail in it (search index included).
     pub fn delete_folder(&self, folder_id: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;

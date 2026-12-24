@@ -21,7 +21,8 @@ pub fn sync_limit_for_role(role: FolderRole, max_per_folder: usize) -> usize {
 
 /// Removes the cached server folders of `account_id` that are not among `listed` (the
 /// server's complete folder list): they were deleted or renamed in another client. Their
-/// cached mails go with them. Returns how many were removed.
+/// cached mails go with them, except drafts and sent mails that exist only here. Returns how
+/// many were removed.
 ///
 /// Server folders have ids of the form `<account>:…`; the local stand-ins for Sent and Drafts
 /// (`<account>-sent`, created when a mail could only be kept locally) are not touched.
@@ -41,11 +42,37 @@ pub(crate) fn prune_vanished_folders(
             && folder.id.starts_with(&prefix)
             && !listed.iter().any(|f| f.id == folder.id)
         {
+            if store.has_local_mails(&folder.id)? {
+                let target = home_for_local_mails(&folder, listed);
+                store.upsert_folder(&target)?;
+                store.move_local_mails(&folder.id, &target.id)?;
+            }
             store.delete_folder(&folder.id)?;
             removed += 1;
         }
     }
     Ok(removed)
+}
+
+/// Where the mails of `gone` that no server has go: the folder that now has its role, else
+/// the local stand-in.
+fn home_for_local_mails(gone: &Folder, listed: &[Folder]) -> Folder {
+    let (role, suffix, name) = match gone.role {
+        FolderRole::Sent => (FolderRole::Sent, "sent", "Sent"),
+        _ => (FolderRole::Drafts, "drafts", "Drafts"),
+    };
+    listed
+        .iter()
+        .find(|f| f.role == role)
+        .cloned()
+        .unwrap_or_else(|| Folder {
+            id: format!("{}-{suffix}", gone.account_id),
+            account_id: gone.account_id.clone(),
+            name: name.into(),
+            remote_name: name.into(),
+            role,
+            unread_count: 0,
+        })
 }
 
 #[cfg(test)]
@@ -100,5 +127,49 @@ mod tests {
         // The fixture's folders have no `<account>:` id, like the local Sent/Drafts stand-ins.
         assert!(left.contains(&"fx-imap-sent".to_string()));
         assert!(store.get_message("msg-2").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_draft_that_exists_only_here_outlives_its_folder() {
+        for successor in [true, false] {
+            let store = MailStore::open_in_memory().unwrap();
+            crate::fixtures::seed_mailbox(&store).unwrap();
+            let folder = |id: &str, role| Folder {
+                id: id.into(),
+                account_id: "fx-imap".into(),
+                name: id.into(),
+                remote_name: id.into(),
+                role,
+                unread_count: 0,
+            };
+            let gone = folder("fx-imap:drafts", FolderRole::Drafts);
+            store.upsert_folder(&gone).unwrap();
+            let draft = crate::model::OutgoingDraft {
+                account_id: "fx-imap".into(),
+                subject: "Wichtig".into(),
+                body_text: "Text".into(),
+                ..Default::default()
+            };
+            let saved = store.record_local_draft(&draft).unwrap();
+            // Whichever Drafts folder it went to: it lies in the one that goes.
+            store.move_local_mails(&saved.folder_id, &gone.id).unwrap();
+            let mut listed = vec![folder("fx-imap:inbox", FolderRole::Inbox)];
+            if successor {
+                listed.push(folder("fx-imap:entwuerfe", FolderRole::Drafts));
+                store.upsert_folder(&listed[1]).unwrap();
+            }
+            assert!(prune_vanished_folders(&store, "fx-imap", &listed).unwrap() >= 1);
+            let left = store.get_message(&saved.id).unwrap().unwrap();
+            assert_eq!(
+                left.folder_id,
+                if successor {
+                    "fx-imap:entwuerfe"
+                } else {
+                    "fx-imap-drafts"
+                }
+            );
+            assert_eq!(left.body_text, "Text");
+            assert!(store.saved_draft(&saved.id).unwrap().is_some());
+        }
     }
 }
