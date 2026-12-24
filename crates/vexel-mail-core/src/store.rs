@@ -1690,6 +1690,19 @@ impl MailStore {
         Ok(out)
     }
 
+    /// Whether any of these mails is unread, and whether any is flagged.
+    pub fn any_flags(&self, message_ids: &[&str]) -> Result<(bool, bool)> {
+        let placeholders = vec!["?"; message_ids.len()].join(",");
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT COALESCE(MAX(unread), 0), COALESCE(MAX(flagged), 0)
+                 FROM messages WHERE id IN ({placeholders})"
+            ),
+            rusqlite::params_from_iter(message_ids),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
     /// Marks a mail read or unread, and notes that for its server (see [`FlagChange`]).
     pub fn set_unread(&self, message_id: &str, unread: bool) -> Result<()> {
         let changed = self.conn.execute(

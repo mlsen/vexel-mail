@@ -499,42 +499,36 @@ impl MailApp {
         if let Some(idx) = self.selected_list_position() {
             self.selected_idx = idx;
         }
+        self.selected_message = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| self.load_full(id));
         self.mark_selected_read();
-        let id = self.selected_id.clone().unwrap_or_default();
-        self.selected_message = self.load_full(&id);
         self.dirty = true;
     }
 
-    /// Marks the selected mail read locally (in memory + store) and on the server.
+    /// Marks the open mail read here and on the server. It need not be in the list: the
+    /// conversation in the reader also opens mails a row hides and mails of other folders.
     pub(super) fn mark_selected_read(&mut self) {
-        let Some(id) = self.selected_id.clone() else {
+        if let Some(msg) = self.selected_message.clone() {
+            self.set_unread_for(&msg, false);
+        }
+    }
+
+    /// Shows a list row the way the mails behind it are stored now: with grouped threads it is
+    /// unread or flagged as long as one of its conversation is.
+    fn refresh_row_of(&mut self, message_id: &str) {
+        let members = &self.thread_members;
+        let Some((row, _)) = self.messages.iter_mut().find(|(m, _)| {
+            m.id == message_id
+                || members
+                    .get(&m.id)
+                    .is_some_and(|hidden| hidden.iter().any(|id| id == message_id))
+        }) else {
             return;
         };
-        // Instant in-memory read state update (no full-list SQLite reload!)
-        let mut read_in = None;
-        if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == id) {
-            if hdr.unread {
-                hdr.unread = false;
-                if hdr.folder_role == FolderRole::Inbox {
-                    self.counts.unread_inbox = self.counts.unread_inbox.saturating_sub(1);
-                    if let Some(n) = self.account_unread.get_mut(&hdr.account_id) {
-                        *n = n.saturating_sub(1);
-                    }
-                }
-                let _ = self.store.set_unread(&id, false);
-                if matches!(
-                    hdr.account_protocol,
-                    ProtocolKind::Imap | ProtocolKind::Exchange365
-                ) {
-                    read_in = Some(hdr.account_id.clone());
-                }
-            }
-        }
-        if let Some(account_id) = read_in {
-            self.worker.send(WorkerCmd::SendFlags { account_id });
-        }
-        if let Some(msg) = self.selected_message.as_mut().filter(|m| m.id == id) {
-            msg.unread = false;
+        if let Err(err) = super::threads::refresh_row(&self.store, row, members) {
+            warn!(error = %err, "could not read the state of a list row");
         }
     }
 
@@ -2402,9 +2396,7 @@ impl MailApp {
         if msg.unread == unread || self.store.set_unread(&msg.id, unread).is_err() {
             return;
         }
-        if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == msg.id) {
-            hdr.unread = unread;
-        }
+        self.refresh_row_of(&msg.id);
         if let Some(sel) = self.selected_message.as_mut().filter(|m| m.id == msg.id) {
             sel.unread = unread;
         }
@@ -2435,9 +2427,7 @@ impl MailApp {
         if msg.flagged == flagged || self.store.set_flagged(&msg.id, flagged).is_err() {
             return;
         }
-        if let Some((hdr, _)) = self.messages.iter_mut().find(|(m, _)| m.id == msg.id) {
-            hdr.flagged = flagged;
-        }
+        self.refresh_row_of(&msg.id);
         if let Some(sel) = self.selected_message.as_mut().filter(|m| m.id == msg.id) {
             sel.flagged = flagged;
         }

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use vexel_mail_core::Message;
+use vexel_mail_core::{MailStore, Message};
 
 /// The grouped list: one row per conversation (its newest mail, with the unread/flag state of
 /// the whole conversation for display), and for each row the ids of the mails it hides.
@@ -42,6 +42,21 @@ pub(crate) fn group(messages: Vec<(Message, usize)>, threads: &HashMap<String, S
     Grouped { rows, members }
 }
 
+/// Sets a row's unread/flag state to that of its conversation as it is stored now.
+pub(crate) fn refresh_row(
+    store: &MailStore,
+    row: &mut Message,
+    members: &HashMap<String, Vec<String>>,
+) -> vexel_mail_core::Result<()> {
+    let hidden = members.get(&row.id).into_iter().flatten();
+    let ids: Vec<&str> = std::iter::once(&row.id)
+        .chain(hidden)
+        .map(String::as_str)
+        .collect();
+    (row.unread, row.flagged) = store.any_flags(&ids)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,6 +85,27 @@ mod tests {
             },
             0,
         )
+    }
+
+    #[test]
+    fn a_row_stays_unread_until_the_last_mail_behind_it_is_read() {
+        let store = MailStore::open_in_memory().unwrap();
+        vexel_mail_core::fixtures::seed_mailbox(&store).unwrap();
+        let mut row = store.get_message("msg-1").unwrap().unwrap();
+        store.set_unread("msg-1", true).unwrap();
+        store.set_unread("msg-2", true).unwrap();
+        store.set_flagged("msg-1", false).unwrap();
+        store.set_flagged("msg-2", true).unwrap();
+        let members = HashMap::from([("msg-1".to_string(), vec!["msg-2".to_string()])]);
+
+        store.set_unread("msg-1", false).unwrap();
+        refresh_row(&store, &mut row, &members).unwrap();
+        assert!(row.unread && row.flagged, "msg-2 is still both");
+        store.set_unread("msg-2", false).unwrap();
+        refresh_row(&store, &mut row, &members).unwrap();
+        assert!(!row.unread);
+        refresh_row(&store, &mut row, &HashMap::new()).unwrap();
+        assert!(!row.flagged, "without grouping a row is one mail");
     }
 
     #[test]
