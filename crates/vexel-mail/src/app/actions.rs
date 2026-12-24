@@ -225,15 +225,33 @@ impl MailApp {
         self.dirty = true;
     }
 
-    /// Esc / ✕: a stray Esc must not throw away a half-written mail, so a compose window with
-    /// content needs a second Esc (the explicit "Verwerfen" button closes immediately).
+    /// Esc / ✕: a stray Esc must not throw away a half-written mail, so a changed one is kept
+    /// as a draft. It is in the local drafts folder before the compose window closes; the
+    /// worker then takes it to the server. The window stays open if it cannot be stored.
     pub(super) fn request_close_compose(&mut self) {
         let draft = self.compose_to_draft();
-        if draft.has_content() && !draft.account_id.is_empty() && !self.compose.is_unchanged() {
-            self.worker.send(WorkerCmd::SaveDraft(draft));
-            self.set_status(t("mail.app.compose.draft_saving"));
+        let keep =
+            draft.has_content() && !draft.account_id.is_empty() && !self.compose.is_unchanged();
+        if keep {
+            match self.store.record_local_draft(&draft) {
+                Ok(saved) => self.worker.send(WorkerCmd::SaveDraft {
+                    draft,
+                    local_id: saved.id,
+                }),
+                Err(err) => {
+                    self.set_status(tf(
+                        "mail.worker.draft.save_failed",
+                        &[("err", &err.to_string())],
+                    ));
+                    return;
+                }
+            }
         }
         self.close_compose();
+        if keep {
+            self.reload_from_store();
+            self.set_status(t("mail.app.compose.draft_saving"));
+        }
     }
 
     /// The compose window's current content as a draft (also used to send it).
@@ -671,39 +689,41 @@ impl MailApp {
 
     pub(super) fn enqueue_or_send_draft(&mut self, draft: OutgoingDraft, label: String) {
         self.commit_pending_send();
-        if self.undo_send_secs > 0 {
-            let window = std::time::Duration::from_secs(self.undo_send_secs);
-            let outbox_id = format!("undo-{}", uuid::Uuid::new_v4());
-            let due = Utc::now() + chrono::Duration::from_std(window).unwrap_or_default();
-            // Parked in the outbox for the window: survives a crash, and the GUI's claim
-            // keeps a running daemon from sending it while it can still be undone.
-            let parked = self.store.outbox_schedule(&outbox_id, &draft, due).is_ok()
-                && self
-                    .store
-                    .outbox_claim(&outbox_id, OUTBOX_CLAIM_LEASE)
-                    .unwrap_or(false);
-            if parked {
-                let now = Instant::now();
-                self.pending_send = Some(PendingSend {
-                    outbox_id,
-                    draft,
-                    label,
-                    deadline: now + window,
-                    started: now,
-                });
-                self.dirty = true;
-                return;
+        let window = std::time::Duration::from_secs(self.undo_send_secs);
+        let outbox_id = format!("undo-{}", uuid::Uuid::new_v4());
+        let due = Utc::now() + chrono::Duration::from_std(window).unwrap_or_default();
+        // Parked in the outbox until it is sent, without an undo window too: survives a crash,
+        // and the GUI's claim keeps a running daemon from sending it while it can still be
+        // undone.
+        let parked = self.store.outbox_schedule(&outbox_id, &draft, due).is_ok()
+            && self
+                .store
+                .outbox_claim(&outbox_id, OUTBOX_CLAIM_LEASE)
+                .unwrap_or(false);
+        if parked {
+            let now = Instant::now();
+            self.pending_send = Some(PendingSend {
+                outbox_id,
+                draft,
+                label,
+                deadline: now + window,
+                started: now,
+            });
+            self.dirty = true;
+            if window.is_zero() {
+                self.commit_pending_send();
             }
-            let _ = self.store.outbox_remove(&outbox_id);
+            return;
         }
+        let _ = self.store.outbox_remove(&outbox_id);
         self.syncing = true;
         self.set_status(t("mail.app.compose.sending"));
         self.worker.send(WorkerCmd::SendDraft(draft));
     }
 
-    pub(crate) fn commit_pending_send(&mut self) -> bool {
+    pub(crate) fn commit_pending_send(&mut self) {
         let Some(ps) = self.pending_send.take() else {
-            return false;
+            return;
         };
         // The worker sends it right away (and reopens compose if the server rejects it). It
         // stays in the outbox until it is sent: when the window is closed or the app dies in
@@ -715,7 +735,6 @@ impl MailApp {
             id: ps.outbox_id,
             draft: ps.draft,
         });
-        true
     }
 
     /// Whether Undo / Ctrl+Z means the pending send rather than the last move: whichever
@@ -2150,9 +2169,9 @@ impl MailApp {
     }
 
     /// Carries out the staged moves: local cache now, server via the worker.
-    pub(crate) fn commit_undo(&mut self) -> bool {
+    pub(crate) fn commit_undo(&mut self) {
         let Some(batch) = self.undo.take() else {
-            return false;
+            return;
         };
         let mut remote_moves = Vec::new();
         for (id, to_folder_id) in batch.moves {
@@ -2182,12 +2201,10 @@ impl MailApp {
                 });
             }
         }
-        let any_remote = !remote_moves.is_empty();
-        if any_remote {
+        if !remote_moves.is_empty() {
             self.worker.send(WorkerCmd::MoveMessages(remote_moves));
         }
         self.reload_from_store();
-        any_remote
     }
 
     pub(super) fn undo_last(&mut self) {

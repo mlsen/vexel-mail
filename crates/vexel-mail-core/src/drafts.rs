@@ -156,6 +156,24 @@ impl MailStore {
         Ok(())
     }
 
+    /// The cached draft that `key` (as given to [`Self::note_server_draft`]) stands for, once
+    /// it has been fetched from the server.
+    pub fn draft_by_key(&self, account_id: &str, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT m.id FROM messages m
+                 LEFT JOIN message_thread_headers h ON h.message_id = m.id
+                 JOIN folders f ON f.id = m.folder_id
+                 WHERE m.account_id = ?1 AND f.role = ?2
+                   AND (m.remote_uid = ?3 OR h.rfc_message_id = ?3)
+                 LIMIT 1",
+                params![account_id, FolderRole::Drafts.as_db_str(), key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Stores the fields of a cached draft (`message_id`) beside it.
     pub(crate) fn set_draft_fields(&self, message_id: &str, draft: &OutgoingDraft) -> Result<()> {
         let json = serde_json::to_string(&self.storable(draft)?)?;
@@ -339,6 +357,12 @@ mod tests {
         assert!(back.sign);
         assert_eq!(back.html_signature.as_deref(), Some("/home/x/sig.html"));
         assert_eq!(back.draft_id.as_deref(), Some(msg.id.as_str()));
+
+        let found = store.draft_by_key(&orig.account_id, "draft@x.de").unwrap();
+        assert_eq!(found.as_deref(), Some(msg.id.as_str()));
+        // The mail being answered is no draft.
+        let other = store.draft_by_key(&orig.account_id, "orig@x.de").unwrap();
+        assert_eq!(other, None);
 
         // The note goes with the draft.
         store.delete_message(&msg.id).unwrap();

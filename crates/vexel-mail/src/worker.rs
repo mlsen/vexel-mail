@@ -48,8 +48,12 @@ pub enum WorkerCmd {
         id: String,
         draft: OutgoingDraft,
     },
-    /// Store an unfinished mail in the account's Drafts folder (server, else local cache).
-    SaveDraft(OutgoingDraft),
+    /// Put an unfinished mail into the account's Drafts folder on the server. The window has
+    /// already stored it in the local one (`local_id`); that copy goes once the server has it.
+    SaveDraft {
+        draft: OutgoingDraft,
+        local_id: String,
+    },
     /// Send what is due in the outbox. `force` ("Jetzt senden", back online) also retries
     /// offline failures early; scheduled mails still wait for their time.
     FlushOutbox {
@@ -221,7 +225,8 @@ pub struct PendingMove {
 pub struct SyncWorker {
     cmd_tx: Sender<WorkerCmd>,
     evt_rx: Receiver<WorkerEvent>,
-    stop_all: Arc<AtomicBool>,
+    /// The program is ending: carry out what is queued, but fetch nothing new.
+    finishing: Arc<AtomicBool>,
     oauth_cancel: Arc<AtomicBool>,
     /// Mails fetched per folder; the settings change it while running.
     sync_limit: Arc<AtomicUsize>,
@@ -240,13 +245,13 @@ impl SyncWorker {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
-        let stop_all = Arc::new(AtomicBool::new(false));
+        let finishing = Arc::new(AtomicBool::new(false));
         let oauth_cancel = Arc::new(AtomicBool::new(false));
 
         let idle_tx = cmd_tx.clone();
         let sync_limit = Arc::new(AtomicUsize::new(sync_limit));
         let sync_limit_clone = Arc::clone(&sync_limit);
-        let stop_clone = Arc::clone(&stop_all);
+        let finishing_clone = Arc::clone(&finishing);
         let oauth_cancel_clone = Arc::clone(&oauth_cancel);
         let waker_clone = waker.clone();
         // Read here: the caller may go on to change it while the thread starts.
@@ -274,11 +279,12 @@ impl SyncWorker {
                             &idle_tx,
                             &evt_tx,
                             &oauth_cancel_clone,
+                            &finishing_clone,
                             &mut watchers,
                             waker_clone.as_ref(),
                         )
                     }));
-                    if res.is_ok() || stop_clone.load(Ordering::Relaxed) {
+                    if res.is_ok() {
                         break;
                     }
                     warn!("sync worker panicked, restarting");
@@ -297,7 +303,7 @@ impl SyncWorker {
         Self {
             cmd_tx,
             evt_rx,
-            stop_all,
+            finishing,
             oauth_cancel,
             sync_limit,
             done_rx,
@@ -330,19 +336,15 @@ impl SyncWorker {
         out
     }
 
-    pub fn shutdown(&self) {
-        self.stop_all.store(true, Ordering::Relaxed);
-        self.oauth_cancel.store(true, Ordering::Relaxed);
-        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
-    }
-
-    /// Like [`shutdown`](Self::shutdown), but lets the commands queued so far (e.g. moves
-    /// committed on exit) finish first, for at most `timeout`.
+    /// Ends the worker once everything queued so far is carried out (mails to send, drafts,
+    /// moves, changed events, contacts and settings), waiting at most `timeout` for that.
+    /// Syncs still queued are left out: the next start does them again.
     pub fn shutdown_after_queued(&self, timeout: Duration) {
         self.oauth_cancel.store(true, Ordering::Relaxed);
+        self.finishing.store(true, Ordering::Relaxed);
+        // Wakes the worker if it is waiting for something to do.
         let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
         let _ = self.done_rx.recv_timeout(timeout);
-        self.stop_all.store(true, Ordering::Relaxed);
     }
 }
 
@@ -493,6 +495,20 @@ fn coalesce_pending(cmd: &WorkerCmd, pending: &mut VecDeque<WorkerCmd>) {
     }
 }
 
+/// Commands that only fetch something to show: pointless when the program is ending.
+fn only_fetches(cmd: &WorkerCmd) -> bool {
+    matches!(
+        cmd,
+        WorkerCmd::SyncAll
+            | WorkerCmd::SyncAccount(_)
+            | WorkerCmd::SyncFolder { .. }
+            | WorkerCmd::LoadOlder { .. }
+            | WorkerCmd::SearchServer { .. }
+            | WorkerCmd::SyncCalendarAndContacts
+            | WorkerCmd::LoadAutoReply { .. }
+    )
+}
+
 /// Looks up an account, re-reading the config if it is unknown (e.g. added via the CLI while
 /// the app runs); newly found accounts also get their push watcher.
 fn find_account(
@@ -523,6 +539,7 @@ fn run_worker_loop(
     self_cmd_tx: &Sender<WorkerCmd>,
     evt_tx: &Sender<WorkerEvent>,
     oauth_cancel: &Arc<AtomicBool>,
+    finishing: &AtomicBool,
     watchers: &mut Watchers,
     waker: Option<&Waker>,
 ) {
@@ -540,12 +557,20 @@ fn run_worker_loop(
     let secrets = CredentialStore::new();
     let attachments_dir = attachments_dir.to_path_buf();
     let mut pending: VecDeque<WorkerCmd> = VecDeque::new();
+    let mut uploaded = UploadedDrafts::new(&attachments_dir);
 
     loop {
         if pending.is_empty() {
-            match cmd_rx.recv() {
-                Ok(cmd) => pending.push_back(cmd),
-                Err(_) => break,
+            // Commands can queue others (a rule moves a mail), so the end is an empty queue,
+            // not the `Shutdown` in it.
+            let next = if finishing.load(Ordering::Relaxed) {
+                cmd_rx.try_recv().ok()
+            } else {
+                cmd_rx.recv().ok()
+            };
+            match next {
+                Some(cmd) => pending.push_back(cmd),
+                None => break,
             }
         }
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -554,12 +579,16 @@ fn run_worker_loop(
         let Some(cmd) = pending.pop_front() else {
             continue;
         };
+        if finishing.load(Ordering::Relaxed) && only_fetches(&cmd) {
+            continue;
+        }
         coalesce_pending(&cmd, &mut pending);
         // Changed in the settings while running.
         let sync_limit = sync_limit_cell.load(Ordering::Relaxed).max(10);
 
         match cmd {
-            WorkerCmd::Shutdown => break,
+            // `finishing` is set: the loop ends when the queue is empty.
+            WorkerCmd::Shutdown => {}
             WorkerCmd::CancelOAuthLogin => {
                 oauth_cancel.store(true, Ordering::Relaxed);
             }
@@ -792,7 +821,16 @@ fn run_worker_loop(
                 });
             }
 
-            WorkerCmd::SaveDraft(draft) => {
+            WorkerCmd::SaveDraft { draft, local_id } => {
+                // Deleted or already continued since: the newer version counts.
+                let superseded = pending.iter().any(|c| continues_draft(c, &local_id));
+                if superseded || matches!(store.saved_draft(&local_id), Ok(None)) {
+                    if let Some(prev) = draft.draft_id.as_deref().filter(|_| superseded) {
+                        uploaded.delete(&store, &accounts, &secrets, prev);
+                    }
+                    emit(WorkerEvent::StoreChanged);
+                    continue;
+                }
                 let acc = find_account(&mut accounts, &draft.account_id, watchers, self_cmd_tx);
                 let drafts_folder = store
                     .folder_by_role(&draft.account_id, FolderRole::Drafts)
@@ -823,55 +861,35 @@ fn run_worker_loop(
                     },
                     _ => None,
                 };
-                let saved = match remote {
+                let msg = match remote {
                     Some(Ok(key)) => {
                         if let Err(err) = store.note_server_draft(&draft.account_id, &key, &draft) {
                             warn!(error = %err, "could not note the saved draft");
                         }
-                        if let (Some(acc), Some(folder)) = (&acc, drafts_folder) {
+                        let _ = store.delete_message(&local_id);
+                        if let Some(folder) = drafts_folder {
                             let _ = self_cmd_tx.send(WorkerCmd::SyncFolder {
-                                account_id: acc.id.clone(),
+                                account_id: draft.account_id.clone(),
                                 folder_id: folder.id,
                             });
                         }
-                        Ok(t("mail.worker.draft.saved"))
+                        uploaded.add(local_id, draft.account_id.clone(), key);
+                        t("mail.worker.draft.saved")
                     }
-                    // Server unreachable or no server: never lose the text, keep it locally.
-                    Some(Err(err)) => store
-                        .record_local_draft(&draft)
-                        .map(|_| {
-                            tf(
-                                "mail.worker.draft.saved_local_only",
-                                &[("err", &err.to_string())],
-                            )
-                        })
-                        .map_err(|e| {
-                            tf("mail.worker.draft.save_failed", &[("err", &e.to_string())])
-                        }),
-                    None => store
-                        .record_local_draft(&draft)
-                        .map(|_| {
-                            if draft.encrypt {
-                                t("mail.worker.draft.saved_local_encrypted")
-                            } else {
-                                t("mail.worker.draft.saved_local")
-                            }
-                        })
-                        .map_err(|e| {
-                            tf("mail.worker.draft.save_failed", &[("err", &e.to_string())])
-                        }),
+                    // Server unreachable or no server: the local copy stays.
+                    Some(Err(err)) => tf(
+                        "mail.worker.draft.saved_local_only",
+                        &[("err", &err.to_string())],
+                    ),
+                    None if draft.encrypt => t("mail.worker.draft.saved_local_encrypted"),
+                    None => t("mail.worker.draft.saved_local"),
                 };
-                match saved {
-                    Ok(msg) => {
-                        // The new copy replaces the version the compose window was opened from.
-                        if let Some(prev) = draft.draft_id.as_deref() {
-                            delete_message_everywhere(&store, &accounts, &secrets, prev);
-                        }
-                        emit(WorkerEvent::StoreChanged);
-                        emit(WorkerEvent::Info(msg));
-                    }
-                    Err(msg) => emit(WorkerEvent::Error(msg)),
+                // The new copy replaces the version the compose window was opened from.
+                if let Some(prev) = draft.draft_id.as_deref() {
+                    uploaded.delete(&store, &accounts, &secrets, prev);
                 }
+                emit(WorkerEvent::StoreChanged);
+                emit(WorkerEvent::Info(msg));
             }
 
             WorkerCmd::SendDraft(draft) => {
@@ -881,6 +899,7 @@ fn run_worker_loop(
                     &secrets,
                     watchers,
                     self_cmd_tx,
+                    &mut uploaded,
                     &emit,
                     &draft,
                 ) {
@@ -920,6 +939,7 @@ fn run_worker_loop(
                     &secrets,
                     watchers,
                     self_cmd_tx,
+                    &mut uploaded,
                     &emit,
                     &draft,
                 );
@@ -933,6 +953,7 @@ fn run_worker_loop(
                     &secrets,
                     watchers,
                     self_cmd_tx,
+                    &mut uploaded,
                     &emit,
                     |item, now| item.should_send(now, force),
                     report,
@@ -947,6 +968,7 @@ fn run_worker_loop(
                     &secrets,
                     watchers,
                     self_cmd_tx,
+                    &mut uploaded,
                     &emit,
                     |item, _| item.id == id,
                     true,
@@ -2105,6 +2127,7 @@ fn send_draft_now(
     secrets: &CredentialStore,
     watchers: &mut Watchers,
     self_cmd_tx: &Sender<WorkerCmd>,
+    uploaded: &mut UploadedDrafts,
     emit: &dyn Fn(WorkerEvent),
     draft: &OutgoingDraft,
 ) -> std::result::Result<String, String> {
@@ -2174,7 +2197,7 @@ fn send_draft_now(
                 }
             }
             if let Some(prev) = draft.draft_id.as_deref() {
-                delete_message_everywhere(store, accounts, secrets, prev);
+                uploaded.delete(store, accounts, secrets, prev);
             }
             Ok(tf(
                 "mail.worker.send.sent_to",
@@ -2248,6 +2271,7 @@ fn flush_outbox(
     secrets: &CredentialStore,
     watchers: &mut Watchers,
     self_cmd_tx: &Sender<WorkerCmd>,
+    uploaded: &mut UploadedDrafts,
     emit: &dyn Fn(WorkerEvent),
     pick: impl Fn(&OutboxItem, chrono::DateTime<chrono::Utc>) -> bool,
     report: bool,
@@ -2268,6 +2292,7 @@ fn flush_outbox(
             secrets,
             watchers,
             self_cmd_tx,
+            uploaded,
             emit,
             &item.draft,
         ) {
@@ -2387,6 +2412,75 @@ fn delete_message_everywhere(
         }
     }
     let _ = store.delete_message(message_id);
+}
+
+/// Whether `cmd` saves or sends a mail that was continued from the draft `id`.
+fn continues_draft(cmd: &WorkerCmd, id: &str) -> bool {
+    match cmd {
+        WorkerCmd::SaveDraft { draft, .. }
+        | WorkerCmd::SendDraft(draft)
+        | WorkerCmd::SendParked { draft, .. } => draft.draft_id.as_deref() == Some(id),
+        _ => false,
+    }
+}
+
+/// Local drafts of this session that the server has taken over. One of them can still be open
+/// in the compose window under its local id; sending or saving it again must then replace the
+/// copy on the server.
+struct UploadedDrafts {
+    attachments_dir: PathBuf,
+    /// Local message id → account and the server's key of the draft.
+    by_local_id: HashMap<String, (String, String)>,
+}
+
+impl UploadedDrafts {
+    fn new(attachments_dir: &Path) -> Self {
+        Self {
+            attachments_dir: attachments_dir.to_path_buf(),
+            by_local_id: HashMap::new(),
+        }
+    }
+
+    fn add(&mut self, local_id: String, account_id: String, key: String) {
+        if !key.is_empty() {
+            self.by_local_id.insert(local_id, (account_id, key));
+        }
+    }
+
+    /// Deletes a draft that was sent or replaced, wherever it is now.
+    fn delete(
+        &mut self,
+        store: &MailStore,
+        accounts: &[AccountConfig],
+        secrets: &CredentialStore,
+        id: &str,
+    ) {
+        let Some((account_id, key)) = self.by_local_id.remove(id) else {
+            return delete_message_everywhere(store, accounts, secrets, id);
+        };
+        let find = || store.draft_by_key(&account_id, &key).ok().flatten();
+        let found = find().or_else(|| {
+            // Not fetched since it was uploaded.
+            let acc = accounts.iter().find(|a| a.id == account_id)?;
+            let folder = store
+                .folder_by_role(&account_id, FolderRole::Drafts)
+                .ok()??;
+            let synced = match acc.protocol {
+                ProtocolKind::Imap => ImapBackend::from_config(acc, secrets)
+                    .and_then(|b| b.sync_single_folder(store, &self.attachments_dir, &folder, 10)),
+                ProtocolKind::Exchange365 => GraphBackend::from_config(acc, secrets)
+                    .and_then(|b| b.sync_folder(store, &self.attachments_dir, &folder, 10)),
+                ProtocolKind::ExchangeOnPrem => return None,
+            };
+            if let Err(err) = synced {
+                warn!(error = %err, "could not look up the replaced draft on the server");
+            }
+            find()
+        });
+        if let Some(id) = found {
+            delete_message_everywhere(store, accounts, secrets, &id);
+        }
+    }
 }
 
 /// Applies the configured local `MailRule`s to mails that arrived unread in an inbox since
@@ -2648,7 +2742,82 @@ mod tests {
         });
         assert!(store.outbox_list().unwrap().is_empty());
 
-        worker.shutdown();
+        worker.shutdown_after_queued(Duration::from_secs(20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Closing the program right after writing: nothing that was queued is dropped, and a
+    /// draft that cannot reach a server is in the local folder.
+    #[test]
+    fn everything_queued_is_done_before_the_worker_ends() {
+        let dir = std::env::temp_dir().join(format!("vexel-finish-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("cache.db");
+        let store = MailStore::open(&db).unwrap();
+        store
+            .upsert_account(&vexel_mail_core::Account {
+                id: "finish-test".into(),
+                name: "Test".into(),
+                email: "test@example.org".into(),
+                protocol: ProtocolKind::Imap,
+                host: String::new(),
+                enabled: true,
+            })
+            .unwrap();
+        let draft = |subject: &str, prev: Option<String>| OutgoingDraft {
+            account_id: "finish-test".into(),
+            to: vec!["anna@example.org".into()],
+            bcc: vec!["ben@example.org".into()],
+            subject: subject.into(),
+            body_text: "Hallo".into(),
+            draft_id: prev,
+            ..Default::default()
+        };
+        let first = store.record_local_draft(&draft("Erste", None)).unwrap().id;
+        let second = draft("Zweite", Some(first.clone()));
+        let second_id = store.record_local_draft(&second).unwrap().id;
+        let binned = draft("Gelöscht", None);
+        let binned_id = store.record_local_draft(&binned).unwrap().id;
+        store.delete_message(&binned_id).unwrap();
+
+        let worker = SyncWorker::spawn(db.clone(), dir.join("att"), Vec::new(), 50, None);
+        worker.send(WorkerCmd::SyncAll);
+        worker.send(WorkerCmd::SaveDraft {
+            draft: draft("Erste", None),
+            local_id: first.clone(),
+        });
+        worker.send(WorkerCmd::SaveDraft {
+            draft: second,
+            local_id: second_id.clone(),
+        });
+        worker.send(WorkerCmd::SaveDraft {
+            draft: binned,
+            local_id: binned_id.clone(),
+        });
+        let contact = Contact {
+            id: "ct-finish".into(),
+            account_id: "finish-test".into(),
+            remote_id: String::new(),
+            display_name: "Anna".into(),
+            email: "anna@example.org".into(),
+            phone: String::new(),
+            company: String::new(),
+            job_title: String::new(),
+            notes: String::new(),
+            source: ContactSource::Local,
+        };
+        worker.send(WorkerCmd::SaveContact(contact));
+        let started = Instant::now();
+        worker.shutdown_after_queued(Duration::from_secs(20));
+        assert!(started.elapsed() < Duration::from_secs(15), "did not end");
+
+        // The continued draft replaced the first one; the deleted one did not come back.
+        assert!(store.get_message(&first).unwrap().is_none());
+        assert!(store.get_message(&binned_id).unwrap().is_none());
+        let kept = store.saved_draft(&second_id).unwrap().unwrap();
+        assert_eq!(kept.subject, "Zweite");
+        assert_eq!(kept.bcc, ["ben@example.org"]);
+        assert_eq!(store.list_contacts("Anna").unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

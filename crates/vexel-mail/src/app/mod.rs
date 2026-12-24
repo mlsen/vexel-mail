@@ -321,6 +321,11 @@ pub(crate) struct MailApp {
 }
 
 impl MailApp {
+    /// Closes the window (everything of it is dropped) and leaves the worker.
+    pub(super) fn into_worker(self) -> SyncWorker {
+        self.worker
+    }
+
     pub(super) fn any_modal_open(&self) -> bool {
         self.compose.open
             || self.account_modal.open

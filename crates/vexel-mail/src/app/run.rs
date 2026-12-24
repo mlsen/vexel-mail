@@ -42,6 +42,12 @@ use crate::views::{
 use crate::waker::{Waker, WallTimer};
 use crate::worker::{SyncWorker, WorkerCmd};
 
+/// How long the program goes on in the background after its window has closed, to finish what
+/// is queued (a sync in progress, a mail with large attachments on its way). Shorter than
+/// [`OUTBOX_CLAIM_LEASE`](crate::worker::OUTBOX_CLAIM_LEASE), after which another process may
+/// send a mail this one is still sending.
+const EXIT_PATIENCE: Duration = Duration::from_secs(5 * 60);
+
 pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::MailtoIntent>) {
     let cfg = AppConfig::load_or_default();
     // A broken config.toml runs on defaults; say so instead of looking like a fresh install.
@@ -428,13 +434,11 @@ pub(crate) fn run_window(cli: &Cli, mailto_intent: Option<vexel_mail_core::Mailt
     // to this process, which only finishes its queued work.
     drop(gui_lock);
 
-    // A delete/archive still inside its undo window is carried out now; give the worker a
-    // moment to reach the server.
-    let pending_moves = app.commit_undo();
-    let pending_sends = app.commit_pending_send();
-    if pending_moves || pending_sends {
-        app.worker.shutdown_after_queued(Duration::from_secs(10));
-    } else {
-        app.worker.shutdown();
-    }
+    // A delete/archive or a mail still inside its undo window is carried out now.
+    app.commit_undo();
+    app.commit_pending_send();
+    // The window goes first, the worker then finishes in the background whatever is queued.
+    let worker = app.into_worker();
+    let _ = conn.flush();
+    worker.shutdown_after_queued(EXIT_PATIENCE);
 }
