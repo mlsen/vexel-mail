@@ -45,6 +45,11 @@ pub fn current_locale() -> String {
     vexel_i18n::current_locale()
 }
 
+/// Whether there are translations for a language (`"de"`); without, the texts are English.
+pub fn is_translated(language: &str) -> bool {
+    CATALOGS.iter().any(|(code, _)| *code == language)
+}
+
 /// The translated text for `key`; the English one if the language lacks it, else the key.
 pub fn t(key: &str) -> String {
     ensure();

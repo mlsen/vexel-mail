@@ -124,20 +124,35 @@ impl SpellChecker {
     }
 }
 
-/// `$VEXEL_SPELL_LANG`/config, else the locale (`de_DE.UTF-8` → `de_DE`), else `en_US`.
+/// The language set in the config, else the one the program is shown in.
 pub fn default_lang(configured: Option<&str>) -> String {
-    if let Some(l) = configured.map(str::trim).filter(|l| !l.is_empty()) {
+    let configured = configured.map(str::trim);
+    // `off` says whether to check, not in which language once it is switched on.
+    if let Some(l) = configured.filter(|l| !l.is_empty() && *l != "off") {
         return l.to_string();
     }
-    for var in ["LC_MESSAGES", "LC_ALL", "LANG"] {
-        if let Ok(v) = std::env::var(var) {
-            let l = v.split(['.', '@']).next().unwrap_or("").trim();
-            if l.len() >= 2 && l != "C" && l != "POSIX" {
-                return l.to_string();
-            }
-        }
+    let env = ["LC_MESSAGES", "LC_ALL", "LANG"]
+        .iter()
+        .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty()));
+    dictionary_for(&vexel_mail_core::i18n::current_locale(), env.as_deref())
+}
+
+/// Dictionary for the interface language `ui` (`de`): in the regional form of the system
+/// locale `env` (`de_AT.UTF-8` → `de_AT`) if that is the same language, else the usual one.
+/// For a system language without translations the interface is English only for want of a
+/// better one: then the system language counts.
+fn dictionary_for(ui: &str, env: Option<&str>) -> String {
+    let ui = ui.replace('-', "_");
+    if ui.contains('_') {
+        return ui;
     }
-    "en_US".into()
+    let env = env.and_then(|v| v.split(['.', '@']).next()).unwrap_or("");
+    match (env.split_once('_'), ui.as_str()) {
+        (Some((lang, _)), _) if lang == ui => env.to_string(),
+        (Some((lang, _)), "en") if !vexel_mail_core::i18n::is_translated(lang) => env.to_string(),
+        (_, "" | "en") => "en_US".into(),
+        _ => format!("{ui}_{}", ui.to_uppercase()),
+    }
 }
 
 fn dictionary_path() -> PathBuf {
@@ -385,6 +400,21 @@ pub fn spell_tokens(line: &str) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dictionary_follows_the_language_of_the_interface() {
+        // VEXEL set to German on an English system.
+        assert_eq!(dictionary_for("de", Some("en_US.UTF-8")), "de_DE");
+        assert_eq!(dictionary_for("de", Some("de_AT.UTF-8")), "de_AT");
+        assert_eq!(dictionary_for("en", Some("de_DE.UTF-8")), "en_US");
+        assert_eq!(dictionary_for("en", Some("en_GB")), "en_GB");
+        assert_eq!(dictionary_for("en", Some("C")), "en_US");
+        assert_eq!(dictionary_for("en", Some("fr_CA.UTF-8")), "fr_CA");
+        assert_eq!(dictionary_for("fr", None), "fr_FR");
+        assert_eq!(dictionary_for("pt-BR", None), "pt_BR");
+        assert_eq!(default_lang(Some("en_GB")), "en_GB");
+        assert_ne!(default_lang(Some("off")), "off");
+    }
 
     #[test]
     fn tokens_skip_urls_numbers_and_acronyms() {

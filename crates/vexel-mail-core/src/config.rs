@@ -310,7 +310,7 @@ pub struct AppConfig {
     pub reminder_minutes: i64,
     /// Configured mail accounts.
     /// Spell check language for compose (`de_DE`, `en_US`, …; `off` disables it). Default:
-    /// the locale.
+    /// the language of the interface.
     #[serde(default)]
     pub spell_lang: Option<String>,
     /// Desktop notification when a sync brings new mail.
