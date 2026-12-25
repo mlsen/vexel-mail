@@ -1165,15 +1165,6 @@ impl ImapBackend {
         res
     }
 
-    fn build_message(
-        &self,
-        draft: &OutgoingDraft,
-        thread: Option<(&str, &str)>,
-        for_draft: bool,
-    ) -> Result<LettreMessage> {
-        build_mime_message(&self.cfg, draft, thread, for_draft)
-    }
-
     /// Stores `draft` in the server's Drafts folder (`IMAP APPEND` with `\\Draft`), so it can
     /// be continued here or in any other client. `thread` as in [`Self::send_smtp`]. Returns
     /// the draft's Message-ID, for [`MailStore::note_server_draft`].
@@ -1183,7 +1174,7 @@ impl ImapBackend {
         drafts_remote: &str,
         thread: Option<(&str, &str)>,
     ) -> Result<String> {
-        let email = self.build_message(draft, thread, true)?;
+        let email = build_mime_message(&self.cfg, draft, thread, MimePurpose::Draft)?;
         let raw = email.formatted();
         let mut sess = self.connect()?;
         let res = sess
@@ -1238,7 +1229,7 @@ impl ImapBackend {
     ) -> Result<bool> {
         let smtp_host = self.smtp_host()?;
         let smtp_port = self.cfg.effective_smtp_port();
-        let email = self.build_message(draft, thread, false)?;
+        let email = build_mime_message(&self.cfg, draft, thread, MimePurpose::Smtp)?;
         let raw_rfc822 = email.formatted();
 
         let creds = Credentials::new(
@@ -1772,14 +1763,22 @@ fn imap_quote(s: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MimePurpose {
+    Draft,
+    Smtp,
+    Graph,
+}
+
 /// Builds the RFC 5322 message for `draft` (From, Message-ID, threading headers, text or
 /// Markdown→HTML alternative, attachments), signed/encrypted if the draft asks for it.
 pub(crate) fn build_mime_message(
     cfg: &AccountConfig,
     draft: &OutgoingDraft,
     thread: Option<(&str, &str)>,
-    for_draft: bool,
+    purpose: MimePurpose,
 ) -> Result<LettreMessage> {
+    let for_draft = purpose == MimePurpose::Draft;
     let from_addr = cfg.email.trim().parse::<lettre::Address>().map_err(|e| {
         CoreError::Backend(tf(
             "mail.core.imap.invalid_sender",
@@ -1862,8 +1861,9 @@ pub(crate) fn build_mime_message(
         })?;
         builder = builder.reply_to(mb);
     }
-    if for_draft {
-        // A saved draft must still show its BCC list when it is reopened.
+    if purpose != MimePurpose::Smtp {
+        // Only SMTP receives a separate envelope. Graph /sendMail takes every
+        // recipient from the submitted MIME, and drafts need Bcc on reopening.
         builder = builder.keep_bcc();
     }
     if !any_rcpt {
@@ -2586,6 +2586,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn graph_gets_the_bcc_recipients_but_smtp_only_puts_them_in_the_envelope() {
+        let cfg = AccountConfig::new_exchange365("m", "Me", "me@example.org", "tenant", "client");
+        let draft = OutgoingDraft {
+            to: vec!["bob@example.org".into()],
+            bcc: vec!["hidden@example.org".into()],
+            body_text: "Plan".into(),
+            ..Default::default()
+        };
+        let build = |purpose| build_mime_message(&cfg, &draft, None, purpose).unwrap();
+        for purpose in [MimePurpose::Graph, MimePurpose::Draft] {
+            let raw = String::from_utf8(build(purpose).formatted()).unwrap();
+            assert!(raw.contains("\r\nBcc: hidden@example.org\r\n"));
+        }
+        let smtp = build(MimePurpose::Smtp);
+        assert!(smtp
+            .envelope()
+            .to()
+            .iter()
+            .any(|a| a.to_string() == "hidden@example.org"));
+        assert!(!String::from_utf8(smtp.formatted())
+            .unwrap()
+            .contains("hidden@example.org"));
+    }
+
+    #[test]
     fn inline_images_go_into_multipart_related() {
         let dir = std::env::temp_dir().join(format!("vexel-mime-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -2610,8 +2635,7 @@ mod tests {
             ..Default::default()
         };
         let raw = String::from_utf8(
-            backend
-                .build_message(&draft, None, false)
+            build_mime_message(&backend.cfg, &draft, None, MimePurpose::Smtp)
                 .unwrap()
                 .formatted(),
         )

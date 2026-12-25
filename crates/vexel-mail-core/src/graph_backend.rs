@@ -1335,7 +1335,7 @@ impl GraphBackend {
             thread
                 .as_ref()
                 .map(|(id, refs)| (id.as_str(), refs.as_str())),
-            false,
+            crate::imap_backend::MimePurpose::Graph,
         )?;
         let b64 = BASE64_STD.encode(email.formatted());
         if b64.len() > GRAPH_MAX_REQUEST {

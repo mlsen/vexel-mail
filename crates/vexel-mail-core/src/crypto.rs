@@ -854,6 +854,7 @@ pub fn encrypt(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::imap_backend::{build_mime_message, MimePurpose};
 
     #[test]
     fn multipart_parts_keep_exact_bytes() {
@@ -1062,7 +1063,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let build = |cfg: &AccountConfig, d| {
-            crate::imap_backend::build_mime_message(cfg, &d, None, false)
+            build_mime_message(cfg, &d, None, MimePurpose::Smtp)
                 .unwrap()
                 .formatted()
         };
@@ -1128,7 +1129,7 @@ pub(crate) mod tests {
     }
 
     fn build_err(cfg: &AccountConfig, d: crate::model::OutgoingDraft) -> String {
-        match crate::imap_backend::build_mime_message(cfg, &d, None, false) {
+        match build_mime_message(cfg, &d, None, MimePurpose::Smtp) {
             Ok(_) => String::new(),
             Err(e) => e.to_string(),
         }
