@@ -59,6 +59,7 @@ VEXEL Mail uses `vexel-ui`, `vexel-protocol` and `vexel-i18n` from [vexel-de](ht
 # changes to both repos (on PATH in `nix develop`; Cargo.lock stays unchanged)
 cargo-local build
 cargo-local test --workspace
+cargo-local clippy --workspace --all-targets -- -D warnings
 
 # Move the pin after changes in vexel-de are pushed: set `rev` in Cargo.toml to the
 # new commit (all three lines), then

@@ -16,7 +16,14 @@ trap 'cp "$lock_backup" "$root/Cargo.lock"; rm -f "$lock_backup"' EXIT
 
 patch="patch.'https://github.com/mlsen/vexel-de'"
 echo "cargo-local: building against $de" >&2
-cargo \
+# cargo-clippy launches its own cargo process. Pass the patch flags to that
+# subcommand so its checks use the same local crates as build and test.
+subcommand=()
+if [[ ${1:-} == clippy ]]; then
+  subcommand=(clippy)
+  shift
+fi
+cargo "${subcommand[@]}" \
   --config "$patch.vexel-ui.path='$de/crates/vexel-ui'" \
   --config "$patch.vexel-protocol.path='$de/crates/vexel-protocol'" \
   --config "$patch.vexel-i18n.path='$de/crates/vexel-i18n'" \
