@@ -2563,7 +2563,6 @@ pub(crate) fn stash_outbox_attachments(
         return Ok(queued);
     }
     let dir = outbox_dir(id);
-    std::fs::create_dir_all(&dir)?;
     queued.attachments = Vec::with_capacity(draft.attachments.len());
     for (i, src) in draft.attachments.iter().enumerate() {
         let name = Path::new(src)
@@ -2576,9 +2575,8 @@ pub(crate) fn stash_outbox_attachments(
                 )
             });
         // Own sub-directory per attachment: two files of the same name both survive.
-        let target = dir.join(i.to_string()).join(name);
-        std::fs::create_dir_all(target.parent().unwrap_or(&dir))?;
-        std::fs::copy(src, &target)?;
+        let source = vexel_mail_core::files::open_regular(Path::new(src))?;
+        let target = vexel_mail_core::files::cache_attachment(&dir, i, &name, source)?;
         queued
             .attachments
             .push(target.to_string_lossy().into_owned());

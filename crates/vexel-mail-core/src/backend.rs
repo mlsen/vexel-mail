@@ -62,26 +62,9 @@ pub(crate) fn save_attachment(
     filename: &str,
     data: &[u8],
 ) -> Option<String> {
-    use std::fs;
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-
-    let dir = dir.join(idx.to_string());
-    let target = dir.join(sanitize_filename(filename));
-    let write = || -> std::io::Result<()> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&target)?;
-        file.write_all(data)
-    };
-    write().ok().map(|()| target.to_string_lossy().into_owned())
+    crate::files::cache_attachment(dir, idx, &sanitize_filename(filename), data)
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 /// How many of the newest mails of a folder the regular sync keeps current.
