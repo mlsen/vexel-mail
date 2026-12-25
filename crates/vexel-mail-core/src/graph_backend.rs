@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 
 use crate::backend::{
     attachment_digest, attachment_dir_name, mail_arrives_in, prune_vanished_folders,
-    save_attachment, sync_limit_for_role, SyncSummary,
+    recipient_mailbox, save_attachment, sync_limit_for_role, SyncSummary,
 };
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
@@ -2236,42 +2236,42 @@ fn draft_payload(
     draft: &OutgoingDraft,
     for_draft: bool,
 ) -> Result<(serde_json::Value, Vec<GraphUpload>)> {
-    let to_recipients: Vec<serde_json::Value> = draft
-        .to
-        .iter()
-        .map(|addr| json!({ "emailAddress": { "address": addr } }))
-        .collect();
-    let cc_recipients: Vec<serde_json::Value> = draft
-        .cc
-        .iter()
-        .map(|addr| json!({ "emailAddress": { "address": addr } }))
-        .collect();
-    let bcc_recipients: Vec<serde_json::Value> = draft
-        .bcc
-        .iter()
-        .map(|addr| json!({ "emailAddress": { "address": addr } }))
-        .collect();
-    let reply_to: Vec<serde_json::Value> = draft
-        .reply_to
-        .iter()
-        .map(|r| r.trim())
-        .filter(|r| !r.is_empty())
-        .map(|addr| json!({ "emailAddress": { "address": addr } }))
-        .collect();
+    let recipients = |list: &[String], error_key: &str| {
+        list.iter()
+            .map(|addr| {
+                let mailbox = recipient_mailbox(addr, error_key)?;
+                let mut email = json!({ "address": mailbox.email.to_string() });
+                if let Some(name) = mailbox.name {
+                    email["name"] = name.into();
+                }
+                Ok(json!({ "emailAddress": email }))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let to_recipients = recipients(&draft.to, "mail.core.imap.invalid_to")?;
+    let cc_recipients = recipients(&draft.cc, "mail.core.imap.invalid_cc")?;
+    let bcc_recipients = recipients(&draft.bcc, "mail.core.imap.invalid_bcc")?;
+    let reply_to = match draft.reply_to.as_ref() {
+        Some(addr) if !addr.trim().is_empty() => recipients(
+            std::slice::from_ref(addr),
+            "mail.core.imap.invalid_reply_to",
+        )?,
+        _ => Vec::new(),
+    };
 
     let body = build_outgoing_body(draft, for_draft)?;
-    let (content_type, content) = match &body.html {
-        Some(html) => ("HTML", html.clone()),
-        None => ("Text", body.plain.clone()),
+    let (content_type, content) = match body.html {
+        Some(html) => ("HTML", html),
+        None => ("Text", body.plain),
     };
 
     let mut attachments: Vec<GraphUpload> = body
         .images
-        .iter()
+        .into_iter()
         .map(|img| GraphUpload {
-            name: img.filename.clone(),
-            data: img.data.clone(),
-            inline: Some((img.mime.to_string(), img.cid.clone())),
+            name: img.filename,
+            data: img.data,
+            inline: Some((img.mime.to_string(), img.cid)),
         })
         .collect();
     for path_str in &draft.attachments {
@@ -3486,6 +3486,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn graph_separates_display_names_from_addresses_for_every_recipient_field() {
+        let mut draft = OutgoingDraft {
+            to: vec![r#""Weber, Anna" <anna@example.org>"#.into()],
+            cc: vec!["Bob <bob@example.org>".into()],
+            bcc: vec!["hidden@example.org".into()],
+            reply_to: Some("Support <help@example.org>".into()),
+            ..Default::default()
+        };
+        let (payload, _) = draft_payload(&draft, false).unwrap();
+        assert_eq!(
+            payload["toRecipients"][0]["emailAddress"],
+            json!({ "name": "Weber, Anna", "address": "anna@example.org" })
+        );
+        assert_eq!(
+            payload["ccRecipients"][0]["emailAddress"]["address"],
+            "bob@example.org"
+        );
+        assert_eq!(
+            payload["bccRecipients"][0]["emailAddress"],
+            json!({ "address": "hidden@example.org" })
+        );
+        assert_eq!(
+            payload["replyTo"][0]["emailAddress"]["address"],
+            "help@example.org"
+        );
+        draft.bcc.push("unfinished@".into());
+        assert!(draft_payload(&draft, true).is_err());
     }
 
     #[test]

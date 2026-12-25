@@ -18,8 +18,8 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::backend::{
-    attachment_dir_name, mail_arrives_in, prune_vanished_folders, save_attachment,
-    sync_limit_for_role, SyncSummary,
+    attachment_dir_name, mail_arrives_in, prune_vanished_folders, recipient_mailbox,
+    save_attachment, sync_limit_for_role, SyncSummary,
 };
 use crate::config::{AccountConfig, ImapAuthMode, TlsMode};
 use crate::error::{CoreError, Result};
@@ -1916,29 +1916,14 @@ pub(crate) fn build_mime_message(
     if !draft.has_recipients() && !for_draft {
         return Err(CoreError::Backend(t("mail.core.no_recipient")));
     }
-    let mut any_rcpt = false;
-    for (kind, list) in [("To", &draft.to), ("CC", &draft.cc), ("BCC", &draft.bcc)] {
-        for rcpt in list {
-            let mb: Mailbox = match rcpt.parse() {
-                Ok(mb) => mb,
-                // A draft with a half-typed address stays local. Silently
-                // omitting it would lose the address on the next download.
-                Err(e) => {
-                    let args = [("rcpt", rcpt.as_str()), ("err", &e.to_string())];
-                    return Err(CoreError::Backend(match kind {
-                        "CC" => tf("mail.core.imap.invalid_cc", &args),
-                        "BCC" => tf("mail.core.imap.invalid_bcc", &args),
-                        _ => tf("mail.core.imap.invalid_to", &args),
-                    }));
-                }
-            };
-            any_rcpt = true;
-            builder = match kind {
-                "CC" => builder.cc(mb),
-                "BCC" => builder.bcc(mb),
-                _ => builder.to(mb),
-            };
-        }
+    for rcpt in &draft.to {
+        builder = builder.to(recipient_mailbox(rcpt, "mail.core.imap.invalid_to")?);
+    }
+    for rcpt in &draft.cc {
+        builder = builder.cc(recipient_mailbox(rcpt, "mail.core.imap.invalid_cc")?);
+    }
+    for rcpt in &draft.bcc {
+        builder = builder.bcc(recipient_mailbox(rcpt, "mail.core.imap.invalid_bcc")?);
     }
     if let Some(rt) = draft
         .reply_to
@@ -1946,20 +1931,14 @@ pub(crate) fn build_mime_message(
         .map(str::trim)
         .filter(|r| !r.is_empty())
     {
-        let mb: Mailbox = rt.parse::<Mailbox>().map_err(|e| {
-            CoreError::Backend(tf(
-                "mail.core.imap.invalid_reply_to",
-                &[("rcpt", rt), ("err", &e.to_string())],
-            ))
-        })?;
-        builder = builder.reply_to(mb);
+        builder = builder.reply_to(recipient_mailbox(rt, "mail.core.imap.invalid_reply_to")?);
     }
     if purpose != MimePurpose::Smtp {
         // Only SMTP receives a separate envelope. Graph /sendMail takes every
         // recipient from the submitted MIME, and drafts need Bcc on reopening.
         builder = builder.keep_bcc();
     }
-    if !any_rcpt {
+    if !draft.has_recipients() {
         // lettre derives the SMTP envelope from the recipients and refuses an empty one;
         // a draft without recipients gets an explicit (never used) envelope instead.
         let me: lettre::Address = cfg.email.trim().parse::<lettre::Address>().map_err(|e| {

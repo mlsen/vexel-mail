@@ -1,9 +1,24 @@
 use std::path::Path;
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
+use crate::i18n::tf;
 use crate::mime::sanitize_filename;
 use crate::model::{Folder, FolderRole};
 use crate::store::MailStore;
+
+/// Both Graph and MIME take the same address syntax from compose. A draft
+/// with a half-typed address must stay local, so no field is silently dropped.
+pub(crate) fn recipient_mailbox(
+    address: &str,
+    error_key: &str,
+) -> Result<lettre::message::Mailbox> {
+    address
+        .trim()
+        .parse::<lettre::message::Mailbox>()
+        .map_err(|e| {
+            CoreError::Backend(tf(error_key, &[("rcpt", address), ("err", &e.to_string())]))
+        })
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncSummary {
