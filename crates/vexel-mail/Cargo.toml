@@ -13,6 +13,7 @@ image-webp = "=0.2.5"
 png = "=0.18.1"
 serde_json.workspace = true
 smithay-client-toolkit = { version = "=0.21.1", default-features = false, features = ["xkbcommon"] }
+tempfile.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
