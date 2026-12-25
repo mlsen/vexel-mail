@@ -5,6 +5,7 @@ pub mod dav;
 pub mod discover;
 mod drafts;
 pub mod error;
+pub mod files;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod graph_auth;

@@ -572,11 +572,8 @@ impl AppConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let raw = toml::to_string_pretty(self)?;
-        write_atomic(path, raw.as_bytes(), 0o600)?;
+        crate::files::write_private(path, raw.as_bytes())?;
         Ok(())
     }
 
@@ -592,62 +589,6 @@ impl AppConfig {
         let before = self.accounts.len();
         self.accounts.retain(|a| a.id != id);
         self.accounts.len() != before
-    }
-}
-
-/// Writes `data` to `path` atomically: a temp file in the same directory (created with `mode`,
-/// so secrets are never world-readable, not even briefly) is fsynced and renamed over the
-/// target. A crash mid-write leaves the old file intact instead of a truncated one.
-pub(crate) fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
-    use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir)?;
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".into());
-    let tmp = dir.join(format!(".{file_name}.tmp-{}", std::process::id()));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(mode);
-    #[cfg(not(unix))]
-    let _ = mode;
-    let res = (|| {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res.map_err(Into::into)
-}
-
-#[cfg(test)]
-mod atomic_write_tests {
-    use super::*;
-
-    #[test]
-    fn write_atomic_replaces_content_with_private_mode() {
-        let dir = std::env::temp_dir().join(format!("vexel-mail-test-{}", uuid::Uuid::new_v4()));
-        let path = dir.join("secrets.toml");
-        write_atomic(&path, b"a = 1\n", 0o600).unwrap();
-        write_atomic(&path, b"a = 2\n", 0o600).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "a = 2\n");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-        // No temp files left behind.
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 

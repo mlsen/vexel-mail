@@ -6,8 +6,9 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{write_atomic, AppConfig};
+use crate::config::AppConfig;
 use crate::error::{CoreError, Result};
+use crate::files::write_private;
 use crate::i18n::tf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +137,7 @@ impl CredentialStore {
         data.passwords
             .insert(account_id.to_string(), password.to_string());
         let encoded = toml::to_string_pretty(&data)?;
-        write_atomic(&self.fallback_path, encoded.as_bytes(), 0o600)
+        write_private(&self.fallback_path, encoded.as_bytes()).map_err(Into::into)
     }
 
     pub fn delete_password(&self, account_id: &str) {
@@ -151,7 +152,7 @@ impl CredentialStore {
                 if let Ok(mut data) = toml::from_str::<LocalSecretsFile>(&raw) {
                     if data.passwords.remove(account_id).is_some() {
                         if let Ok(encoded) = toml::to_string_pretty(&data) {
-                            let _ = write_atomic(&self.fallback_path, encoded.as_bytes(), 0o600);
+                            let _ = write_private(&self.fallback_path, encoded.as_bytes());
                         }
                     }
                 }

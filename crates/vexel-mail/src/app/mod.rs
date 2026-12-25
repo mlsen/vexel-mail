@@ -1563,23 +1563,8 @@ fn autosave_if_changed(
 
 /// Private (0600), atomically replaced snapshot of the open compose window.
 pub(super) fn write_compose_autosave(draft: &OutgoingDraft) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = compose_autosave_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let json = serde_json::to_vec(draft).map_err(std::io::Error::other)?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(&json)?;
-    f.sync_all()?;
-    std::fs::rename(tmp, path)
+    vexel_mail_core::files::write_private(&compose_autosave_path(), &json)
 }
 
 pub(crate) fn read_compose_autosave() -> Option<OutgoingDraft> {
