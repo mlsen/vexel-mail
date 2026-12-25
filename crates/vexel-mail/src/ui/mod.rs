@@ -1280,6 +1280,41 @@ pub(crate) fn wrap_line_segments(
     wrap_line_with_probes(text, line, max_w, style, None)
 }
 
+/// Latin prose is shaped word by word. Reuse those widths across the many
+/// small blocks of one message. A word wider than the row still needs the
+/// regular glyph-level break.
+fn prose_row_end(
+    text: &mut TextEngine,
+    rest: &str,
+    max_w: f32,
+    style: TextStyle<'_>,
+) -> Option<usize> {
+    // TextEngine keys widths by tenths of a pixel. Allow one such step
+    // over the entire row, plus a little room for rounding the sum.
+    let margin = 0.25 + 0.1 * max_w / (style.size.max(8.0) - 0.1);
+    let mut x = 0.0;
+    let mut end = 0;
+    let space = text.measure_width(" ", style);
+    for token in rest.split_inclusive(' ') {
+        let word = token.strip_suffix(' ').unwrap_or(token);
+        x += text.measure_width(word, style);
+        let fits = if (max_w - x).abs() <= margin {
+            // Close call: shape through the trailing space too, so the last
+            // glyph is tested as part of the row. The space itself may hang.
+            let word_end = end + word.len();
+            text.byte_offset_for_x(&rest[..end + token.len()], max_w, style) >= word_end
+        } else {
+            x <= max_w
+        };
+        if !fits {
+            return (end > 0).then_some(end);
+        }
+        x += space;
+        end += token.len();
+    }
+    Some(end)
+}
+
 /// Reuse repeated windows of a paragraph. Compose keeps the bounded cache
 /// over successive keystrokes while the width, font and scale stay the same.
 fn wrap_line_with_probes(
@@ -1296,6 +1331,18 @@ fn wrap_line_with_probes(
     // window (doubled again if it all fits after all).
     let row_bytes = ((max_w / (style.size.max(8.0) * 0.5)) as usize).clamp(24, 2048);
     let window = row_bytes * 2;
+    // Compose reuses its own exact windows. In the reader, only split
+    // plain Latin words at single spaces. Keep whole-row shaping for bidi
+    // text, combining marks, unusual spacing and long unbroken runs.
+    let reuse_words = probes.is_none()
+        && line.len() > LABEL_CACHE_BYTES
+        && line.split_terminator(' ').all(|word| {
+            !word.is_empty()
+                && word.len() <= row_bytes.min(LABEL_CACHE_BYTES)
+                && word
+                    .chars()
+                    .all(|c| matches!(c, '!'..='~' | '\u{00c0}'..='\u{024f}'))
+        });
     let mut out = Vec::new();
     let mut start = 0;
     while start < line.len() {
@@ -1305,6 +1352,15 @@ fn wrap_line_with_probes(
         {
             out.push((start, line.len()));
             break;
+        }
+        // Even a single glyph may overrun a narrow cell. After its forced
+        // break, the next row can start on the space preceding another word.
+        if reuse_words && !rest.starts_with(' ') {
+            if let Some(cut) = prose_row_end(text, rest, max_w, style) {
+                out.push((start, start + cut));
+                start += cut;
+                continue;
+            }
         }
         let mut probe_len = window;
         let fit = loop {

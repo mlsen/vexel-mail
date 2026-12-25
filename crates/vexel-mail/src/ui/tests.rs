@@ -2276,6 +2276,7 @@ fn reader_prose_wrap_matches_whole_row_shaping() {
         "a".repeat(220)
     );
     let spaces = "  Eins  zwei drei   vier     fünf. ".repeat(8);
+    let narrow = "W iii ".repeat(32);
     let edge = text.measure_width("Grüße aus Köln,", style);
     // Compare every byte range to the editor's existing whole-row shaping.
     for (line, width) in [
@@ -2287,6 +2288,7 @@ fn reader_prose_wrap_matches_whole_row_shaping() {
         (&complex, 260.0),
         (&long_url, 175.0),
         (&spaces, 180.0),
+        (&narrow, text.measure_width(" i", style) + 0.01),
     ] {
         let expected =
             wrap_line_with_probes(&mut text, line, width, style, Some(&mut HashMap::new()));
