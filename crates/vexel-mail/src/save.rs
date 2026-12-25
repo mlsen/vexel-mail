@@ -164,26 +164,6 @@ pub fn safe_name(name: &str) -> String {
     }
 }
 
-/// `name.ext`, else `name (1).ext`, `name (2).ext`, … – never overwrites without asking.
-pub fn unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
-    }
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let ext = path
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    (1..)
-        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
-        .find(|p| !p.exists())
-        .expect("unbounded range")
-}
-
 /// `xdg-user-dir DOWNLOAD`, else `~/Downloads`, else `~`.
 pub fn downloads_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
@@ -265,15 +245,8 @@ mod tests {
     #[test]
     fn existing_files_are_not_overwritten() {
         vexel_mail_core::i18n::set_locale("de");
-        let dir = std::env::temp_dir().join(format!("vexel-save-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("a.pdf");
-        assert_eq!(unique_path(&p), p);
-        std::fs::write(&p, b"x").unwrap();
-        assert_eq!(unique_path(&p), dir.join("a (1).pdf"));
-        std::fs::write(dir.join("a (1).pdf"), b"x").unwrap();
-        assert_eq!(unique_path(&p), dir.join("a (2).pdf"));
-
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
         let src = dir.join("src.bin");
         std::fs::write(&src, b"data").unwrap();
         let out = dir.join("out");
@@ -292,6 +265,5 @@ mod tests {
         );
         assert!(msg.starts_with("2 Anhänge gespeichert"), "{msg}");
         assert!(out.join("x.txt").is_file() && out.join("x (1).txt").is_file());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
