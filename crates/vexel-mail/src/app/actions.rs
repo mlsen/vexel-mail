@@ -191,7 +191,9 @@ impl MailApp {
         self.attach_picker_inline = false;
         self.focus = FocusTarget::None;
         self.compose_autosave = None;
-        remove_compose_autosave();
+        if let Err(err) = remove_compose_autosave() {
+            warn!(error = %err, "could not clear compose autosave");
+        }
         self.dirty = true;
     }
 
@@ -298,15 +300,18 @@ impl MailApp {
                 .hash(&mut h);
             h.finish()
         };
-        let unchanged = self.compose_autosave.is_some_and(|(_, prev)| prev == hash);
-        self.compose_autosave = Some((Instant::now(), hash));
-        if unchanged {
-            return;
-        }
-        if !self.compose.has_unsaved(&draft) {
-            remove_compose_autosave();
-        } else if let Err(err) = write_compose_autosave(&draft) {
+        if let Err(err) = super::autosave_if_changed(&mut self.compose_autosave, hash, || {
+            if self.compose.has_unsaved(&draft) {
+                write_compose_autosave(&draft)
+            } else {
+                remove_compose_autosave()
+            }
+        }) {
             warn!(error = %err, "compose autosave failed");
+            self.set_status(tf(
+                "mail.app.status.autosave_failed",
+                &[("err", &err.to_string())],
+            ));
         }
     }
 

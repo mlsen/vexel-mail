@@ -148,6 +148,19 @@ fn a_failed_mail_leaves_the_outbox_only_for_the_autosave() {
 }
 
 #[test]
+fn failed_autosaves_retry_even_without_another_keystroke() {
+    let mut state = None;
+    let full = || Err(std::io::Error::other("full"));
+    assert!(super::autosave_if_changed(&mut state, 7, full).is_err());
+    assert!(state.unwrap().1.is_none());
+    super::autosave_if_changed(&mut state, 7, || Ok(())).unwrap();
+    assert_eq!(state.unwrap().1, Some(7));
+    super::autosave_if_changed(&mut state, 7, || panic!("already saved")).unwrap();
+    assert!(super::autosave_if_changed(&mut state, 8, full).is_err());
+    assert!(state.unwrap().1.is_none());
+}
+
+#[test]
 fn local_datetimes_parse() {
     let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
     assert_eq!(

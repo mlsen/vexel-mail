@@ -226,8 +226,8 @@ pub(crate) struct MailApp {
     unsaved_edits: std::collections::VecDeque<UnsavedEdit>,
     /// The mailto link the program was started with, while a restored mail is in the way.
     waiting_mailto: Option<vexel_mail_core::MailtoIntent>,
-    /// Last crash-protection snapshot of the open compose window (time, content hash).
-    compose_autosave: Option<(Instant, u64)>,
+    /// Last autosave attempt and, only on success, its content hash.
+    compose_autosave: Option<(Instant, Option<u64>)>,
     /// Horizontal caret position kept across consecutive Up/Down presses in the compose body.
     compose_goal_x: Option<f32>,
     /// Destructive button waiting for its confirming second click.
@@ -1548,6 +1548,19 @@ pub(crate) fn compose_autosave_path() -> PathBuf {
     AppConfig::default_data_dir().join("compose-autosave.json")
 }
 
+/// Throttle failed attempts as well, but never mark the failed snapshot as
+/// saved. The next interval has to retry even if the user stopped typing.
+fn autosave_if_changed(
+    state: &mut Option<(Instant, Option<u64>)>,
+    hash: u64,
+    save: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let unchanged = state.is_some_and(|(_, prev)| prev == Some(hash));
+    let result = if unchanged { Ok(()) } else { save() };
+    *state = Some((Instant::now(), result.is_ok().then_some(hash)));
+    result
+}
+
 /// Private (0600), atomically replaced snapshot of the open compose window.
 pub(super) fn write_compose_autosave(draft: &OutgoingDraft) -> std::io::Result<()> {
     use std::io::Write;
@@ -1637,8 +1650,11 @@ pub(super) fn take_from_outbox(
     true
 }
 
-pub(super) fn remove_compose_autosave() {
-    let _ = std::fs::remove_file(compose_autosave_path());
+pub(super) fn remove_compose_autosave() -> std::io::Result<()> {
+    match std::fs::remove_file(compose_autosave_path()) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// Writes the browser preview to a fresh, private (0600) file in `$XDG_RUNTIME_DIR` (a 0700
