@@ -2219,16 +2219,11 @@ fn settle_parked_send(
             emit(WorkerEvent::MailSent(msg));
         }
         Err(error) if is_transient_send_error(&error) => {
-            // Offline: queue it properly (with copies of the attachments); only then the
-            // parked entry may go.
-            match queue_in_outbox(store, &draft, &error) {
-                Ok(()) => {
-                    let _ = store.outbox_remove(&id);
-                }
-                Err(err) => {
-                    warn!(error = %err, "could not copy attachments for the outbox");
-                    let _ = store.outbox_failed_again(&id, &error);
-                }
+            if let Err(err) = stash_outbox_attachments(&id, &draft)
+                .and_then(|queued| store.outbox_retry_parked(&id, &queued, &error))
+            {
+                warn!(error = %err, "could not queue attachment copies for the outbox");
+                let _ = store.outbox_failed_again(&id, &error);
             }
             emit(WorkerEvent::MailSent(t("mail.worker.outbox.queued")));
         }
@@ -2527,8 +2522,7 @@ pub(crate) fn hold_in_outbox(
         warn!(error = %err, "could not copy attachments for the outbox");
         draft.clone()
     });
-    store.outbox_add(&id, &kept, error)?;
-    store.outbox_hold(&id, error)?;
+    store.outbox_add_held(&id, &kept, error)?;
     Ok(id)
 }
 
@@ -3179,6 +3173,24 @@ mod tests {
             [WorkerEvent::MailSent(msg)] if msg == "sent"
         ));
         assert!(store.outbox_list().unwrap().is_empty());
+
+        // A crash cannot leave a second copy queued alongside a parked one.
+        let (draft, _) = park("undo-offline");
+        settle_parked_send(
+            &store,
+            &|_| {},
+            "undo-offline".into(),
+            draft,
+            Err("connection timed out".into()),
+        );
+        let retries = store.outbox_list().unwrap();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].id, "undo-offline");
+        assert_eq!(
+            (retries[0].kind, retries[0].attempts),
+            (OutboxKind::Retry, 1)
+        );
+        store.outbox_remove("undo-offline").unwrap();
 
         // An account that does not exist: rejected for good.
         let worker = SyncWorker::spawn(db.clone(), dir.join("att"), Vec::new(), 50, None);

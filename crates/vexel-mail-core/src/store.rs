@@ -2311,12 +2311,27 @@ impl MailStore {
 
     /// Queues a mail that could not be sent; retried from `next_attempt_at` on.
     pub fn outbox_add(&self, id: &str, draft: &OutgoingDraft, error: &str) -> Result<()> {
+        self.add_failed_mail(id, draft, error, OutboxKind::Retry)
+    }
+
+    /// A permanent rejection must never be visible as an automatic retry.
+    pub fn outbox_add_held(&self, id: &str, draft: &OutgoingDraft, error: &str) -> Result<()> {
+        self.add_failed_mail(id, draft, error, OutboxKind::Held)
+    }
+
+    fn add_failed_mail(
+        &self,
+        id: &str,
+        draft: &OutgoingDraft,
+        error: &str,
+        kind: OutboxKind,
+    ) -> Result<()> {
         let now = Utc::now();
         self.conn.execute(
             "INSERT OR REPLACE INTO outbox
                 (id, account_id, draft_json, created_at, attempts, last_error, next_attempt_at,
                  kind, claimed_until)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, 'retry', NULL)",
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, NULL)",
             params![
                 id,
                 draft.account_id,
@@ -2324,6 +2339,7 @@ impl MailStore {
                 now.to_rfc3339(),
                 error,
                 (now + crate::model::outbox_backoff(1)).to_rfc3339(),
+                kind.as_db_str(),
             ],
         )?;
         Ok(())
@@ -2378,6 +2394,16 @@ impl MailStore {
 
     /// Records another failed attempt and schedules the next one.
     pub fn outbox_failed_again(&self, id: &str, error: &str) -> Result<()> {
+        self.retry_outbox_mail(id, error, None)
+    }
+
+    /// Keep a single row even if the process dies during the transition
+    /// from the undo window to an offline retry with copied attachments.
+    pub fn outbox_retry_parked(&self, id: &str, draft: &OutgoingDraft, error: &str) -> Result<()> {
+        self.retry_outbox_mail(id, error, Some(serde_json::to_string(draft)?))
+    }
+
+    fn retry_outbox_mail(&self, id: &str, error: &str, draft_json: Option<String>) -> Result<()> {
         let attempts: i64 = self
             .conn
             .query_row(
@@ -2391,9 +2417,9 @@ impl MailStore {
         let next = Utc::now() + crate::model::outbox_backoff(attempts.max(0) as u32);
         self.conn.execute(
             "UPDATE outbox SET attempts = ?1, last_error = ?2, next_attempt_at = ?3,
-                kind = 'retry', claimed_until = NULL
+                kind = 'retry', claimed_until = NULL, draft_json = COALESCE(?5, draft_json)
              WHERE id = ?4",
-            params![attempts, error, next.to_rfc3339(), id],
+            params![attempts, error, next.to_rfc3339(), id, draft_json],
         )?;
         Ok(())
     }
