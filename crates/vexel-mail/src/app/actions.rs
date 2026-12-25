@@ -268,32 +268,11 @@ impl MailApp {
 
     /// The compose window's current content as a draft (also used to send it).
     pub(super) fn compose_to_draft(&self) -> OutgoingDraft {
-        let split = |raw: &str| -> Vec<String> {
-            recipient_parts(raw)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        };
-        OutgoingDraft {
-            account_id: self.compose.account_id.clone(),
-            to: split(self.compose.to.text()),
-            cc: split(self.compose.cc.text()),
-            bcc: split(self.compose.bcc.text()),
-            subject: self.compose.subject.text().to_string(),
-            body_text: self.compose.body.text(),
-            in_reply_to: self.compose.in_reply_to.clone(),
-            attachments: self.compose.attachments.clone(),
-            draft_id: self.compose.draft_id.clone(),
-            reply_to: self
-                .account_configs
-                .iter()
-                .find(|a| a.id == self.compose.account_id)
-                .and_then(|a| a.reply_to.clone()),
-            html_signature: self.html_signature_for(&self.compose.account_id),
-            sign: self.compose.sign,
-            encrypt: self.compose.encrypt,
-        }
+        let account = self
+            .account_configs
+            .iter()
+            .find(|a| a.id == self.compose.account_id);
+        self.compose.to_draft(account)
     }
 
     /// Writes the open compose window to disk every few seconds while it changes, so a crash
@@ -655,7 +634,12 @@ impl MailApp {
         let Some(msg) = self.selected_message().cloned() else {
             return;
         };
-        let draft = quick_reply_draft(&msg, body, self.answer_encrypted(&msg));
+        let reply_to = self
+            .account_configs
+            .iter()
+            .find(|a| a.id == msg.account_id)
+            .and_then(|a| a.reply_to.clone());
+        let draft = quick_reply_draft(&msg, body, self.answer_encrypted(&msg), reply_to);
         self.quick_reply_input.clear();
         self.focus = FocusTarget::None;
         let label = tf(

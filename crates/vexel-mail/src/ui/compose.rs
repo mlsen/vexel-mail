@@ -1,5 +1,7 @@
 use vexel_mail_core::i18n::{t, tf};
-use vexel_mail_core::{Account, Contact, MailtoIntent, Message, OutgoingDraft, ProtocolKind};
+use vexel_mail_core::{
+    Account, AccountConfig, Contact, MailtoIntent, Message, OutgoingDraft, ProtocolKind,
+};
 use vexel_protocol::Theme;
 use vexel_ui::{
     ui_layout_scale, Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect,
@@ -739,6 +741,9 @@ pub struct ComposeState {
     pub in_reply_to: Option<String>,
     /// The saved draft being continued (replaced on save, deleted on send).
     pub draft_id: Option<String>,
+    /// Sender settings carried by a draft, until another sender is chosen.
+    reply_to: Option<String>,
+    html_signature: Option<String>,
     /// Sign / encrypt when sending (only offered if the account has OpenPGP/S/MIME).
     pub sign: bool,
     pub encrypt: bool,
@@ -852,6 +857,8 @@ impl ComposeState {
             sign: false,
             encrypt: false,
             draft_id: None,
+            reply_to: None,
+            html_signature: None,
             ac_index: None,
             ac_dismissed: false,
             pristine: None,
@@ -888,6 +895,10 @@ impl ComposeState {
     }
 
     pub fn set_account(&mut self, acc: &Account) {
+        if self.account_id != acc.id {
+            self.reply_to = None;
+            self.html_signature = None;
+        }
         self.account_id = acc.id.clone();
         self.account_email = acc.email.clone();
         self.account_protocol = acc.protocol;
@@ -923,6 +934,8 @@ impl ComposeState {
         self.attach_path_input.clear();
         self.in_reply_to = None;
         self.draft_id = None;
+        self.reply_to = None;
+        self.html_signature = None;
         self.sign = false;
         self.encrypt = false;
         self.ac_index = None;
@@ -954,8 +967,38 @@ impl ComposeState {
         self.attachments = draft.attachments.clone();
         self.in_reply_to = draft.in_reply_to.clone();
         self.draft_id = draft.draft_id.clone();
+        self.reply_to = draft.reply_to.clone();
+        self.html_signature = draft.html_signature.clone();
         self.sign = draft.sign;
         self.encrypt = draft.encrypt;
+    }
+
+    pub fn to_draft(&self, account: Option<&AccountConfig>) -> OutgoingDraft {
+        let split = |raw: &str| -> Vec<String> {
+            recipient_parts(raw)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        OutgoingDraft {
+            account_id: self.account_id.clone(),
+            to: split(self.to.text()),
+            cc: split(self.cc.text()),
+            bcc: split(self.bcc.text()),
+            subject: self.subject.text().to_string(),
+            body_text: self.body.text(),
+            in_reply_to: self.in_reply_to.clone(),
+            attachments: self.attachments.clone(),
+            draft_id: self.draft_id.clone(),
+            reply_to: self.reply_to.clone().or_else(|| account?.reply_to.clone()),
+            html_signature: self
+                .html_signature
+                .clone()
+                .or_else(|| account?.signature_html_file.clone()),
+            sign: self.sign,
+            encrypt: self.encrypt,
+        }
     }
 
     pub fn open_reply(

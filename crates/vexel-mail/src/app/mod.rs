@@ -636,13 +636,6 @@ impl MailApp {
         cfg.signature.clone()
     }
 
-    pub(super) fn html_signature_for(&self, account_id: &str) -> Option<String> {
-        self.account_configs
-            .iter()
-            .find(|a| a.id == account_id)
-            .and_then(|a| a.signature_html_file.clone())
-    }
-
     pub(crate) fn drain_worker_events(&mut self) {
         for ev in self.worker.poll_events() {
             match ev {
@@ -1584,13 +1577,19 @@ pub(crate) fn read_compose_autosave() -> Option<OutgoingDraft> {
 }
 
 /// The mail that the quick reply field below `msg` sends.
-pub(super) fn quick_reply_draft(msg: &Message, body: String, encrypt: bool) -> OutgoingDraft {
+pub(super) fn quick_reply_draft(
+    msg: &Message,
+    body: String,
+    encrypt: bool,
+    reply_to: Option<String>,
+) -> OutgoingDraft {
     OutgoingDraft {
         account_id: msg.account_id.clone(),
         to: msg.reply_addresses(),
         subject: vexel_mail_core::model::reply_subject(&msg.subject),
         body_text: body,
         in_reply_to: Some(msg.id.clone()),
+        reply_to,
         sign: encrypt,
         encrypt,
         ..Default::default()

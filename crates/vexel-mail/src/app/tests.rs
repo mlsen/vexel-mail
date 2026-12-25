@@ -33,6 +33,8 @@ fn a_continued_draft_keeps_everything_it_was_written_with() {
         subject: "Re: Angebot".into(),
         body_text: "Hallo".into(),
         in_reply_to: Some("<orig@example.org>".into()),
+        reply_to: Some("team@example.org".into()),
+        html_signature: Some("/tmp/team.html".into()),
         attachments: vec![here.clone()],
         sign: true,
         encrypt: true,
@@ -49,6 +51,16 @@ fn a_continued_draft_keeps_everything_it_was_written_with() {
     assert_eq!(compose.in_reply_to.as_deref(), Some("<orig@example.org>"));
     assert_eq!(compose.draft_id.as_deref(), Some(id.as_str()));
     assert!(compose.sign && compose.encrypt);
+    let restored = compose.to_draft(None);
+    assert_eq!(restored.reply_to, draft.reply_to);
+    assert_eq!(restored.html_signature, draft.html_signature);
+    let mut second =
+        vexel_mail_core::AccountConfig::new_exchange365("b", "B", "b@example.org", "tenant", "app");
+    second.reply_to = Some("private@example.org".into());
+    compose.switch_account(&second.to_account(), None, None);
+    let switched = compose.to_draft(Some(&second));
+    assert_eq!(switched.reply_to, second.reply_to);
+    assert_eq!(switched.html_signature, None);
 
     // A file is gone: said, and the saved draft stays when the new version is stored.
     let two_files = OutgoingDraft {
@@ -103,11 +115,12 @@ fn a_quick_reply_is_encrypted_like_any_other() {
     let inbox = FolderSelection::UnifiedInbox;
     let mails = store.query_message_headers(&inbox, ListFilter::All, "");
     let msg = &mails.unwrap()[0].0;
-    let secret = quick_reply_draft(msg, "Ja".into(), true);
+    let secret = quick_reply_draft(msg, "Ja".into(), true, Some("team@example.org".into()));
+    assert_eq!(secret.reply_to.as_deref(), Some("team@example.org"));
     assert!(secret.encrypt && secret.sign);
     assert_eq!(secret.to, msg.reply_addresses());
     assert_eq!(secret.in_reply_to.as_deref(), Some(msg.id.as_str()));
-    let plain = quick_reply_draft(msg, "Ja".into(), false);
+    let plain = quick_reply_draft(msg, "Ja".into(), false, None);
     assert!(!plain.encrypt && !plain.sign);
 }
 
