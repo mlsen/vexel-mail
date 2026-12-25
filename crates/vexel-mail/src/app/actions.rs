@@ -682,7 +682,7 @@ impl MailApp {
             return;
         }
         let draft = self.compose_to_draft();
-        if draft.to.is_empty() {
+        if !draft.has_recipients() {
             self.set_status(t("mail.app.compose.no_recipient"));
             self.focus = FocusTarget::ComposeTo;
             return;

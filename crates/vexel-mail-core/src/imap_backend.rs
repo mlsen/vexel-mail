@@ -1913,7 +1913,7 @@ pub(crate) fn build_mime_message(
             .references(refs.join(" "));
     }
 
-    if draft.to.is_empty() && !for_draft {
+    if !draft.has_recipients() && !for_draft {
         return Err(CoreError::Backend(t("mail.core.no_recipient")));
     }
     let mut any_rcpt = false;
@@ -1921,8 +1921,8 @@ pub(crate) fn build_mime_message(
         for rcpt in list {
             let mb: Mailbox = match rcpt.parse() {
                 Ok(mb) => mb,
-                // A draft may hold a half-typed address; it is not sent anywhere.
-                Err(_) if for_draft => continue,
+                // A draft with a half-typed address stays local. Silently
+                // omitting it would lose the address on the next download.
                 Err(e) => {
                     let args = [("rcpt", rcpt.as_str()), ("err", &e.to_string())];
                     return Err(CoreError::Backend(match kind {
@@ -2678,6 +2678,22 @@ mod folder_name_tests {
 mod tests {
     use super::*;
     use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    #[test]
+    fn a_draft_can_have_no_recipients_but_cannot_silently_drop_one() {
+        let cfg = AccountConfig::new_exchange365("m", "Me", "me@example.org", "tenant", "client");
+        let mut draft = OutgoingDraft::default();
+        assert!(build_mime_message(&cfg, &draft, None, MimePurpose::Draft).is_ok());
+        assert!(build_mime_message(&cfg, &draft, None, MimePurpose::Smtp).is_err());
+        draft.bcc.push("anna@example.org".into());
+        let smtp = build_mime_message(&cfg, &draft, None, MimePurpose::Smtp).unwrap();
+        assert_eq!(smtp.envelope().to()[0].to_string(), "anna@example.org");
+        assert!(!String::from_utf8(smtp.formatted())
+            .unwrap()
+            .contains("anna@example.org"));
+        draft.cc.push("bob@".into());
+        assert!(build_mime_message(&cfg, &draft, None, MimePurpose::Draft).is_err());
+    }
 
     #[test]
     fn graph_gets_the_bcc_recipients_but_smtp_only_puts_them_in_the_envelope() {

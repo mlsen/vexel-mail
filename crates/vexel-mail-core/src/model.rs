@@ -919,11 +919,13 @@ pub struct OutgoingDraft {
 }
 
 impl OutgoingDraft {
+    pub fn has_recipients(&self) -> bool {
+        !self.to.is_empty() || !self.cc.is_empty() || !self.bcc.is_empty()
+    }
+
     /// Whether there is anything worth keeping (an empty compose window is not a draft).
     pub fn has_content(&self) -> bool {
-        !self.to.is_empty()
-            || !self.cc.is_empty()
-            || !self.bcc.is_empty()
+        self.has_recipients()
             || !self.subject.trim().is_empty()
             || !self.body_text.trim().is_empty()
             || !self.attachments.is_empty()

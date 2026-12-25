@@ -1322,7 +1322,7 @@ impl GraphBackend {
     /// conversation together; if the original is gone, it falls back to a plain `sendMail`.
     pub fn send_mail(&self, draft: &OutgoingDraft, reply_to_remote: Option<&str>) -> Result<()> {
         let base = self.base.as_str();
-        if draft.to.is_empty() {
+        if !draft.has_recipients() {
             return Err(CoreError::Backend(t("mail.core.no_recipient")));
         }
         let replied = self.replied_mail(draft, reply_to_remote);
