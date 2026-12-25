@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -2276,23 +2275,24 @@ fn draft_payload(
         .collect();
     for path_str in &draft.attachments {
         let p = Path::new(path_str);
-        let data = fs::read(p).map_err(|e| {
-            CoreError::Backend(tf(
-                "mail.core.attachment_unreadable",
-                &[("path", path_str), ("err", &e.to_string())],
-            ))
-        })?;
         let name = p
             .file_name()
             .and_then(|n| n.to_str())
             .map(sanitize_filename)
             .unwrap_or_else(|| t("mail.core.attachment_fallback_name"));
-        if data.len() > GRAPH_MAX_ATTACHMENT {
-            return Err(CoreError::Backend(tf(
-                "mail.core.graph.attachment_too_large",
-                &[("name", &name)],
-            )));
-        }
+        let data = crate::files::read_file(p, GRAPH_MAX_ATTACHMENT as u64).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                CoreError::Backend(tf(
+                    "mail.core.graph.attachment_too_large",
+                    &[("name", &name)],
+                ))
+            } else {
+                CoreError::Backend(tf(
+                    "mail.core.attachment_unreadable",
+                    &[("path", path_str), ("err", &e.to_string())],
+                ))
+            }
+        })?;
         attachments.push(GraphUpload {
             name,
             data,
@@ -2779,6 +2779,7 @@ mod auto_reply_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn classifies_german_and_english_m365_folders() {
@@ -3097,6 +3098,18 @@ mod tests {
             ..Default::default()
         };
         (dir, draft)
+    }
+
+    #[test]
+    fn oversized_attachments_are_rejected_before_upload_or_allocation() {
+        let (dir, draft) = draft_with_file("large.zip", 0);
+        fs::File::create(&draft.attachments[0])
+            .unwrap()
+            .set_len(GRAPH_MAX_ATTACHMENT as u64 + 1)
+            .unwrap();
+        let err = draft_payload(&draft, false).err().unwrap().to_string();
+        assert!(err.contains("large.zip") && err.contains("150 MB"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// One mail as Graph lists it, received on `day` December 2026.

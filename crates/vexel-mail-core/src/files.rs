@@ -1,8 +1,42 @@
 //! Local files used by the mail client and the background worker.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
+
+/// Users may choose a symlink to a file. Check its open target before
+/// reading anything, including when a path changed since the picker closed.
+pub fn open_regular(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+/// Enforce the caller's existing size limit before allocating and while
+/// reading. A file can grow while a draft is being assembled.
+pub(crate) fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = open_regular(path)?;
+    let len = file.metadata()?.len();
+    if len > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let mut bytes = Vec::new();
+    let capacity = usize::try_from(len).map_err(|_| io::ErrorKind::FileTooLarge)?;
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(io::Error::other)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes)
+}
 
 /// Replace a private file only once all data has been written and synced.
 /// GUI, daemon and parallel threads must never share a staging file.
@@ -17,8 +51,31 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod atomic_write_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn reads_regular_files_up_to_the_limit_without_waiting_on_pipes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("item");
+        let alias = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        fs::write(&path, b"abcd").unwrap();
+        assert_eq!(read_file(&alias, 4).unwrap(), b"abcd");
+        assert_eq!(
+            read_file(&path, 3).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_file(&alias, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(read_file(dir.path(), 42).is_err());
+    }
 
     #[test]
     fn concurrent_updates_do_not_share_temporary_files_or_follow_links() {

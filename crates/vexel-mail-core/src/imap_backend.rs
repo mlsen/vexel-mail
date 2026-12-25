@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -1966,7 +1965,7 @@ pub(crate) fn build_mime_message(
         };
         for path_str in &draft.attachments {
             let p = Path::new(path_str);
-            let data = fs::read(p).map_err(|e| {
+            let data = crate::files::read_file(p, u64::MAX).map_err(|e| {
                 CoreError::Backend(tf(
                     "mail.core.attachment_unreadable",
                     &[("path", path_str), ("err", &e.to_string())],
@@ -2656,6 +2655,7 @@ mod folder_name_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
     #[test]

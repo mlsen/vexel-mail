@@ -5,7 +5,6 @@
 //! `-- \n<plain signature>`, and if that block is still in the body when the mail is built,
 //! the HTML part shows the HTML signature in its place. Edited or removed, it stays text.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
@@ -47,26 +46,21 @@ pub struct HtmlSignature {
 
 pub fn load_html_signature(path: &str) -> Result<HtmlSignature> {
     let path = expand_home(path.trim());
-    let meta = fs::metadata(&path).map_err(|e| {
-        CoreError::Backend(tf(
-            "mail.core.signature.unreadable_path",
-            &[
-                ("path", &path.display().to_string()),
-                ("err", &e.to_string()),
-            ],
-        ))
-    })?;
-    if meta.len() > MAX_SIGNATURE_BYTES {
-        return Err(CoreError::Backend(tf(
-            "mail.core.signature.too_large",
-            &[("path", &path.display().to_string())],
-        )));
-    }
-    let raw = fs::read(&path).map_err(|e| {
-        CoreError::Backend(tf(
-            "mail.core.signature.unreadable",
-            &[("err", &e.to_string())],
-        ))
+    let raw = crate::files::read_file(&path, MAX_SIGNATURE_BYTES).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::FileTooLarge {
+            CoreError::Backend(tf(
+                "mail.core.signature.too_large",
+                &[("path", &path.display().to_string())],
+            ))
+        } else {
+            CoreError::Backend(tf(
+                "mail.core.signature.unreadable_path",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("err", &e.to_string()),
+                ],
+            ))
+        }
     })?;
     let html = String::from_utf8_lossy(&raw);
     let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -307,26 +301,14 @@ fn embed_local_images(html: &str, lenient: bool) -> Result<(String, Vec<InlineIm
                 &[("path", &path.display().to_string())],
             ));
         };
-        match fs::metadata(&path) {
-            Ok(m) if m.len() > MAX_INLINE_IMAGE_BYTES => {
+        let data = match crate::files::read_file(&path, MAX_INLINE_IMAGE_BYTES) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
                 return fail(tf(
                     "mail.core.image.too_large",
                     &[("path", &path.display().to_string())],
                 ))
             }
-            Ok(_) => {}
-            Err(e) => {
-                return fail(tf(
-                    "mail.core.image.unreadable",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("err", &e.to_string()),
-                    ],
-                ))
-            }
-        }
-        let data = match fs::read(&path) {
-            Ok(d) => d,
             Err(e) => {
                 return fail(tf(
                     "mail.core.image.unreadable",
@@ -364,6 +346,7 @@ fn embed_local_images(html: &str, lenient: bool) -> Result<(String, Vec<InlineIm
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("vexel-ohtml-{name}-{}", Uuid::new_v4()));

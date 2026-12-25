@@ -197,7 +197,6 @@ redirect_other_host = "The DAV server redirects {from} to another server ({to}),
 [mail.core.signature]
 unreadable_path = "Cannot read HTML signature {path}: {err}"
 too_large = "HTML signature {path} is too large (max. 512 KB; link images as separate files)"
-unreadable = "Cannot read HTML signature: {err}"
 
 # Images embedded in an outgoing mail.
 [mail.core.image]
