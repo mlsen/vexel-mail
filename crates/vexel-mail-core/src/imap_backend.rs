@@ -2098,7 +2098,7 @@ fn guess_mime_from_filename(name: &str) -> &'static str {
 
 /// Reads the greeting of a plain IMAP connection and asks for `STARTTLS` (RFC 3501 §6.2.1);
 /// after `Ok` the TLS handshake follows on the same socket.
-fn imap_starttls(tcp: &mut TcpStream) -> std::io::Result<()> {
+fn imap_starttls(tcp: &mut (impl Read + Write)) -> std::io::Result<()> {
     read_plain_line(tcp)?;
     tcp.write_all(b"T1 STARTTLS\r\n")?;
     loop {
@@ -2122,7 +2122,7 @@ fn imap_starttls(tcp: &mut TcpStream) -> std::io::Result<()> {
 
 /// One line, read byte by byte: nothing after it may be consumed, because the TLS handshake
 /// follows, and plaintext that someone on the path appended must not count as server data.
-fn read_plain_line(tcp: &mut TcpStream) -> std::io::Result<String> {
+fn read_plain_line(tcp: &mut impl Read) -> std::io::Result<String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while !line.ends_with(b"\n") {
@@ -2580,6 +2580,7 @@ mod folder_name_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
     #[test]
     fn graph_gets_the_bcc_recipients_but_smtp_only_puts_them_in_the_envelope() {
@@ -2814,50 +2815,73 @@ mod tests {
         assert_eq!(cached_uids(&store, &shared), ["3", "LOCAL-1"]);
     }
 
-    /// A scripted IMAP server on localhost. After the greeting and the login, each further
-    /// command gets the next entry of `answers` (untagged lines, may be empty) and a tagged
-    /// `OK`. The handle yields the commands it saw, without their tags.
-    fn scripted_session(
-        answers: Vec<impl Into<String>>,
-    ) -> (
-        imap::Session<TcpStream>,
-        std::thread::JoinHandle<Vec<String>>,
-    ) {
-        use std::io::{BufRead, BufReader};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let answers: Vec<String> = answers.into_iter().map(Into::into).collect();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            stream.write_all(b"* OK ready\r\n").unwrap();
-            let mut answers = answers.into_iter();
-            let mut seen = Vec::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
-                let untagged = if cmd.starts_with("LOGIN ") {
-                    String::new()
-                } else {
-                    seen.push(cmd.to_string());
-                    answers.next().unwrap_or_default()
-                };
-                let reply = format!("{untagged}{tag} OK done\r\n");
-                if stream.write_all(reply.as_bytes()).is_err() {
-                    break;
-                }
+    /// IMAP transcript in memory. Commands keep their real wire format and
+    /// tags, without a listener, another thread or timing assumptions.
+    type Commands = Rc<RefCell<Vec<String>>>;
+
+    struct Transcript {
+        incoming: VecDeque<u8>,
+        outgoing: Vec<u8>,
+        answers: std::vec::IntoIter<String>,
+        commands: Commands,
+    }
+
+    impl Transcript {
+        fn new(greeting: &str, answers: Vec<impl Into<String>>) -> Self {
+            Self {
+                incoming: greeting.bytes().collect(),
+                outgoing: Vec::new(),
+                answers: answers
+                    .into_iter()
+                    .map(Into::into)
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+                commands: Commands::default(),
             }
-            seen
-        });
-        let tcp = TcpStream::connect(addr).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut client = imap::Client::new(tcp);
+        }
+    }
+
+    impl Read for Transcript {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.incoming.read(buf)
+        }
+    }
+
+    impl Write for Transcript {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.outgoing.extend_from_slice(buf);
+            if self.outgoing.ends_with(b"\r\n") {
+                let line = String::from_utf8(std::mem::take(&mut self.outgoing)).unwrap();
+                let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                let reply = if cmd.starts_with("LOGIN ") {
+                    format!("{tag} OK done\r\n")
+                } else {
+                    self.commands.borrow_mut().push(cmd.into());
+                    let answer = self.answers.next().unwrap_or_default();
+                    if cmd == "STARTTLS" {
+                        assert_eq!(tag, "T1");
+                        answer
+                    } else {
+                        format!("{answer}{tag} OK done\r\n")
+                    }
+                };
+                self.incoming.extend(reply.bytes());
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scripted_session(answers: Vec<impl Into<String>>) -> (imap::Session<Transcript>, Commands) {
+        let stream = Transcript::new("* OK ready\r\n", answers);
+        let commands = stream.commands.clone();
+        let mut client = imap::Client::new(stream);
         client.read_greeting().unwrap();
         let session = client.login("user", "secret").map_err(|(e, _)| e).unwrap();
-        (session, server)
+        (session, commands)
     }
 
     #[test]
@@ -2887,7 +2911,7 @@ mod tests {
             None
         );
         drop(session);
-        let seen = server.join().unwrap();
+        let seen = server.take();
         assert_eq!(
             seen[1],
             "STATUS \"Rechnungen 2026\" (MESSAGES UIDNEXT UNSEEN)"
@@ -2953,26 +2977,16 @@ mod tests {
 
     #[test]
     fn starttls_reads_up_to_the_tagged_answer_and_no_further() {
-        let serve = |answer: &'static str| {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .write_all(b"* OK [CAPABILITY IMAP4rev1 STARTTLS] ready\r\n")
-                    .unwrap();
-                let mut cmd = [0u8; 13];
-                stream.read_exact(&mut cmd).unwrap();
-                stream.write_all(answer.as_bytes()).unwrap();
-                String::from_utf8_lossy(&cmd).into_owned()
-            });
-            let mut tcp = TcpStream::connect(addr).unwrap();
-            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let res = imap_starttls(&mut tcp);
+        let serve = |answer: &str| {
+            let mut client = Transcript::new(
+                "* OK [CAPABILITY IMAP4rev1 STARTTLS] ready\r\n",
+                vec![answer],
+            );
+            let res = imap_starttls(&mut client);
             // What the TLS handshake would read next.
             let mut rest = Vec::new();
-            let _ = tcp.read_to_end(&mut rest);
-            assert_eq!(server.join().unwrap(), "T1 STARTTLS\r\n");
+            client.read_to_end(&mut rest).unwrap();
+            assert_eq!(client.commands.take(), ["STARTTLS"]);
             (res, rest)
         };
         let (res, rest) =
@@ -2995,7 +3009,7 @@ mod tests {
         move_selected_uid(&mut session, "Gel&APY-schte Elemente", "7").unwrap();
         drop(session);
         assert_eq!(
-            server.join().unwrap(),
+            server.take(),
             [
                 "CAPABILITY",
                 "UID COPY 7 \"Gel&APY-schte Elemente\"",
@@ -3007,10 +3021,7 @@ mod tests {
         let (mut session, server) = scripted_session(vec!["* CAPABILITY IMAP4rev1 MOVE\r\n", ""]);
         move_selected_uid(&mut session, "Sent Items", "7").unwrap();
         drop(session);
-        assert_eq!(
-            server.join().unwrap(),
-            ["CAPABILITY", "UID MOVE 7 \"Sent Items\""]
-        );
+        assert_eq!(server.take(), ["CAPABILITY", "UID MOVE 7 \"Sent Items\""]);
     }
 
     /// A backend and a cache with the account `a`, its `INBOX` (UIDVALIDITY 7) and one read,
@@ -3107,7 +3118,7 @@ mod tests {
             .unwrap();
         drop(session);
         let _ = fs::remove_dir_all(dir);
-        (summary, server.join().unwrap())
+        (summary, server.take())
     }
 
     const CONDSTORE: FlagSyncMode = FlagSyncMode {
@@ -3302,7 +3313,7 @@ mod tests {
         send_flags_with_session(&mut session, &store, &changes).unwrap();
         drop(session);
         assert_eq!(
-            server.join().unwrap(),
+            server.take(),
             [
                 "SELECT \"INBOX\"",
                 "UID STORE 9 -FLAGS.SILENT (\\Seen)",
@@ -3323,7 +3334,7 @@ mod tests {
         let (mut session, server) = scripted_session(vec!["* OK [UIDVALIDITY 8] ok\r\n"]);
         send_flags_with_session(&mut session, &store, &left).unwrap();
         drop(session);
-        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(server.take().len(), 1);
         assert_eq!(store.unsent_flags("a").unwrap().len(), 1);
     }
 
@@ -3432,7 +3443,7 @@ mod tests {
                 .load_older_with_session(&mut session, &store, &dir, &folder, count)
                 .unwrap();
             drop(session);
-            (summary.fetched, server.join().unwrap())
+            (summary.fetched, server.take())
         };
         let select = "* 10 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n";
         let all = "* SEARCH 1 2 3 4 5 6 7 8 9 10\r\n";
