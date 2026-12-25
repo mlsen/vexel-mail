@@ -27,27 +27,37 @@ pub(crate) const SCHEMA: &str = r#"
 "#;
 
 impl MailStore {
-    /// The saved draft `message_id` as it was written, ready to be continued (`draft_id` is
-    /// set). `None` if there is no such mail or it is not a draft.
+    /// The saved draft `message_id` as it was written. `None` if there is no such mail or it
+    /// is not a draft. An incomplete draft has no `draft_id`, to preserve the original.
     ///
     /// `attachments` are the files as stored; one that was deleted meanwhile is still listed.
     /// `in_reply_to` is the local id of the mail being answered, or its Message-ID in angle
     /// brackets if that mail is not cached (sending understands both).
     pub fn saved_draft(&self, message_id: &str) -> Result<Option<OutgoingDraft>> {
+        Ok(self
+            .saved_draft_with_attachment_count(message_id)?
+            .map(|(draft, _)| draft))
+    }
+
+    /// Reads the draft and its attachment count in one snapshot. When downloading
+    /// the attachment list failed, even the number of missing files is unknown.
+    pub fn saved_draft_with_attachment_count(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(OutgoingDraft, Option<usize>)>> {
+        let tx = self.conn.unchecked_transaction()?;
         let Some(msg) = self
             .get_message(message_id)?
             .filter(|m| m.folder_role == FolderRole::Drafts)
         else {
             return Ok(None);
         };
-        let stored: Option<OutgoingDraft> = self
-            .conn
-            .query_row(
-                "SELECT draft_json FROM messages WHERE id = ?1",
-                params![message_id],
-                |r| r.get::<_, Option<String>>(0),
-            )?
-            .and_then(|json| serde_json::from_str(&json).ok());
+        let (json, failed): (Option<String>, bool) = tx.query_row(
+            "SELECT draft_json, attachment_failures > 0 FROM messages WHERE id = ?1",
+            params![message_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let stored: Option<OutgoingDraft> = json.and_then(|json| serde_json::from_str(&json).ok());
 
         let mut draft = if msg.remote_uid.starts_with("LOCAL-") {
             stored.unwrap_or_else(|| OutgoingDraft {
@@ -67,13 +77,15 @@ impl MailStore {
             msg.subject.trim().to_string()
         };
         draft.body_text = msg.body_text;
+        let count = (!failed).then_some(msg.attachments.len());
         draft.attachments = msg
             .attachments
             .into_iter()
             .filter_map(|a| a.local_path)
             .collect();
-        draft.draft_id = Some(msg.id);
-        Ok(Some(draft))
+        draft.draft_id = (count == Some(draft.attachments.len())).then_some(msg.id);
+        tx.commit()?;
+        Ok(Some((draft, count)))
     }
 
     /// The recipients and the rest of a draft on the server: `fields` as the server gave them
@@ -283,6 +295,47 @@ mod tests {
             encrypt: true,
             html_signature: Some("/home/x/sig.html".into()),
         }
+    }
+
+    #[test]
+    fn a_draft_never_appears_without_its_fields_or_attachment_state() {
+        let (store, orig) = store_with_mail();
+        let folder = drafts_folder(&store, &orig.account_id);
+        let msg = Message {
+            id: "server-draft".into(),
+            remote_uid: "d1".into(),
+            folder_id: folder.id.clone(),
+            folder_role: FolderRole::Drafts,
+            attachments: vec![],
+            ..orig.clone()
+        };
+        let draft = full_draft(&orig);
+        store
+            .upsert_message_details(&msg, None, Some(&draft), true)
+            .unwrap();
+        let (back, count) = store
+            .saved_draft_with_attachment_count(&msg.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!((back.draft_id, count), (None, None));
+        assert_eq!(back.bcc, draft.bcc);
+        assert_eq!(store.attachments_missing(&folder.id).unwrap().len(), 1);
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_draft BEFORE UPDATE OF draft_json ON messages
+             BEGIN SELECT RAISE(FAIL, 'test'); END;",
+            )
+            .unwrap();
+        let changed = Message {
+            subject: "new subject".into(),
+            ..msg.clone()
+        };
+        assert!(store
+            .upsert_message_details(&changed, None, Some(&draft), false)
+            .is_err());
+        assert_eq!(store.get_message(&msg.id).unwrap().unwrap(), msg);
+        assert_eq!(store.attachments_missing(&folder.id).unwrap().len(), 1);
     }
 
     #[test]

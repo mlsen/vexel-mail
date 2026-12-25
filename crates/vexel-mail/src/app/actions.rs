@@ -370,8 +370,10 @@ impl MailApp {
             FocusTarget::ComposeBody
         };
         self.compose.mark_pristine();
-        if missing > 0 {
-            self.set_status(tn("mail.app.compose.draft_files_missing", missing));
+        match missing {
+            None => self.set_status(t("mail.app.compose.draft_files_not_loaded")),
+            Some(0) => {}
+            Some(n) => self.set_status(tn("mail.app.compose.draft_files_missing", n)),
         }
         self.dirty = true;
     }

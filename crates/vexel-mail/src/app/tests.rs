@@ -40,7 +40,7 @@ fn a_continued_draft_keeps_everything_it_was_written_with() {
     };
     let id = store.record_local_draft(&draft).unwrap().id;
     let (back, missing) = continued_draft(&store, &id).unwrap().unwrap();
-    assert_eq!(missing, 0);
+    assert_eq!(missing, Some(0));
     let mut compose = ComposeState::new();
     compose.restore_draft(&back, Some(&account));
     assert_eq!(compose.to.text(), "anna@example.org");
@@ -57,11 +57,40 @@ fn a_continued_draft_keeps_everything_it_was_written_with() {
     };
     let id = store.record_local_draft(&two_files).unwrap().id;
     let (back, missing) = continued_draft(&store, &id).unwrap().unwrap();
-    assert_eq!((missing, back.draft_id), (1, None));
+    assert_eq!((missing, back.draft_id), (Some(1), None));
     assert_eq!(back.attachments, [here]);
 
     store.delete_message(&id).unwrap();
     assert!(continued_draft(&store, &id).unwrap().is_none());
+}
+
+#[test]
+fn an_unavailable_attachment_list_keeps_the_original_draft() {
+    use super::continued_draft;
+    use vexel_mail_core::{AccountConfig, MailStore, OutgoingDraft};
+    let store = MailStore::open_in_memory().unwrap();
+    let account = AccountConfig::new_exchange365("a", "Test", "test@example.org", "tenant", "app");
+    store.upsert_account(&account.to_account()).unwrap();
+    let draft = OutgoingDraft {
+        account_id: "a".into(),
+        subject: "Plan".into(),
+        ..Default::default()
+    };
+    let mut msg = store.record_local_draft(&draft).unwrap();
+    msg.remote_uid = "server".into();
+    msg.id = "remote-draft".into();
+    store.upsert_message(&msg).unwrap();
+    for _ in 0..10 {
+        store.attachments_failed(&msg.id).unwrap();
+        let (back, missing) = continued_draft(&store, &msg.id).unwrap().unwrap();
+        assert_eq!((missing, back.draft_id), (None, None));
+        assert_eq!(back.subject, "Plan");
+    }
+    store
+        .complete_attachments(&msg.id, &[], None, None)
+        .unwrap();
+    let (back, missing) = continued_draft(&store, &msg.id).unwrap().unwrap();
+    assert_eq!((missing, back.draft_id), (Some(0), Some(msg.id)));
 }
 
 /// The quick reply to an encrypted mail goes out encrypted, like one from the compose window.

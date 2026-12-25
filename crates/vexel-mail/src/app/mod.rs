@@ -1610,16 +1610,15 @@ pub(super) fn quick_reply_draft(msg: &Message, body: String, encrypt: bool) -> O
 pub(super) fn continued_draft(
     store: &MailStore,
     id: &str,
-) -> vexel_mail_core::Result<Option<(OutgoingDraft, usize)>> {
-    let Some(mut draft) = store.saved_draft(id)? else {
+) -> vexel_mail_core::Result<Option<(OutgoingDraft, Option<usize>)>> {
+    let Some((mut draft, attached)) = store.saved_draft_with_attachment_count(id)? else {
         return Ok(None);
     };
-    let attached = store.get_message(id)?.map_or(0, |m| m.attachments.len());
     draft
         .attachments
         .retain(|p| std::path::Path::new(p).is_file());
-    let missing = attached.saturating_sub(draft.attachments.len());
-    if missing > 0 {
+    let missing = attached.map(|total| total.saturating_sub(draft.attachments.len()));
+    if missing != Some(0) {
         draft.draft_id = None;
     }
     Ok(Some((draft, missing)))

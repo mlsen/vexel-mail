@@ -1309,6 +1309,18 @@ impl MailStore {
     /// it is put into the right one at once. Without `links` a new mail is threaded by what
     /// is already stored for it, else by the narrow subject rule (see [`crate::threads`]).
     pub fn upsert_message_linked(&self, msg: &Message, links: Option<&ThreadLinks>) -> Result<()> {
+        self.upsert_message_details(msg, links, None, false)
+    }
+
+    /// Publish the contents of a draft, its recipients and any failed attachment
+    /// download together. A reader must never see a half-saved version as complete.
+    pub(crate) fn upsert_message_details(
+        &self,
+        msg: &Message,
+        links: Option<&ThreadLinks>,
+        draft: Option<&OutgoingDraft>,
+        attachments_failed: bool,
+    ) -> Result<()> {
         let recipients_json = serde_json::to_string(&msg.recipients)?;
         let invite_json = msg.invite.as_ref().map(serde_json::to_string).transpose()?;
         let reply_to_json = if msg.reply_to.is_empty() {
@@ -1326,9 +1338,9 @@ impl MailStore {
                 id, account_id, folder_id, remote_uid, sender_name, sender_email,
                 recipients_json, subject, snippet, body_text, body_html, html_synced,
                 received_at, unread, flagged, invite_json, reply_to_json, crypto_json,
-                list_unsubscribe, raw_headers
+                list_unsubscribe, raw_headers, attachment_failures
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
             ON CONFLICT(id) DO UPDATE SET
                 folder_id = excluded.folder_id,
                 sender_name = excluded.sender_name,
@@ -1342,7 +1354,7 @@ impl MailStore {
                 received_at = excluded.received_at,
                 unread = COALESCE(unsent_unread, excluded.unread),
                 flagged = COALESCE(unsent_flagged, excluded.flagged),
-                attachment_failures = 0,
+                attachment_failures = excluded.attachment_failures,
                 -- A sync that could not fetch the invite must not erase a known one.
                 invite_json = COALESCE(excluded.invite_json, invite_json),
                 reply_to_json = excluded.reply_to_json,
@@ -1371,6 +1383,7 @@ impl MailStore {
                 crypto_json,
                 msg.list_unsubscribe,
                 msg.raw_headers,
+                attachments_failed,
             ],
         )?;
 
@@ -1397,6 +1410,9 @@ impl MailStore {
         }
         if !threaded || links.is_some() {
             crate::threads::assign(&tx, &msg.id)?;
+        }
+        if let Some(fields) = draft {
+            self.set_draft_fields(&msg.id, fields)?;
         }
         tx.commit()?;
 
@@ -2751,10 +2767,12 @@ impl MailStore {
             list_unsubscribe: None,
             raw_headers: None,
         };
-        self.upsert_message(&msg)?;
-        if role == FolderRole::Drafts {
-            self.set_draft_fields(&msg.id, draft)?;
-        }
+        self.upsert_message_details(
+            &msg,
+            None,
+            (role == FolderRole::Drafts).then_some(draft),
+            false,
+        )?;
         // Our reply belongs to the mail it answers, whatever its subject became.
         if let Some(orig) = draft.in_reply_to.clone() {
             let orig = self.local_reply_ref(&msg.account_id, orig)?;

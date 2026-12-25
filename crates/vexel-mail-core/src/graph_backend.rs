@@ -1117,14 +1117,12 @@ impl GraphBackend {
             list_unsubscribe: None,
             raw_headers: None,
         };
-        store.upsert_message_linked(&msg, links.as_ref())?;
-        if let Some(fields) = &draft_fields {
-            store.set_draft_fields(&msg.id, fields)?;
-        }
-        if attachments_failed {
-            store.attachments_failed(&msg.id)?;
-        }
-        Ok(())
+        store.upsert_message_details(
+            &msg,
+            links.as_ref(),
+            draft_fields.as_ref(),
+            attachments_failed,
+        )
     }
 
     fn fetch_and_cache_attachments(
