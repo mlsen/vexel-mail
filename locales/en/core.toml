@@ -136,6 +136,7 @@ build_failed = "Could not build the email: {err}"
 no_crypto_setup = "No OpenPGP/S/MIME is set up for this account (Accounts → Manage)"
 folder_name_has_delimiter = "Folder name must not contain “{delim}”"
 folder_name_invalid_chars = "Folder name contains invalid characters"
+folder_changed = "The folder “{folder}” changed on the server. Please sync it again."
 
 # Exchange 365 (Microsoft Graph).
 [mail.core.graph]

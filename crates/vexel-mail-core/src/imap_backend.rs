@@ -494,6 +494,8 @@ impl ImapBackend {
                 Some(_) => {}
                 None => store.set_folder_uid_validity(&folder.id, validity)?,
             }
+        } else {
+            check_cache_validity(store, folder, None)?;
         }
 
         let exists = mailbox.exists;
@@ -633,8 +635,14 @@ impl ImapBackend {
         let requested = missing_uids.len();
         missing_uids.truncate(round);
 
-        let stored =
-            self.fetch_and_store(session, store, attachments_dir, folder, &missing_uids)?;
+        let stored = self.fetch_and_store(
+            session,
+            store,
+            attachments_dir,
+            folder,
+            &existing,
+            &missing_uids,
+        )?;
         // A successful FETCH can still omit a body (e.g. expunged after
         // SEARCH). Check again next round before advancing the cursor.
         let complete = stored.len() == requested;
@@ -835,9 +843,14 @@ impl ImapBackend {
         store: &MailStore,
         attachments_dir: &Path,
         folder: &Folder,
+        existing: &HashMap<String, (String, bool, bool, bool)>,
         uids: &[u32],
     ) -> Result<Vec<(u32, bool)>> {
         let mut stored = Vec::new();
+        if uids.is_empty() {
+            return Ok(stored);
+        }
+        let validity = store.folder_uid_validity(&folder.id)?;
         for chunk in uids.chunks(12) {
             let uid_set = chunk
                 .iter()
@@ -861,7 +874,17 @@ impl ImapBackend {
                 // Signatures are checked once, here (no secret key needed); encrypted mails
                 // are only marked and opened on request.
                 let crypto = crate::crypto::analyze_incoming(raw_body);
-                let msg_id = format!("{}:{}:{}", self.cfg.id, folder.id, uid);
+                // Undo, open drafts and queued replies keep local ids beyond a
+                // sync. A reused UID in a recreated mailbox must get a new id.
+                // Preserve older ids when backfilling HTML in an existing row.
+                let remote_uid = uid.to_string();
+                let msg_id = match existing.get(&remote_uid) {
+                    Some((id, ..)) => id.clone(),
+                    None => match validity {
+                        Some(v) => format!("{}:{}:{v}:{uid}", self.cfg.id, folder.id),
+                        None => format!("{}:{}:{uid}", self.cfg.id, folder.id),
+                    },
+                };
 
                 let mut saved_attachments = Vec::new();
                 if !parsed.attachments.is_empty() {
@@ -894,7 +917,7 @@ impl ImapBackend {
                     account_protocol: ProtocolKind::Imap,
                     folder_id: folder.id.clone(),
                     folder_role: folder.role,
-                    remote_uid: uid.to_string(),
+                    remote_uid,
                     sender_name: parsed.sender_name,
                     sender_email: parsed.sender_email,
                     // A draft without recipients must reopen with an empty "An" field.
@@ -950,9 +973,10 @@ impl ImapBackend {
         folder: &Folder,
         count: usize,
     ) -> Result<SyncSummary> {
-        session
+        let mailbox = session
             .select(&folder.remote_name)
             .map_err(|e| CoreError::Backend(format!("IMAP SELECT {}: {e}", folder.remote_name)))?;
+        check_cache_validity(store, folder, mailbox.uid_validity)?;
         let existing = store.existing_remote_uids(&self.cfg.id, &folder.id)?;
         let mut uids: Vec<u32> = session
             .uid_search("NOT DELETED")
@@ -962,7 +986,8 @@ impl ImapBackend {
             .collect();
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.truncate(count);
-        let stored = self.fetch_and_store(session, store, attachments_dir, folder, &uids)?;
+        let stored =
+            self.fetch_and_store(session, store, attachments_dir, folder, &existing, &uids)?;
         Ok(SyncSummary {
             fetched: stored.len(),
             ..Default::default()
@@ -1011,9 +1036,10 @@ impl ImapBackend {
         let mut total = SyncSummary::default();
         for folder in &folders {
             let res = (|| -> Result<Vec<(u32, bool)>> {
-                session.examine(&folder.remote_name).map_err(|e| {
+                let mailbox = session.examine(&folder.remote_name).map_err(|e| {
                     CoreError::Backend(format!("IMAP EXAMINE {}: {e}", folder.remote_name))
                 })?;
+                check_cache_validity(store, folder, mailbox.uid_validity)?;
                 // Servers that reject 8-bit search strings without CHARSET get a second try.
                 let hits = session
                     .uid_search(format!("CHARSET UTF-8 {criteria}"))
@@ -1031,7 +1057,14 @@ impl ImapBackend {
                 }
                 // fetch_and_store needs a read-write SELECT only for flags; EXAMINE suffices
                 // because BODY.PEEK never sets \\Seen.
-                self.fetch_and_store(&mut session, store, attachments_dir, folder, &uids)
+                self.fetch_and_store(
+                    &mut session,
+                    store,
+                    attachments_dir,
+                    folder,
+                    &existing,
+                    &uids,
+                )
             })();
             match res {
                 Ok(stored) => total.fetched += stored.len(),
@@ -1414,6 +1447,27 @@ fn is_below_prefix(name: &str, prefix: &str) -> bool {
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+fn check_uid_validity(remote_name: &str, known: Option<u32>, actual: Option<u32>) -> Result<()> {
+    if known.is_some() && known != actual {
+        return Err(CoreError::Backend(tf(
+            "mail.core.imap.folder_changed",
+            &[("folder", remote_name)],
+        )));
+    }
+    Ok(())
+}
+
+/// Search and older-mail downloads can precede the first sync. Remember
+/// which mailbox their UIDs belong to. A full sync handles any later reset.
+fn check_cache_validity(store: &MailStore, folder: &Folder, actual: Option<u32>) -> Result<()> {
+    let known = store.folder_uid_validity(&folder.id)?;
+    check_uid_validity(&folder.remote_name, known, actual)?;
+    if let (None, Some(validity)) = (known, actual) {
+        store.set_folder_uid_validity(&folder.id, validity)?;
+    }
+    Ok(())
+}
+
 /// See [`ImapBackend::send_flags`]. Mails that are to get the same flag go in one command.
 fn send_flags_with_session<T: Read + Write>(
     session: &mut imap::Session<T>,
@@ -1443,7 +1497,7 @@ fn send_flags_with_session<T: Read + Write>(
         };
         // The UIDs may name other mails now; the next sync of the folder drops the old ones.
         let known = store.folder_uid_validity(folder_id)?;
-        if known.is_some() && mailbox.uid_validity.is_some() && known != mailbox.uid_validity {
+        if check_uid_validity(remote_name, known, mailbox.uid_validity).is_err() {
             continue;
         }
         for (op, unread, flagged) in [
@@ -1720,9 +1774,9 @@ fn folder_status_key<T: Read + Write>(
     // Whatever queued up before (EXISTS/RECENT of earlier commands) is not this answer.
     while session.unsolicited_responses.try_recv().is_ok() {}
     let items = if condstore {
-        "(MESSAGES UIDNEXT UNSEEN HIGHESTMODSEQ)"
+        "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ)"
     } else {
-        "(MESSAGES UIDNEXT UNSEEN)"
+        "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN)"
     };
     if let Err(err) = session.status(remote_name, items) {
         debug!(folder = %remote_name, error = %err, "IMAP STATUS failed");
@@ -1737,20 +1791,25 @@ fn folder_status_key<T: Read + Write>(
     key
 }
 
-/// `messages:uidnext:unseen` from the attributes of a `STATUS` answer, with `:highestmodseq`
-/// if the server gave one; `None` unless it at least counts the messages.
+/// Include UIDVALIDITY even when counts and mod-sequences have not changed.
+/// A server can recreate a folder with the same number of messages.
 fn status_key_from(attributes: &[StatusAttribute]) -> Option<String> {
     let (mut messages, mut uid_next, mut unseen, mut modseq) = (None, 0, 0, None);
+    let mut validity = None;
     for attr in attributes {
         match attr {
             StatusAttribute::Messages(n) => messages = Some(*n),
             StatusAttribute::UidNext(n) => uid_next = *n,
+            StatusAttribute::UidValidity(n) => validity = Some(*n),
             StatusAttribute::Unseen(n) => unseen = *n,
             StatusAttribute::HighestModSeq(n) => modseq = Some(*n),
             _ => {}
         }
     }
-    let key = format!("{}:{uid_next}:{unseen}", messages?);
+    let mut key = format!("{}:{uid_next}:{unseen}", messages?);
+    if let Some(v) = validity {
+        key.push_str(&format!(":v{v}"));
+    }
     Some(match modseq {
         Some(m) => format!("{key}:{m}"),
         None => key,
@@ -2930,7 +2989,7 @@ mod tests {
         let seen = server.take();
         assert_eq!(
             seen[1],
-            "STATUS \"Rechnungen 2026\" (MESSAGES UIDNEXT UNSEEN)"
+            "STATUS \"Rechnungen 2026\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)"
         );
     }
 
@@ -3490,6 +3549,45 @@ mod tests {
     }
 
     #[test]
+    fn a_recreated_folder_cannot_reuse_local_message_ids() {
+        let (backend, store, folder) = cached_inbox(&[]);
+        let sync = |validity| {
+            sync_against(
+                &backend,
+                &store,
+                &folder,
+                PLAIN,
+                vec![
+                    format!(
+                        "* 1 EXISTS\r\n* OK [UIDVALIDITY {validity}] ok\r\n* OK [UIDNEXT 2] ok\r\n"
+                    ),
+                    "* 1 FETCH (UID 1 FLAGS ())\r\n".into(),
+                    bodies(&[1]),
+                ],
+            );
+            store.existing_remote_uids("a", &folder.id).unwrap()["1"]
+                .0
+                .clone()
+        };
+        let original = sync(7);
+        assert_ne!(original, sync(8));
+        assert!(store.get_message(&original).unwrap().is_none());
+    }
+
+    #[test]
+    fn loading_older_mail_stops_before_querying_a_recreated_folder() {
+        let (backend, store, folder) = cached_inbox(&[1]);
+        let (mut session, server) = scripted_session(vec!["* OK [UIDVALIDITY 8] ok\r\n"]);
+        assert!(backend
+            .load_older_with_session(&mut session, &store, &std::env::temp_dir(), &folder, 10)
+            .is_err());
+        drop(session);
+        assert_eq!(server.take(), ["SELECT \"INBOX\""]);
+        assert_eq!(store.folder_uid_validity(&folder.id).unwrap(), Some(7));
+        assert_eq!(cached_uids(&store, &folder), ["1"]);
+    }
+
+    #[test]
     fn loading_older_mail_fills_the_gap_above_a_search_hit() {
         // UID 1 came from a server search; 2 to 7 were never loaded.
         let (backend, store, folder) = cached_inbox(&[1, 8, 9, 10]);
@@ -3754,7 +3852,10 @@ mod tests {
             StatusAttribute::UidValidity(1408806928),
             StatusAttribute::Unseen(2),
         ];
-        assert_eq!(status_key_from(&attrs).as_deref(), Some("10:11:2"));
+        assert_eq!(
+            status_key_from(&attrs).as_deref(),
+            Some("10:11:2:v1408806928")
+        );
         // Read elsewhere: same mails, other key.
         let read = [
             StatusAttribute::Messages(10),
