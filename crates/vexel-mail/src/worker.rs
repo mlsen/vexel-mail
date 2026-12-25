@@ -2935,11 +2935,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vexel-offline-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("cache.db");
-        // Nothing listens on this port of this machine.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .unwrap()
-            .port();
+        // Port zero cannot be assigned to a listener. Picking and releasing
+        // an ephemeral port would let another process claim it before us.
+        let port = 0;
         let host = "127.0.0.1";
         let mut cfg =
             AccountConfig::new_imap("off", "Test", "test@example.org", host, port, host, port);
@@ -3111,11 +3109,8 @@ mod tests {
         });
         assert_eq!(failed, "gone");
 
-        // Nothing listens on this port of this machine.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .unwrap()
-            .port();
+        // The rejected connection needs no temporary listener.
+        let port = 0;
         let host = "127.0.0.1";
         let mail = "test@example.org";
         let cfg = AccountConfig::new_imap("new", "Test", mail, host, port, host, port);
