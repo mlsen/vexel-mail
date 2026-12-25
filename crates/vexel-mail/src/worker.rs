@@ -2415,15 +2415,12 @@ fn outbox_dir(id: &str) -> PathBuf {
     AppConfig::default_data_dir().join("outbox").join(id)
 }
 
-/// Puts a mail into the outbox. Attachments are copied next to it: the originals may be moved
-/// or deleted before the connection comes back.
 /// How long a process may take to send a claimed outbox mail before another one may retry
 /// it (covers a process that died mid-send).
 pub(crate) const OUTBOX_CLAIM_LEASE: chrono::Duration = chrono::Duration::minutes(10);
 
 /// Sends the outbox mails `pick` selects, each under a claim, so a second process (GUI and
-/// daemon) never sends the same mail. Offline stops the run; a rejection keeps the mail as
-/// held instead of dropping it.
+/// daemon) never sends the same mail. A rejection keeps the mail on hold.
 #[allow(clippy::too_many_arguments)]
 fn flush_outbox(
     store: &MailStore,
@@ -2436,9 +2433,6 @@ fn flush_outbox(
     pick: impl Fn(&OutboxItem, chrono::DateTime<chrono::Utc>) -> bool,
     report: bool,
 ) {
-    let now = chrono::Utc::now();
-    let items = store.outbox_list().unwrap_or_default();
-    let mut sent = 0usize;
     // An attempt nobody asked for shows nothing until a mail is out: offline there is no
     // event to end a "Sending…".
     let progress = |ev: WorkerEvent| {
@@ -2446,14 +2440,8 @@ fn flush_outbox(
             emit(ev);
         }
     };
-    for item in items.into_iter().filter(|i| pick(i, now)) {
-        if !store
-            .outbox_claim_current(&item, OUTBOX_CLAIM_LEASE)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        match send_draft_now(
+    send_outbox_items(store, emit, pick, report, |item| {
+        send_draft_now(
             store,
             accounts,
             secrets,
@@ -2463,7 +2451,30 @@ fn flush_outbox(
             &progress,
             &item.draft,
             Some(&item.id),
-        ) {
+        )
+    });
+}
+
+fn send_outbox_items(
+    store: &MailStore,
+    emit: &dyn Fn(WorkerEvent),
+    pick: impl Fn(&OutboxItem, chrono::DateTime<chrono::Utc>) -> bool,
+    report: bool,
+    mut send: impl FnMut(&OutboxItem) -> std::result::Result<String, String>,
+) {
+    let now = chrono::Utc::now();
+    let items = store.outbox_list().unwrap_or_default();
+    let mut sent = 0usize;
+    let mut offline = HashSet::new();
+    for item in items.into_iter().filter(|i| pick(i, now)) {
+        if offline.contains(&item.draft.account_id)
+            || !store
+                .outbox_claim_current(&item, OUTBOX_CLAIM_LEASE)
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        match send(&item) {
             Ok(_) => {
                 let _ = store.outbox_remove(&item.id);
                 remove_outbox_files(&item.id);
@@ -2477,8 +2488,9 @@ fn flush_outbox(
                         &[("error", &error)],
                     )));
                 }
-                // Offline: the remaining mails would fail the same way.
-                break;
+                // A timeout or rate limit on one server does not keep a
+                // scheduled mail on another account from going out on time.
+                offline.insert(item.draft.account_id);
             }
             Err(error) => {
                 // Rejected for good (address, size, auth). Kept, not handed back: this may be
@@ -3258,6 +3270,43 @@ mod tests {
 
         worker.shutdown_after_queued(Duration::from_secs(20));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreachable_server_only_delays_its_own_outbox() {
+        let store = MailStore::open_in_memory().unwrap();
+        let mut ids = Vec::new();
+        for account in ["offline", "offline", "online"] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let draft = OutgoingDraft {
+                account_id: account.into(),
+                ..Default::default()
+            };
+            store
+                .outbox_schedule(&id, &draft, chrono::Utc::now())
+                .unwrap();
+            ids.push(id);
+        }
+        let mut tried = Vec::new();
+        send_outbox_items(
+            &store,
+            &|_| {},
+            |item, now| item.should_send(now, false),
+            false,
+            |item| {
+                tried.push(item.id.clone());
+                match item.draft.account_id.as_str() {
+                    "offline" => Err("connection timed out".into()),
+                    _ => Ok("sent".into()),
+                }
+            },
+        );
+        assert_eq!(tried, [ids[0].clone(), ids[2].clone()]);
+        let left = store.outbox_list().unwrap();
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0].kind, OutboxKind::Retry);
+        assert_eq!(left[1].kind, OutboxKind::Scheduled);
+        assert_eq!(left[1].attempts, 0);
     }
 
     #[test]
