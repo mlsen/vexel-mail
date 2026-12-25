@@ -752,34 +752,72 @@ pub struct ComposeState {
     pub pristine: Option<u64>,
 }
 
+/// Commas and semicolons inside a quoted display name belong to the
+/// recipient. Keep even an unfinished last address for editing and autosave.
+pub(crate) fn recipient_parts(raw: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    raw.split(move |c| {
+        if escaped {
+            escaped = false;
+        } else if quoted && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if !quoted && matches!(c, ',' | ';') {
+            return true;
+        }
+        false
+    })
+}
+
 /// Contacts suggested for the recipient being typed: the text after the last `,`/`;`.
 /// Addresses already in the field are left out; names or addresses where a word starts with
 /// the typed text come first ("ann" → Anna before Hartmann).
 pub fn autocomplete_matches<'a>(contacts: &'a [Contact], raw_text: &str) -> Vec<&'a Contact> {
-    let mut parts = raw_text.rsplit([',', ';']);
-    let token = parts.next().unwrap_or("").trim().to_lowercase();
+    let mut parts: Vec<_> = recipient_parts(raw_text).collect();
+    let token = parts.pop().unwrap_or("").trim().to_lowercase();
     if token.chars().count() < 2 {
         return Vec::new();
     }
-    let taken: Vec<String> = parts.map(|p| p.trim().to_lowercase()).collect();
+    let taken: std::collections::HashSet<String> = parts
+        .into_iter()
+        .map(|p| {
+            let addr = p.trim();
+            addr.strip_suffix('>')
+                .and_then(|v| v.rsplit_once('<'))
+                .map_or(addr, |(_, addr)| addr.trim())
+                .to_lowercase()
+        })
+        .collect();
     let word_starts = |hay: &str| {
         hay.split(|c: char| !c.is_alphanumeric())
             .any(|w| w.starts_with(&token))
     };
-    let mut found: Vec<(bool, &Contact)> = contacts
-        .iter()
-        .filter_map(|c| {
-            let email = c.email.to_lowercase();
-            let name = c.display_name.to_lowercase();
-            let hit = !email.is_empty()
-                && email != token
-                && (name.contains(&token) || email.contains(&token))
-                && !taken.iter().any(|t| t.contains(&email));
-            hit.then(|| (!(word_starts(&name) || word_starts(&email)), c))
-        })
-        .collect();
-    found.sort_by_key(|(later, _)| *later);
-    found.into_iter().take(4).map(|(_, c)| c).collect()
+    // At most four rows are visible. Keep the two ranks in contact order
+    // without collecting and sorting an entire address book on every frame.
+    let mut preferred = Vec::with_capacity(4);
+    let mut later = Vec::with_capacity(4);
+    for c in contacts {
+        let email = c.email.to_lowercase();
+        if email.is_empty() || email == token {
+            continue;
+        }
+        let name = c.display_name.to_lowercase();
+        if (!name.contains(&token) && !email.contains(&token)) || taken.contains(&email) {
+            continue;
+        }
+        if word_starts(&name) || word_starts(&email) {
+            preferred.push(c);
+            if preferred.len() == 4 {
+                return preferred;
+            }
+        } else if later.len() < 4 {
+            later.push(c);
+        }
+    }
+    preferred.extend(later.into_iter().take(4 - preferred.len()));
+    preferred
 }
 
 impl ComposeState {

@@ -29,8 +29,41 @@ fn autocomplete_prefers_word_starts_and_skips_taken_addresses() {
     };
     assert_eq!(names("ann"), ["Anna Weber", "Lukas Hartmann"]);
     assert_eq!(names("lukas@example.org, ann"), ["Anna Weber"]);
+    assert_eq!(
+        names(r#""Hartmann, Lukas" <lukas@example.org>; ann"#),
+        ["Anna Weber"]
+    );
+    assert_eq!(
+        names("xlukas@example.org, ann"),
+        ["Anna Weber", "Lukas Hartmann"]
+    );
     assert!(names("a").is_empty());
     assert!(names("lukas@example.org").is_empty());
+}
+
+#[test]
+fn address_separators_in_quoted_names_stay_in_the_address() {
+    let name = r#""Weber, Anna \"A; B\"" <anna@example.org>"#;
+    let text = format!("{name}; bob@example.org, \"Roth, M");
+    assert_eq!(
+        recipient_parts(&text).collect::<Vec<_>>(),
+        [name, " bob@example.org", " \"Roth, M"]
+    );
+}
+
+#[test]
+fn four_preferred_addresses_replace_earlier_substring_hits_in_contact_order() {
+    let contacts: Vec<_> = [
+        "Bann", "Mann", "Tann", "Dann", "Anna", "Annika", "Anne", "Ann", "Anneke",
+    ]
+    .iter()
+    .map(|name| contact(name, &format!("{name}@example.org")))
+    .collect();
+    let names: Vec<_> = autocomplete_matches(&contacts, "ann")
+        .into_iter()
+        .map(|c| c.display_name.as_str())
+        .collect();
+    assert_eq!(names, ["Anna", "Annika", "Anne", "Ann"]);
 }
 
 /// The mouse in the compose body: the wheel scrolls without moving the caret, dragging

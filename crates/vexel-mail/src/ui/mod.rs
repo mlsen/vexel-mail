@@ -7,6 +7,7 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use compose::recipient_parts;
 #[cfg(test)]
 pub use compose::MultiLineBody;
 pub use compose::{autocomplete_matches, ComposeState};

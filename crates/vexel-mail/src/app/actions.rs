@@ -20,7 +20,7 @@ use crate::print;
 use crate::save;
 use crate::settings::{account_color_slot, CryptoChoice, SettingsPage, ACCOUNT_COLOR_KEYS};
 use crate::spell;
-use crate::ui::{AccountModalTab, FocusTarget, UiHit};
+use crate::ui::{recipient_parts, AccountModalTab, FocusTarget, UiHit};
 use crate::views::{AppMode, CalendarViewMode};
 use crate::wizard::{default_label, finished_config, host_port, WizardStep};
 use crate::worker::{
@@ -218,10 +218,11 @@ impl MailApp {
             FocusTarget::ComposeBcc => &mut self.compose.bcc,
             _ => &mut self.compose.to,
         };
-        let existing = input.text().to_string();
-        let next_val = match existing.rfind([',', ';']) {
-            Some(pos) => format!("{}, {email}, ", existing[..pos].trim_end()),
-            None => format!("{email}, "),
+        let existing = input.text();
+        let token = recipient_parts(existing).last().unwrap_or_default();
+        let next_val = match existing[..existing.len() - token.len()].trim_end() {
+            "" => format!("{email}, "),
+            prefix => format!("{prefix} {email}, "),
         };
         input.set_text(next_val);
         self.compose.ac_index = None;
@@ -268,7 +269,7 @@ impl MailApp {
     /// The compose window's current content as a draft (also used to send it).
     pub(super) fn compose_to_draft(&self) -> OutgoingDraft {
         let split = |raw: &str| -> Vec<String> {
-            raw.split([',', ';'])
+            recipient_parts(raw)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from)
