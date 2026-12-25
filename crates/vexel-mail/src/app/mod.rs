@@ -96,6 +96,7 @@ pub(super) struct UndoBatch {
 /// lose it: the next start, or the daemon, sends it.
 pub(super) struct PendingSend {
     pub(super) outbox_id: String,
+    pub(super) claimed_until: chrono::DateTime<Utc>,
     pub(super) draft: OutgoingDraft,
     pub(super) label: String,
     pub(super) deadline: Instant,
@@ -669,6 +670,12 @@ impl MailApp {
                         let to_front = self.bring_to_front_on_click();
                         self.notifier.new_mail(&body, to_front);
                     }
+                }
+                WorkerEvent::ParkedUnavailable(id) => {
+                    self.syncing = false;
+                    self.sending_parked.remove(&id);
+                    self.reload_from_store();
+                    self.set_status(t("mail.app.status.send_unavailable"));
                 }
                 WorkerEvent::MailSent(msg) => {
                     self.syncing = false;

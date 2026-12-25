@@ -2239,21 +2239,74 @@ impl MailStore {
         draft: &OutgoingDraft,
         send_at: DateTime<Utc>,
     ) -> Result<()> {
-        let now = Utc::now();
+        self.store_scheduled(id, draft, send_at, None)
+    }
+
+    /// Park and claim a mail in the same statement, even with no undo delay.
+    /// The returned deadline identifies this claim when the GUI hands it off.
+    pub fn outbox_park(
+        &self,
+        id: &str,
+        draft: &OutgoingDraft,
+        send_at: DateTime<Utc>,
+        lease: chrono::Duration,
+    ) -> Result<DateTime<Utc>> {
+        let until = Utc::now() + lease;
+        self.store_scheduled(id, draft, send_at, Some(until))?;
+        Ok(until)
+    }
+
+    fn store_scheduled(
+        &self,
+        id: &str,
+        draft: &OutgoingDraft,
+        send_at: DateTime<Utc>,
+        claimed_until: Option<DateTime<Utc>>,
+    ) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO outbox
                 (id, account_id, draft_json, created_at, attempts, last_error, next_attempt_at,
                  kind, claimed_until)
-             VALUES (?1, ?2, ?3, ?4, 0, '', ?5, 'scheduled', NULL)",
+             VALUES (?1, ?2, ?3, ?4, 0, '', ?5, 'scheduled', ?6)",
             params![
                 id,
                 draft.account_id,
                 serde_json::to_string(draft)?,
-                now.to_rfc3339(),
+                Utc::now().to_rfc3339(),
                 send_at.to_rfc3339(),
+                claimed_until.map(|at| at.to_rfc3339()),
             ],
         )?;
         Ok(())
+    }
+
+    /// Extend only our own parked claim. Releasing it first could either
+    /// open a race or clear a daemon's claim after a long suspend.
+    pub fn outbox_renew_parked(
+        &self,
+        id: &str,
+        until: DateTime<Utc>,
+        lease: chrono::Duration,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE outbox SET claimed_until = ?1
+             WHERE id = ?2 AND kind = 'scheduled' AND claimed_until = ?3",
+            params![(Utc::now() + lease).to_rfc3339(), id, until.to_rfc3339()],
+        )? == 1)
+    }
+
+    /// Undo leaves the mail on hold until its text is safely back in compose.
+    pub fn outbox_cancel_parked(
+        &self,
+        id: &str,
+        until: DateTime<Utc>,
+        reason: &str,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE outbox SET kind = 'held', claimed_until = NULL, last_error = ?1
+             WHERE id = ?2 AND kind = 'scheduled' AND claimed_until = ?3",
+            params![reason, id, until.to_rfc3339()],
+        )? == 1)
     }
 
     /// Queues a mail that could not be sent; retried from `next_attempt_at` on.
@@ -3506,6 +3559,30 @@ pub(crate) mod tests {
         let msg = store.get_message("msg-1").unwrap().unwrap();
         store.set_unread(&msg.id, true).unwrap();
         assert!(store.rules_unchecked_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_expired_undo_window_cannot_steal_a_daemons_claim() {
+        let store = MailStore::open_in_memory().unwrap();
+        let draft = OutgoingDraft::default();
+        let lease = chrono::Duration::minutes(10);
+        let until = store
+            .outbox_park("mail", &draft, Utc::now(), lease)
+            .unwrap();
+        assert!(!store.outbox_claim("mail", lease).unwrap());
+        assert!(store.outbox_cancel_parked("mail", until, "undo").unwrap());
+        assert!(!store.outbox_renew_parked("mail", until, lease).unwrap());
+        assert_eq!(store.outbox_list().unwrap()[0].kind, OutboxKind::Held);
+
+        let expired = store
+            .outbox_park("other", &draft, Utc::now(), chrono::Duration::seconds(-1))
+            .unwrap();
+        assert!(store.outbox_claim("other", lease).unwrap());
+        assert!(!store.outbox_renew_parked("other", expired, lease).unwrap());
+        assert!(!store
+            .outbox_cancel_parked("other", expired, "undo")
+            .unwrap());
+        assert!(!store.outbox_claim("other", lease).unwrap());
     }
 
     #[test]

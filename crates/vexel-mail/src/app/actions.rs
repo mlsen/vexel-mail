@@ -747,15 +747,14 @@ impl MailApp {
         // Parked in the outbox until it is sent, without an undo window too: survives a crash,
         // and the GUI's claim keeps a running daemon from sending it while it can still be
         // undone.
-        let parked = self.store.outbox_schedule(&outbox_id, &draft, due).is_ok()
-            && self
-                .store
-                .outbox_claim(&outbox_id, OUTBOX_CLAIM_LEASE)
-                .unwrap_or(false);
-        if parked {
+        if let Ok(claimed_until) =
+            self.store
+                .outbox_park(&outbox_id, &draft, due, OUTBOX_CLAIM_LEASE)
+        {
             let now = Instant::now();
             self.pending_send = Some(PendingSend {
                 outbox_id,
+                claimed_until,
                 draft,
                 label,
                 deadline: now + window,
@@ -767,7 +766,6 @@ impl MailApp {
             }
             return;
         }
-        let _ = self.store.outbox_remove(&outbox_id);
         self.syncing = true;
         self.set_status(t("mail.app.compose.sending"));
         self.worker.send(WorkerCmd::SendDraft(draft));
@@ -785,6 +783,7 @@ impl MailApp {
         self.sending_parked.insert(ps.outbox_id.clone());
         self.worker.send(WorkerCmd::SendParked {
             id: ps.outbox_id,
+            claimed_until: ps.claimed_until,
             draft: ps.draft,
         });
     }
@@ -2269,14 +2268,25 @@ impl MailApp {
             return self.undo_last_move();
         }
         if let Some(ps) = self.pending_send.take() {
-            let _ = self.store.outbox_remove(&ps.outbox_id);
-            let acc = self
-                .accounts
-                .iter()
-                .find(|a| a.id == ps.draft.account_id)
-                .cloned();
-            self.compose.restore_draft(&ps.draft, acc.as_ref());
-            self.focus = FocusTarget::ComposeBody;
+            if !self
+                .store
+                .outbox_cancel_parked(
+                    &ps.outbox_id,
+                    ps.claimed_until,
+                    &t("mail.worker.outbox.taken"),
+                )
+                .unwrap_or(false)
+            {
+                self.reload_from_store();
+                self.set_status(t("mail.app.status.send_unavailable"));
+                return;
+            }
+            self.failed_drafts.push_front(FailedDraft {
+                outbox_id: Some(ps.outbox_id),
+                draft: Box::new(ps.draft),
+                send_at: None,
+            });
+            self.restore_failed_draft();
             self.set_status(t("mail.app.status.send_cancelled"));
         }
     }

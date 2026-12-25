@@ -47,6 +47,7 @@ pub enum WorkerCmd {
     /// cannot lose it.
     SendParked {
         id: String,
+        claimed_until: chrono::DateTime<chrono::Utc>,
         draft: OutgoingDraft,
     },
     /// Put an unfinished mail into the account's Drafts folder on the server. The window has
@@ -159,6 +160,7 @@ pub enum WorkerEvent {
         new_mail: usize,
     },
     MailSent(String),
+    ParkedUnavailable(String),
     AutoReplyLoaded {
         account_id: String,
         settings: AutoReplySettings,
@@ -1011,12 +1013,18 @@ fn run_worker_loop(
                 }
             }
 
-            WorkerCmd::SendParked { id, draft } => {
+            WorkerCmd::SendParked {
+                id,
+                claimed_until,
+                draft,
+            } => {
                 // The window claimed the mail when it parked it; take a fresh lease for the
                 // send itself. Not ours anymore (deleted, or another process got it): skip.
-                let _ = store.outbox_release(&id);
-                if !store.outbox_claim(&id, OUTBOX_CLAIM_LEASE).unwrap_or(false) {
-                    emit(WorkerEvent::StoreChanged);
+                if !store
+                    .outbox_renew_parked(&id, claimed_until, OUTBOX_CLAIM_LEASE)
+                    .unwrap_or(false)
+                {
+                    emit(WorkerEvent::ParkedUnavailable(id));
                     continue;
                 }
                 let outcome = send_draft_now(
@@ -3149,15 +3157,14 @@ mod tests {
                 body_text: "Hallo".into(),
                 ..Default::default()
             };
-            store
-                .outbox_schedule(id, &draft, chrono::Utc::now())
+            let claimed_until = store
+                .outbox_park(id, &draft, chrono::Utc::now(), OUTBOX_CLAIM_LEASE)
                 .unwrap();
-            assert!(store.outbox_claim(id, OUTBOX_CLAIM_LEASE).unwrap());
-            draft
+            (draft, claimed_until)
         };
 
         // Sent (no server here: the outcome is given): gone from the outbox.
-        let draft = park("undo-ok");
+        let (draft, _) = park("undo-ok");
         assert_eq!(store.outbox_list().unwrap().len(), 1);
         let events = std::cell::RefCell::new(Vec::new());
         settle_parked_send(
@@ -3175,9 +3182,10 @@ mod tests {
 
         // An account that does not exist: rejected for good.
         let worker = SyncWorker::spawn(db.clone(), dir.join("att"), Vec::new(), 50, None);
-        let draft = park("undo-bad");
+        let (draft, claimed_until) = park("undo-bad");
         worker.send(WorkerCmd::SendParked {
             id: "undo-bad".into(),
+            claimed_until,
             draft,
         });
         let (id, draft) = wait_for(&worker, |ev| match ev {
@@ -3228,10 +3236,11 @@ mod tests {
         store.outbox_remove("undo-bad").unwrap();
         worker.send(WorkerCmd::SendParked {
             id: "undo-gone".into(),
+            claimed_until,
             draft: *draft,
         });
         wait_for(&worker, |ev| {
-            matches!(ev, WorkerEvent::StoreChanged).then_some(())
+            matches!(ev, WorkerEvent::ParkedUnavailable(id) if id == "undo-gone").then_some(())
         });
         assert!(store.outbox_list().unwrap().is_empty());
 
