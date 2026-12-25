@@ -9,8 +9,9 @@
 //! it hands its request to the running one over `<database>.gui.sock` and exits.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -37,6 +38,47 @@ fn lock_path(db_path: &Path) -> PathBuf {
 
 fn socket_path(db_path: &Path) -> PathBuf {
     sibling(db_path, ".gui.sock")
+}
+
+/// Keep the original filesystem inode alive even if the name is replaced.
+/// The listener descriptor itself refers to a different kernel socket inode.
+struct SocketFile {
+    path: PathBuf,
+    node: File,
+}
+
+impl SocketFile {
+    fn at(path: &Path) -> Option<Self> {
+        let node = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let meta = node.metadata().ok()?;
+        (meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() }).then(|| Self {
+            path: path.to_owned(),
+            node,
+        })
+    }
+
+    fn remove_if_unchanged(self) {
+        let (Ok(original), Ok(current)) = (self.node.metadata(), self.path.symlink_metadata())
+        else {
+            return;
+        };
+        if original.dev() == current.dev() && original.ino() == current.ino() {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+
+    fn reclaim_if_stale(path: &Path, probe: impl FnOnce(&Path) -> std::io::Result<()>) {
+        let Some(old) = Self::at(path) else {
+            return;
+        };
+        if probe(path).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused) {
+            old.remove_if_unchanged();
+        }
+    }
 }
 
 /// What a second start passes on to the running window.
@@ -90,20 +132,24 @@ impl Handoff {
 /// requests of later starts.
 pub struct GuiLock {
     _file: File,
-    socket: Option<PathBuf>,
+    socket: Option<SocketFile>,
 }
 
 impl GuiLock {
     /// Starts taking the requests of later starts; each one wakes the event loop. `None` if
     /// the socket cannot be created (then a second start opens its own window, as before).
     pub fn listen(&mut self, db_path: &Path, waker: Option<Waker>) -> Option<Receiver<Handoff>> {
+        if self.socket.is_some() {
+            return None;
+        }
         let path = socket_path(db_path);
-        // We hold the lock, so a socket file still lying there belongs to a dead window.
-        let _ = std::fs::remove_file(&path);
+        // A crash leaves a socket behind. A live listener or an unrelated file
+        // at the same name must survive, even when we own the database lock.
+        SocketFile::reclaim_if_stale(&path, |p| UnixStream::connect(p).map(drop));
         let listener = UnixListener::bind(&path)
             .map_err(|err| tracing::warn!(error = %err, "single-instance socket unavailable"))
             .ok()?;
-        self.socket = Some(path);
+        self.socket = Some(SocketFile::at(&path)?);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("instance".into())
@@ -132,8 +178,8 @@ impl GuiLock {
 
 impl Drop for GuiLock {
     fn drop(&mut self) {
-        if let Some(path) = self.socket.take() {
-            let _ = std::fs::remove_file(path);
+        if let Some(socket) = self.socket.take() {
+            socket.remove_if_unchanged();
         }
     }
 }
@@ -149,15 +195,24 @@ fn read_request(stream: &UnixStream) -> Option<Handoff> {
     Handoff::from_line(&line)
 }
 
+fn open_lock(db_path: &Path, create: bool) -> Option<File> {
+    let file = OpenOptions::new()
+        .create(create)
+        .truncate(false)
+        .write(create)
+        .read(!create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lock_path(db_path))
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.uid() == unsafe { libc::geteuid() }).then_some(file)
+}
+
 /// Takes the window lock for `db_path`; `None` if another window holds it or the file cannot
 /// be opened.
 pub fn acquire_gui_lock(db_path: &Path) -> Option<GuiLock> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path(db_path))
-        .ok()?;
+    let file = open_lock(db_path, true)?;
     // SAFETY: plain flock on a descriptor this function owns.
     let ok = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
     ok.then_some(GuiLock {
@@ -168,7 +223,7 @@ pub fn acquire_gui_lock(db_path: &Path) -> Option<GuiLock> {
 
 /// True while a window holds the lock for `db_path`.
 pub fn gui_running(db_path: &Path) -> bool {
-    let Ok(file) = File::open(lock_path(db_path)) else {
+    let Some(file) = open_lock(db_path, false) else {
         return false;
     };
     // SAFETY: as above; a shared lock we get is released when `file` is dropped.
@@ -178,7 +233,11 @@ pub fn gui_running(db_path: &Path) -> bool {
 
 /// Sends `request` to the window running for `db_path`; true once it has taken it.
 pub fn hand_off(db_path: &Path, request: &Handoff) -> bool {
-    let Ok(mut stream) = UnixStream::connect(socket_path(db_path)) else {
+    let path = socket_path(db_path);
+    if SocketFile::at(&path).is_none() {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(path) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -238,6 +297,96 @@ mod tests {
     fn cleanup(db: &Path) {
         let _ = std::fs::remove_file(lock_path(db));
         let _ = std::fs::remove_file(socket_path(db));
+    }
+
+    #[test]
+    fn listen_preserves_regular_files_and_links_at_the_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("notes");
+        std::fs::write(&target, b"private").unwrap();
+        for link in [false, true] {
+            let db = dir.path().join(if link { "link" } else { "file" });
+            let path = socket_path(&db);
+            if link {
+                std::os::unix::fs::symlink(&target, &path).unwrap();
+            } else {
+                std::fs::write(&path, b"private").unwrap();
+            }
+            let mut lock = acquire_gui_lock(&db).unwrap();
+            assert!(lock.listen(&db, None).is_none());
+            drop(lock);
+            assert_eq!(std::fs::read(&path).unwrap(), b"private");
+            assert_eq!(path.is_symlink(), link);
+        }
+    }
+
+    // A socket inode without a listening service, like the remnant of a crash.
+    fn socket_node(path: &Path) {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: name is a NUL-terminated path in this test's private directory.
+        assert_eq!(
+            unsafe { libc::mknod(name.as_ptr(), libc::S_IFSOCK | 0o600, 0) },
+            0
+        );
+    }
+
+    #[test]
+    fn only_a_refused_unchanged_socket_is_reclaimed_after_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        socket_node(&path);
+        SocketFile::reclaim_if_stale(&path, |_| Ok(()));
+        assert!(path.exists());
+        SocketFile::reclaim_if_stale(&path, |_| Err(ErrorKind::PermissionDenied.into()));
+        assert!(path.exists());
+        SocketFile::reclaim_if_stale(&path, |p| {
+            std::fs::remove_file(p)?;
+            std::fs::write(p, b"replacement")?;
+            Err(ErrorKind::ConnectionRefused.into())
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        std::fs::remove_file(&path).unwrap();
+        socket_node(&path);
+        SocketFile::reclaim_if_stale(&path, |_| Err(ErrorKind::ConnectionRefused.into()));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn dropping_the_lock_preserves_replacements_at_the_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("drop");
+        let path = socket_path(&db);
+        for replacement in ["file", "link", "socket", "original"] {
+            socket_node(&path);
+            let mut lock = acquire_gui_lock(&db).unwrap();
+            lock.socket = Some(SocketFile::at(&path).unwrap());
+            if replacement == "original" {
+                drop(lock);
+                assert!(!path.exists());
+                continue;
+            }
+            std::fs::remove_file(&path).unwrap();
+            match replacement {
+                "file" => std::fs::write(&path, b"replacement").unwrap(),
+                "link" => std::os::unix::fs::symlink(&db, &path).unwrap(),
+                _ => socket_node(&path),
+            }
+            let inode = path.symlink_metadata().unwrap().ino();
+            drop(lock);
+            assert_eq!(path.symlink_metadata().unwrap().ino(), inode);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_link_at_the_lock_path_cannot_create_or_lock_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lock");
+        let target = dir.path().join("unrelated");
+        std::os::unix::fs::symlink(&target, lock_path(&db)).unwrap();
+        assert!(acquire_gui_lock(&db).is_none());
+        assert!(!target.exists());
+        assert!(!gui_running(&db));
     }
 
     #[test]
