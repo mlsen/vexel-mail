@@ -228,11 +228,40 @@ pub struct PendingMove {
     pub message_id: String,
     pub from_folder_id: String,
     pub from_remote: String,
+    pub from_uid_validity: Option<u32>,
     pub to_folder_id: String,
     pub to_remote: String,
     /// The remote id as it was in the source folder (before the local move marked it
     /// `PENDING-`).
     pub remote_uid: String,
+}
+
+impl PendingMove {
+    pub(crate) fn start(store: &MailStore, msg: Message, target: &Folder) -> Option<Self> {
+        if msg.folder_id == target.id
+            || msg.account_id != target.account_id
+            || msg.remote_uid.starts_with("PENDING-")
+        {
+            return None;
+        }
+        if msg.remote_uid.starts_with("LOCAL-")
+            || msg.account_protocol == ProtocolKind::ExchangeOnPrem
+        {
+            let _ = store.move_message_to_folder(&msg.id, &target.id);
+            return None;
+        }
+        let (from_remote, from_uid_validity) = store.begin_remote_move(&msg, target).ok()?;
+        Some(Self {
+            account_id: msg.account_id,
+            message_id: msg.id,
+            from_folder_id: msg.folder_id,
+            from_remote,
+            from_uid_validity,
+            to_folder_id: target.id.clone(),
+            to_remote: target.remote_name.clone(),
+            remote_uid: msg.remote_uid,
+        })
+    }
 }
 
 pub struct SyncWorker {
@@ -1224,7 +1253,8 @@ fn run_worker_loop(
             WorkerCmd::MoveMessages(moves) => {
                 // IMAP: one connection and one UID MOVE per (account, source, target) instead
                 // of a login per mail, so moving 200 mails at once stays quick.
-                let mut imap_groups: Vec<((String, String, String), Vec<PendingMove>)> = Vec::new();
+                type MoveGroup = (String, String, Option<u32>, String);
+                let mut imap_groups: Vec<(MoveGroup, Vec<PendingMove>)> = Vec::new();
                 let mut failed: Vec<(PendingMove, String)> = Vec::new();
                 // The mails get new ids on the server and come back from there with the
                 // flags they have there.
@@ -1246,6 +1276,7 @@ fn run_worker_loop(
                             let key = (
                                 mv.account_id.clone(),
                                 mv.from_remote.clone(),
+                                mv.from_uid_validity,
                                 mv.to_remote.clone(),
                             );
                             match imap_groups.iter_mut().find(|(k, _)| *k == key) {
@@ -1277,7 +1308,7 @@ fn run_worker_loop(
                         ProtocolKind::ExchangeOnPrem => {}
                     }
                 }
-                for ((account_id, from_remote, to_remote), list) in imap_groups {
+                for ((account_id, from_remote, uid_validity, to_remote), list) in imap_groups {
                     let Some(acc) = accounts.iter().find(|a| a.id == account_id).cloned() else {
                         continue;
                     };
@@ -1286,8 +1317,9 @@ fn run_worker_loop(
                         .map(|m| m.remote_uid.as_str())
                         .collect::<Vec<_>>()
                         .join(",");
-                    let res = ImapBackend::from_config(&acc, &secrets)
-                        .and_then(|b| b.move_remote(&from_remote, &to_remote, &uid_set));
+                    let res = ImapBackend::from_config(&acc, &secrets).and_then(|b| {
+                        b.move_remote(&from_remote, uid_validity, &to_remote, &uid_set)
+                    });
                     match res {
                         Ok(()) => {
                             // The server assigned new UIDs in the target folder: drop the
@@ -1324,6 +1356,15 @@ fn run_worker_loop(
                     )));
                 }
                 for (mv, _) in failed {
+                    if store
+                        .folder_uid_validity(&mv.from_folder_id)
+                        .is_ok_and(|v| v != mv.from_uid_validity)
+                    {
+                        // A sync already discarded this mailbox's old UIDs.
+                        // The pending row was in the target during that sync.
+                        let _ = store.delete_message(&mv.message_id);
+                        continue;
+                    }
                     // Undo the optimistic local move so the UI matches the server again.
                     let _ = store.restore_message_location(
                         &mv.message_id,
@@ -2331,7 +2372,11 @@ fn replied_thread(
         }
         let folder = store.folder_by_id(&orig.folder_id).ok().flatten()?;
         let ids = backend?
-            .fetch_thread_headers(&folder.remote_name, &orig.remote_uid)
+            .fetch_thread_headers(
+                &folder.remote_name,
+                store.folder_uid_validity(&folder.id).ok()?,
+                &orig.remote_uid,
+            )
             .map_err(|err| warn!(%err, "thread header backfill failed"))
             .ok()
             .flatten()?;
@@ -2543,8 +2588,13 @@ fn delete_message_everywhere(
                 ProtocolKind::Imap => {
                     let folder = store.folder_by_id(&msg.folder_id).ok().flatten();
                     match folder {
-                        Some(f) => ImapBackend::from_config(acc, secrets)
-                            .and_then(|b| b.delete_remote(&f.remote_name, &msg.remote_uid)),
+                        Some(f) => ImapBackend::from_config(acc, secrets).and_then(|b| {
+                            b.delete_remote(
+                                &f.remote_name,
+                                store.folder_uid_validity(&f.id)?,
+                                &msg.remote_uid,
+                            )
+                        }),
                         None => Ok(()),
                     }
                 }
@@ -2679,6 +2729,11 @@ fn unsent_flags_of_moved(
         .filter(|mv| mv.account_id == account_id && !is_local_only_uid(&mv.remote_uid))
         .filter_map(|mv| {
             let (unread, flagged) = store.unsent_flags_of(&mv.message_id).ok()?;
+            if (unread.is_some() || flagged.is_some())
+                && store.folder_uid_validity(&mv.from_folder_id).ok()? != mv.from_uid_validity
+            {
+                return None;
+            }
             (unread.is_some() || flagged.is_some()).then(|| FlagChange {
                 message_id: mv.message_id.clone(),
                 folder_id: mv.from_folder_id.clone(),
@@ -2736,11 +2791,6 @@ fn run_rules(
         let Some(rule) = rules.iter().find(|r| r.matches(&msg)) else {
             continue;
         };
-        let src_remote = folders
-            .iter()
-            .find(|f| f.id == msg.folder_id)
-            .map(|f| f.remote_name.clone())
-            .unwrap_or_else(|| "INBOX".into());
         if (rule.mark_read && msg.unread && store.set_unread(&msg.id, false).is_ok())
             | (rule.flag && !msg.flagged && store.set_flagged(&msg.id, true).is_ok())
         {
@@ -2759,23 +2809,8 @@ fn run_rules(
             warn!(rule = %rule.name, folder = %target, "rule target folder not found");
             continue;
         };
-        if dest.id == msg.folder_id || store.move_message_to_folder(&msg.id, &dest.id).is_err() {
-            continue;
-        }
-        if matches!(
-            msg.account_protocol,
-            ProtocolKind::Imap | ProtocolKind::Exchange365
-        ) {
-            let _ = store.mark_remote_pending(&msg.id);
-            moves.push(PendingMove {
-                account_id: msg.account_id.clone(),
-                message_id: msg.id.clone(),
-                from_folder_id: msg.folder_id.clone(),
-                from_remote: src_remote,
-                to_folder_id: dest.id.clone(),
-                to_remote: dest.remote_name.clone(),
-                remote_uid: msg.remote_uid.clone(),
-            });
+        if let Some(mv) = PendingMove::start(store, msg, dest) {
+            moves.push(mv);
         }
     }
     if !moves.is_empty() {

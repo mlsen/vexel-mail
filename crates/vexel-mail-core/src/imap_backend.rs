@@ -1087,12 +1087,14 @@ impl ImapBackend {
     pub fn fetch_thread_headers(
         &self,
         folder_remote: &str,
+        uid_validity: Option<u32>,
         remote_uid: &str,
     ) -> Result<Option<(String, String)>> {
         self.with_session(|session| {
-            session
+            let mailbox = session
                 .examine(folder_remote)
                 .map_err(|e| CoreError::Backend(format!("IMAP EXAMINE {folder_remote}: {e}")))?;
+            check_uid_validity(folder_remote, uid_validity, mailbox.uid_validity)?;
             let fetches = session
                 .uid_fetch(remote_uid, "(UID BODY.PEEK[HEADER])")
                 .map_err(|e| CoreError::Backend(format!("IMAP UID FETCH failed: {e}")))?;
@@ -1103,11 +1105,15 @@ impl ImapBackend {
         })
     }
 
-    pub fn move_remote(&self, from_folder: &str, to_folder: &str, remote_uid: &str) -> Result<()> {
+    pub fn move_remote(
+        &self,
+        from_folder: &str,
+        uid_validity: Option<u32>,
+        to_folder: &str,
+        remote_uid: &str,
+    ) -> Result<()> {
         self.with_session(|session| {
-            session
-                .select(from_folder)
-                .map_err(|e| CoreError::Backend(format!("IMAP SELECT {from_folder}: {e}")))?;
+            select_for_uid(session, from_folder, uid_validity)?;
             move_selected_uid(session, to_folder, remote_uid)
         })
     }
@@ -1233,12 +1239,15 @@ impl ImapBackend {
     }
 
     /// Permanently removes one mail (`\\Deleted` + `UID EXPUNGE` where supported).
-    pub fn delete_remote(&self, folder_remote: &str, remote_uid: &str) -> Result<()> {
+    pub fn delete_remote(
+        &self,
+        folder_remote: &str,
+        uid_validity: Option<u32>,
+        remote_uid: &str,
+    ) -> Result<()> {
         let mut session = self.connect()?;
         let res = (|| {
-            session
-                .select(folder_remote)
-                .map_err(|e| CoreError::Backend(format!("IMAP SELECT {folder_remote}: {e}")))?;
+            select_for_uid(&mut session, folder_remote, uid_validity)?;
             let has_uidplus = session
                 .capabilities()
                 .map(|c| c.has_str("UIDPLUS"))
@@ -1445,6 +1454,19 @@ fn is_below_prefix(name: &str, prefix: &str) -> bool {
         && name
             .get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// A UID from an earlier sync can name an unrelated mail after a mailbox
+/// reset. Check it on the very connection that will move or delete the mail.
+fn select_for_uid<T: Read + Write>(
+    session: &mut imap::Session<T>,
+    remote_name: &str,
+    known: Option<u32>,
+) -> Result<()> {
+    let mailbox = session
+        .select(remote_name)
+        .map_err(|e| CoreError::Backend(format!("IMAP SELECT {remote_name}: {e}")))?;
+    check_uid_validity(remote_name, known, mailbox.uid_validity)
 }
 
 fn check_uid_validity(remote_name: &str, known: Option<u32>, actual: Option<u32>) -> Result<()> {
@@ -3075,6 +3097,42 @@ mod tests {
             .contains("BAD STARTTLS not supported"));
         let (res, _) = serve("* BYE going down\r\n");
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn a_queued_move_cannot_address_a_reused_uid() {
+        let (_, store, folder) = cached_inbox(&[1]);
+        let target = Folder {
+            id: "a:archive".into(),
+            remote_name: "Archive".into(),
+            role: FolderRole::Archive,
+            ..folder.clone()
+        };
+        store.upsert_folder(&target).unwrap();
+        let id = format!("a:{}:1", folder.id);
+        let mail = store.get_message(&id).unwrap().unwrap();
+        store.set_unread(&id, true).unwrap();
+        let (source, validity) = store.begin_remote_move(&mail, &target).unwrap();
+        assert_eq!(source, "INBOX");
+        assert_eq!(validity, Some(7));
+        let moved = store.get_message(&id).unwrap().unwrap();
+        assert_eq!(moved.folder_id, target.id);
+        assert_eq!(moved.remote_uid, "PENDING-1");
+        assert!(store.unsent_flags("a").unwrap().is_empty());
+        assert!(store.begin_remote_move(&mail, &target).is_err());
+        assert!(store.begin_remote_move(&moved, &folder).is_err());
+
+        // A full sync may notice the change while the move is queued.
+        store.set_folder_uid_validity(&folder.id, 8).unwrap();
+        for reply in ["* OK [UIDVALIDITY 8] ok\r\n", ""] {
+            let (mut session, server) = scripted_session(vec![reply]);
+            let result = select_for_uid(&mut session, &source, validity).and_then(|_| {
+                move_selected_uid(&mut session, &target.remote_name, &mail.remote_uid)
+            });
+            assert!(result.is_err());
+            drop(session);
+            assert_eq!(server.take(), ["SELECT \"INBOX\""]);
+        }
     }
 
     #[test]

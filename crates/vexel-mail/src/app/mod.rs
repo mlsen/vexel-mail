@@ -952,20 +952,6 @@ impl MailApp {
         }
     }
 
-    pub(super) fn folder_remote_name(&self, folder_id: &str) -> String {
-        self.folders
-            .iter()
-            .find(|f| f.id == folder_id)
-            .map(|f| {
-                if f.remote_name.is_empty() {
-                    f.name.clone()
-                } else {
-                    f.remote_name.clone()
-                }
-            })
-            .unwrap_or_else(|| "INBOX".into())
-    }
-
     /// Forget the current selection on an explicit view change (folder, filter, account) so
     /// the reload shows the first mail of the new list.
     pub(super) fn reset_selection(&mut self) {

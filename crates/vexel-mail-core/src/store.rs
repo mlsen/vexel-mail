@@ -1211,16 +1211,32 @@ impl MailStore {
         Ok(())
     }
 
-    /// Marks a locally moved message as "remote move in flight": its old IMAP UID / Graph id
-    /// is only valid in the source folder, so further remote actions must not use it until the
-    /// worker has completed the server-side move.
-    pub fn mark_remote_pending(&self, message_id: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE messages SET remote_uid = 'PENDING-' || remote_uid
-             WHERE id = ?1 AND remote_uid NOT LIKE 'LOCAL-%' AND remote_uid NOT LIKE 'PENDING-%'",
-            params![message_id],
-        )?;
-        Ok(())
+    /// Move a cached mail and invalidate its remote id in one statement. No other
+    /// connection may ever see the old UID as an address in the target folder.
+    /// Return the source mailbox as it was when this particular mail was moved.
+    pub fn begin_remote_move(
+        &self,
+        msg: &Message,
+        target: &Folder,
+    ) -> Result<(String, Option<u32>)> {
+        self.conn
+            .query_row(
+                "UPDATE messages SET folder_id = ?1, remote_uid = 'PENDING-' || remote_uid
+             WHERE id = ?2 AND folder_id = ?3 AND remote_uid = ?4
+               AND remote_uid NOT LIKE 'LOCAL-%' AND remote_uid NOT LIKE 'PENDING-%'
+               AND account_id = (SELECT account_id FROM folders WHERE id = ?1 AND remote_name = ?5)
+             RETURNING (SELECT remote_name FROM folders WHERE id = ?3),
+                       (SELECT uid_validity FROM folders WHERE id = ?3)",
+                params![
+                    target.id,
+                    msg.id,
+                    msg.folder_id,
+                    msg.remote_uid,
+                    target.remote_name
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(Into::into)
     }
 
     /// Restores a message's folder and remote id, e.g. after a failed server-side move.

@@ -2693,7 +2693,7 @@ fn graph_get_all<T: for<'de> Deserialize<'de>>(
 }
 
 /// A cached mail the server does not know under this id: kept only locally (`LOCAL-…`) or
-/// with a move still in flight (`PENDING-…`), see `MailStore::mark_remote_pending`.
+/// with a move still in flight (`PENDING-…`), see `MailStore::begin_remote_move`.
 fn is_local_only_uid(remote_uid: &str) -> bool {
     remote_uid.starts_with("LOCAL-") || remote_uid.starts_with("PENDING-")
 }

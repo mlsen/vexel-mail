@@ -2254,23 +2254,8 @@ impl MailApp {
             let Some(tf) = self.store.folder_by_id(&to_folder_id).ok().flatten() else {
                 continue;
             };
-            if msg.folder_id == tf.id || self.store.move_message_to_folder(&id, &tf.id).is_err() {
-                continue;
-            }
-            if matches!(
-                msg.account_protocol,
-                ProtocolKind::Imap | ProtocolKind::Exchange365
-            ) {
-                let _ = self.store.mark_remote_pending(&id);
-                remote_moves.push(PendingMove {
-                    account_id: msg.account_id,
-                    message_id: msg.id,
-                    from_remote: self.folder_remote_name(&msg.folder_id),
-                    from_folder_id: msg.folder_id,
-                    to_folder_id: tf.id,
-                    to_remote: tf.remote_name,
-                    remote_uid: msg.remote_uid,
-                });
+            if let Some(mv) = PendingMove::start(&self.store, msg, &tf) {
+                remote_moves.push(mv);
             }
         }
         if !remote_moves.is_empty() {
