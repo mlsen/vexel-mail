@@ -276,6 +276,31 @@ fn encryption_can_be_switched_off_for_an_account_without_it() {
 }
 
 #[test]
+fn compose_tab_cycles_through_every_visible_field_in_both_directions() {
+    use FocusTarget::*;
+    let mut compose = ComposeState::new();
+    assert_eq!(compose.tab_target(ComposeSubject, false), ComposeBody);
+    assert_eq!(compose.tab_target(ComposeTo, true), ComposeBody);
+    compose.attach_path_open = true;
+    compose.schedule_open = true;
+    for pair in [
+        ComposeTo,
+        ComposeCc,
+        ComposeBcc,
+        ComposeSubject,
+        ComposeAttachPath,
+        ComposeBody,
+        ComposeSchedule,
+        ComposeTo,
+    ]
+    .windows(2)
+    {
+        assert_eq!(compose.tab_target(pair[0], false), pair[1]);
+        assert_eq!(compose.tab_target(pair[1], true), pair[0]);
+    }
+}
+
+#[test]
 fn a_recovered_message_keeps_its_schedule_until_explicitly_disabled() {
     let mut compose = ComposeState::new();
     compose.open_new(None, None);

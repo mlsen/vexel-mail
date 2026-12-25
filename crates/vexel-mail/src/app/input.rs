@@ -15,6 +15,19 @@ impl MailApp {
     /// ↑/↓ walk the recipient suggestions, Enter/Tab take the highlighted one, Esc hides them.
     /// Returns whether the key was used.
     pub(super) fn handle_autocomplete_key(&mut self, keysym: Keysym, shift: bool) -> bool {
+        // Normal input will look up the new text when rendering. Do not
+        // scan the address book once more for the text before this key.
+        if !matches!(
+            keysym,
+            Keysym::Up
+                | Keysym::Down
+                | Keysym::Return
+                | Keysym::KP_Enter
+                | Keysym::Tab
+                | Keysym::Escape
+        ) {
+            return false;
+        }
         let raw = match self.focus {
             FocusTarget::ComposeTo => self.compose.to.text(),
             FocusTarget::ComposeCc => self.compose.cc.text(),
@@ -514,7 +527,13 @@ impl MailApp {
             if !ctrl && !alt && self.handle_autocomplete_key(keysym, shift) {
                 return;
             }
-            if keysym == Keysym::Escape {
+            // Let the optional field's own Cancelled event dismiss it first.
+            if keysym == Keysym::Escape
+                && !matches!(
+                    self.focus,
+                    FocusTarget::ComposeSchedule | FocusTarget::ComposeAttachPath
+                )
+            {
                 self.request_close_compose();
                 return;
             }
@@ -522,23 +541,7 @@ impl MailApp {
                 let backwards = shift || keysym == Keysym::ISO_Left_Tab;
                 self.compose.ac_index = None;
                 self.compose.ac_dismissed = false;
-                self.focus = if backwards {
-                    match self.focus {
-                        FocusTarget::ComposeTo => FocusTarget::ComposeBody,
-                        FocusTarget::ComposeCc => FocusTarget::ComposeTo,
-                        FocusTarget::ComposeBcc => FocusTarget::ComposeCc,
-                        FocusTarget::ComposeSubject => FocusTarget::ComposeBcc,
-                        _ => FocusTarget::ComposeSubject,
-                    }
-                } else {
-                    match self.focus {
-                        FocusTarget::ComposeTo => FocusTarget::ComposeCc,
-                        FocusTarget::ComposeCc => FocusTarget::ComposeBcc,
-                        FocusTarget::ComposeBcc => FocusTarget::ComposeSubject,
-                        FocusTarget::ComposeSubject => FocusTarget::ComposeBody,
-                        _ => FocusTarget::ComposeTo,
-                    }
-                };
+                self.focus = self.compose.tab_target(self.focus, backwards);
                 self.dirty = true;
                 return;
             }

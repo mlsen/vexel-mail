@@ -826,6 +826,25 @@ pub fn autocomplete_matches<'a>(contacts: &'a [Contact], raw_text: &str) -> Vec<
 }
 
 impl ComposeState {
+    /// Tab follows the visible fields top to bottom, including the optional
+    /// attachment path above the body and the send time below it.
+    pub fn tab_target(&self, current: FocusTarget, backwards: bool) -> FocusTarget {
+        use FocusTarget::*;
+        let mut order = vec![ComposeTo, ComposeCc, ComposeBcc, ComposeSubject];
+        if self.attach_path_open {
+            order.push(ComposeAttachPath);
+        }
+        order.push(ComposeBody);
+        if self.schedule_open {
+            order.push(ComposeSchedule);
+        }
+        match order.iter().position(|&field| field == current) {
+            Some(i) if backwards => order[(i + order.len() - 1) % order.len()],
+            Some(i) => order[(i + 1) % order.len()],
+            Option::None => ComposeTo,
+        }
+    }
+
     pub fn new() -> Self {
         let mut to = TextInput::new();
         to.focused = false;
