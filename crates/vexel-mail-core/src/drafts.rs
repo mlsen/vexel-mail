@@ -139,6 +139,7 @@ impl MailStore {
             draft.in_reply_to = draft.in_reply_to.or(note.in_reply_to);
             draft.sign = note.sign;
             draft.html_signature = note.html_signature;
+            draft.schedule_input = note.schedule_input;
         }
         Ok(draft)
     }
@@ -294,6 +295,7 @@ mod tests {
             sign: true,
             encrypt: true,
             html_signature: Some("/home/x/sig.html".into()),
+            schedule_input: Some("29.12.2026 10:15".into()),
         }
     }
 
@@ -409,6 +411,7 @@ mod tests {
         assert_eq!(back.body_text, msg.body_text);
         assert!(back.sign);
         assert_eq!(back.html_signature.as_deref(), Some("/home/x/sig.html"));
+        assert_eq!(back.schedule_input.as_deref(), Some("29.12.2026 10:15"));
         assert_eq!(back.draft_id.as_deref(), Some(msg.id.as_str()));
 
         let found = store.draft_by_key(&orig.account_id, "draft@x.de").unwrap();

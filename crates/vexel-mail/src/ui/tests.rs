@@ -276,6 +276,30 @@ fn encryption_can_be_switched_off_for_an_account_without_it() {
 }
 
 #[test]
+fn a_recovered_message_keeps_its_schedule_until_explicitly_disabled() {
+    let mut compose = ComposeState::new();
+    compose.open_new(None, None);
+    compose.subject.set_text("Termin");
+    compose.mark_pristine();
+    compose.schedule_open = true;
+    compose.schedule_input.set_text("29.12.2026 10:15");
+    let saved = compose.to_draft(None);
+    assert!(compose.has_unsaved(&saved));
+    let autosave = serde_json::to_string(&saved).unwrap();
+    compose.restore_draft(&serde_json::from_str(&autosave).unwrap(), None);
+    assert!(compose.schedule_open);
+    assert_eq!(compose.schedule_input.text(), "29.12.2026 10:15");
+    compose.schedule_input.clear();
+    assert_eq!(compose.to_draft(None).schedule_input.as_deref(), Some(""));
+    compose.schedule_open = false;
+    assert_eq!(compose.to_draft(None).schedule_input, None);
+    compose.restore_draft(&saved, None);
+    compose.open_new(None, None);
+    assert!(!compose.schedule_open);
+    assert!(compose.schedule_input.text().is_empty());
+}
+
+#[test]
 fn compose_body_survives_empty_selection_then_backspace() {
     // Shift+End at the end of the line leaves anchor == cursor; Backspace then shortened
     // the line below the stale anchor and the next insert panicked in `drain`.

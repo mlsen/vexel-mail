@@ -916,6 +916,10 @@ pub struct OutgoingDraft {
     /// rendering, if that is still in the body.
     #[serde(default)]
     pub html_signature: Option<String>,
+    /// Scheduling field while editing, including unfinished input. Only
+    /// an explicit send action converts this into an outbox deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_input: Option<String>,
 }
 
 impl OutgoingDraft {

@@ -875,6 +875,9 @@ impl ComposeState {
         self.subject.text().hash(&mut h);
         self.body.text().hash(&mut h);
         self.attachments.hash(&mut h);
+        self.schedule_open
+            .then(|| self.schedule_input.text())
+            .hash(&mut h);
         (self.sign, self.encrypt).hash(&mut h);
         h.finish()
     }
@@ -932,6 +935,8 @@ impl ComposeState {
         self.attachments.clear();
         self.attach_path_open = false;
         self.attach_path_input.clear();
+        self.schedule_open = false;
+        self.schedule_input.clear();
         self.in_reply_to = None;
         self.draft_id = None;
         self.reply_to = None;
@@ -969,6 +974,10 @@ impl ComposeState {
         self.draft_id = draft.draft_id.clone();
         self.reply_to = draft.reply_to.clone();
         self.html_signature = draft.html_signature.clone();
+        if let Some(raw) = &draft.schedule_input {
+            self.schedule_open = true;
+            self.schedule_input.set_text(raw);
+        }
         self.sign = draft.sign;
         self.encrypt = draft.encrypt;
     }
@@ -998,6 +1007,9 @@ impl ComposeState {
                 .or_else(|| account?.signature_html_file.clone()),
             sign: self.sign,
             encrypt: self.encrypt,
+            schedule_input: self
+                .schedule_open
+                .then(|| self.schedule_input.text().to_owned()),
         }
     }
 
@@ -2381,7 +2393,7 @@ impl MailRenderer {
             canvas.fill_rounded_rect(send_r.x, send_r.y, send_r.w, send_r.h, 5.0 * s, c_accent);
             text.draw_text(
                 canvas,
-                &if compose.schedule_open && !compose.schedule_input.text().trim().is_empty() {
+                &if compose.schedule_open {
                     t("mail.ui.compose.schedule_send")
                 } else {
                     t("mail.ui.compose.send")

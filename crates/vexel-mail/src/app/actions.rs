@@ -441,12 +441,19 @@ impl MailApp {
         }
         let Some(FailedDraft {
             outbox_id,
-            draft,
+            mut draft,
             send_at,
         }) = self.failed_drafts.pop_front()
         else {
             return;
         };
+        // Store the original deadline before removing the outbox entry.
+        // A restart while editing must not turn a scheduled mail into an
+        // immediate send. A past deadline will require a new time.
+        if let Some(at) = send_at {
+            draft.schedule_input =
+                Some(datetime_field_text(at.with_timezone(&Local).naive_local()));
+        }
         if let Some(id) = outbox_id {
             let taken = take_from_outbox(&self.store, &id, || write_compose_autosave(&draft));
             self.reload_from_store();
@@ -460,13 +467,6 @@ impl MailApp {
             .find(|a| a.id == draft.account_id)
             .cloned();
         self.compose.restore_draft(&draft, account.as_ref());
-        // A scheduled mail taken back for editing keeps its send time.
-        if let Some(at) = send_at.filter(|at| *at > Utc::now()) {
-            self.compose.schedule_open = true;
-            self.compose
-                .schedule_input
-                .set_text(datetime_field_text(at.with_timezone(&Local).naive_local()));
-        }
         self.focus = FocusTarget::ComposeBody;
         self.dirty = true;
     }
@@ -687,7 +687,7 @@ impl MailApp {
                 return;
             }
         }
-        if self.compose.schedule_open && !self.compose.schedule_input.text().trim().is_empty() {
+        if self.compose.schedule_open {
             let raw = self.compose.schedule_input.text().trim().to_string();
             let Some(ndt) = parse_local_datetime(&raw) else {
                 self.set_status(t("mail.app.status.schedule_invalid"));
