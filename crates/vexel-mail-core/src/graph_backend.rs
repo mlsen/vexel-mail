@@ -10,8 +10,8 @@ use serde_json::json;
 use tracing::{debug, info, warn};
 
 use crate::backend::{
-    attachment_dir_name, mail_arrives_in, prune_vanished_folders, save_attachment,
-    sync_limit_for_role, SyncSummary,
+    attachment_digest, attachment_dir_name, mail_arrives_in, prune_vanished_folders,
+    save_attachment, sync_limit_for_role, SyncSummary,
 };
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
@@ -292,6 +292,8 @@ struct GraphFlag {
 struct AttachmentsResponse {
     #[serde(default)]
     value: Vec<GraphAttachment>,
+    #[serde(rename = "@odata.nextLink", default)]
+    next_link: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,6 +313,113 @@ struct GraphAttachment {
     is_inline: Option<bool>,
     #[serde(rename = "contentBytes", default)]
     content_bytes: Option<String>,
+}
+
+/// Consume one attachment page at a time: file contents can be large, and
+/// a failure on any page means that the mail must be retried as a whole.
+fn cache_graph_attachments(
+    url: &str,
+    local_msg_id: &str,
+    attachments_dir: &Path,
+    is_draft: bool,
+    mut page: impl FnMut(&str) -> std::result::Result<AttachmentsResponse, GraphError>,
+    mut download: impl FnMut(&str) -> std::result::Result<Vec<u8>, GraphError>,
+) -> std::result::Result<(Vec<Attachment>, Option<MeetingInvite>), GraphError> {
+    let mut out = Vec::new();
+    let mut invite: Option<MeetingInvite> = None;
+    let dir = attachment_dir_name(local_msg_id);
+    let mut next = Some(url.to_string());
+    let mut pages = 0;
+    while let Some(page_url) = next.take() {
+        pages += 1;
+        if pages > 100 {
+            return Err(GraphError {
+                status: None,
+                message: "incomplete attachment listing".into(),
+            });
+        }
+        let resp = page(&page_url)?;
+        next = resp.next_link;
+        for ga in resp.value {
+            let idx = out.len();
+            if ga.is_inline.unwrap_or(false) {
+                continue;
+            }
+            let mut filename = ga
+                .name
+                .as_deref()
+                .map(sanitize_filename)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    tf(
+                        "mail.core.attachment_numbered_name",
+                        &[("n", &(idx + 1).to_string())],
+                    )
+                });
+            let mut mime_type = ga
+                .content_type
+                .filter(|ct| !ct.is_empty())
+                .unwrap_or_else(|| "application/octet-stream".into());
+            let mut size_bytes = ga.size.unwrap_or(0);
+            let mut local_path = None;
+
+            let content = match ga.content_bytes {
+                Some(b64) => BASE64_STD.decode(b64.trim()).ok(),
+                // A link to a file in the cloud: there is nothing to download.
+                None if ga.odata_type.ends_with("referenceAttachment") => None,
+                // A forwarded mail, appointment or contact: its content is only given out
+                // as a file.
+                None => {
+                    let url = format!("{url}/{}/$value", ga.id);
+                    match download(&url) {
+                        Ok(bytes) => {
+                            if ga.odata_type.ends_with("itemAttachment") {
+                                let (mime, ext) = item_file_type(&bytes);
+                                mime_type = mime.into();
+                                if !filename.to_ascii_lowercase().ends_with(ext) {
+                                    filename = sanitize_filename(&format!("{filename}{ext}"));
+                                }
+                            }
+                            Some(bytes)
+                        }
+                        Err(err) if err.is_final() => {
+                            warn!(error = %err.message, "attachment content is not available");
+                            None
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            };
+            if let Some(bytes) = content {
+                size_bytes = bytes.len() as u64;
+                if invite.is_none()
+                    && (mime_type.eq_ignore_ascii_case("text/calendar")
+                        || filename.to_ascii_lowercase().ends_with(".ics"))
+                {
+                    if let Ok(ics_str) = std::str::from_utf8(&bytes) {
+                        invite = parse_ics_invite(ics_str);
+                    }
+                }
+                // Keep the files used by an open compose window unchanged when a
+                // draft is refreshed with a different version of the same file.
+                let path = if is_draft {
+                    attachments_dir.join(format!("{dir}:{}", attachment_digest(&bytes)))
+                } else {
+                    attachments_dir.join(&dir)
+                };
+                local_path = save_attachment(&path, idx, &filename, &bytes);
+            }
+
+            out.push(Attachment {
+                id: format!("{local_msg_id}:att:{idx}"),
+                filename,
+                mime_type,
+                size_bytes,
+                local_path,
+            });
+        }
+    }
+    Ok((out, invite))
 }
 
 /// Fetches the signed-in user's profile (`displayName` & email) via `GET /v1.0/me`.
@@ -747,7 +856,12 @@ impl GraphBackend {
     ) -> Result<usize> {
         let mut completed = 0;
         for (msg_id, remote_id) in store.attachments_missing(&folder.id)? {
-            match self.fetch_and_cache_attachments(&remote_id, &msg_id, attachments_dir) {
+            match self.fetch_and_cache_attachments(
+                &remote_id,
+                &msg_id,
+                attachments_dir,
+                folder.role == FolderRole::Drafts,
+            ) {
                 Ok((attachments, invite)) => {
                     let crypto = crate::crypto::crypto_hint_from_attachments(&attachments);
                     store.complete_attachments(
@@ -803,7 +917,7 @@ impl GraphBackend {
             let unread = !gm.is_read.unwrap_or(true);
             let flagged = gm.flag.as_ref().is_some_and(GraphFlag::is_set);
             if let Some((local_id, prev_unread, prev_flagged, html_synced)) = existing.get(&gm.id) {
-                if *html_synced {
+                if *html_synced && folder.role != FolderRole::Drafts {
                     if *prev_unread != unread || *prev_flagged != flagged {
                         let _ = store.update_flags(local_id, unread, flagged);
                         summary.updated += 1;
@@ -1068,16 +1182,20 @@ impl GraphBackend {
         let mut attachments_failed = false;
         let mut invite: Option<MeetingInvite> = None;
         if gm.has_attachments.unwrap_or(false) {
-            // Delta updates (read/flag changes) re-deliver the message; attachments never
-            // change, so reuse the cached ones instead of re-downloading every contentBytes.
-            let cached = store
-                .get_message(&msg_id)?
-                .filter(|m| !m.attachments.is_empty());
+            // A draft edited on another device keeps its Graph id while its files
+            // change. Only received and sent messages can reuse the old attachments.
+            let cached = if is_draft {
+                None
+            } else {
+                store
+                    .get_message(&msg_id)?
+                    .filter(|m| !m.attachments.is_empty())
+            };
             if let Some(prev) = cached {
                 attachments = prev.attachments;
                 invite = prev.invite;
             } else {
-                match self.fetch_and_cache_attachments(&gm.id, &msg_id, attachments_dir) {
+                match self.fetch_and_cache_attachments(&gm.id, &msg_id, attachments_dir, is_draft) {
                     Ok((atts, parsed_inv)) => {
                         attachments = atts;
                         invite = parsed_inv;
@@ -1133,89 +1251,18 @@ impl GraphBackend {
         remote_msg_id: &str,
         local_msg_id: &str,
         attachments_dir: &Path,
+        is_draft: bool,
     ) -> std::result::Result<(Vec<Attachment>, Option<MeetingInvite>), GraphError> {
         let base = self.base.as_str();
         let url = format!("{base}/me/messages/{remote_msg_id}/attachments");
-        let resp: AttachmentsResponse = graph_get_json_status(&url, &self.access_token)?;
-        let mut out = Vec::new();
-        let mut invite: Option<MeetingInvite> = None;
-        let dir = attachments_dir.join(attachment_dir_name(local_msg_id));
-
-        for (idx, ga) in resp.value.into_iter().enumerate() {
-            if ga.is_inline.unwrap_or(false) {
-                continue;
-            }
-            let mut filename = ga
-                .name
-                .as_deref()
-                .map(sanitize_filename)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    tf(
-                        "mail.core.attachment_numbered_name",
-                        &[("n", &(idx + 1).to_string())],
-                    )
-                });
-            let mut mime_type = ga
-                .content_type
-                .filter(|ct| !ct.is_empty())
-                .unwrap_or_else(|| "application/octet-stream".into());
-            let mut size_bytes = ga.size.unwrap_or(0);
-            let mut local_path = None;
-
-            let content = match ga.content_bytes {
-                Some(b64) => BASE64_STD.decode(b64.trim()).ok(),
-                // A link to a file in the cloud: there is nothing to download.
-                None if ga.odata_type.ends_with("referenceAttachment") => None,
-                // A forwarded mail, appointment or contact: its content is only given out
-                // as a file.
-                None => {
-                    let url = format!("{url}/{}/$value", ga.id);
-                    match graph_get_bytes(&url, &self.access_token) {
-                        Ok(bytes) => {
-                            if ga.odata_type.ends_with("itemAttachment") {
-                                let (mime, ext) = item_file_type(&bytes);
-                                mime_type = mime.into();
-                                if !filename.to_ascii_lowercase().ends_with(ext) {
-                                    filename = sanitize_filename(&format!("{filename}{ext}"));
-                                }
-                            }
-                            Some(bytes)
-                        }
-                        Err(err) if err.is_final() => {
-                            warn!(error = %err.message, "attachment content is not available");
-                            None
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            };
-            if let Some(bytes) = content {
-                size_bytes = bytes.len() as u64;
-                if invite.is_none()
-                    && (mime_type.eq_ignore_ascii_case("text/calendar")
-                        || filename.to_ascii_lowercase().ends_with(".ics"))
-                {
-                    if let Ok(ics_str) = std::str::from_utf8(&bytes) {
-                        invite = parse_ics_invite(ics_str);
-                    }
-                }
-                local_path = save_attachment(&dir, idx, &filename, &bytes);
-            }
-
-            out.push(Attachment {
-                id: if ga.id.is_empty() {
-                    format!("{local_msg_id}:att:{idx}")
-                } else {
-                    ga.id
-                },
-                filename,
-                mime_type,
-                size_bytes,
-                local_path,
-            });
-        }
-        Ok((out, invite))
+        cache_graph_attachments(
+            &url,
+            local_msg_id,
+            attachments_dir,
+            is_draft,
+            |page| graph_get_json_status(page, &self.access_token),
+            |item| graph_get_bytes(item, &self.access_token),
+        )
     }
 
     /// Sends read and flagged states set here to the server and notes in `store` which of them
@@ -3206,6 +3253,54 @@ mod tests {
         assert_eq!(b.sender_email, "anna@example.com");
         assert!(cached("GONE").is_none());
         assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn all_attachment_pages_are_cached_and_edited_drafts_get_separate_copies() {
+        let dir = std::env::temp_dir().join(format!("vexel-graph-{}", uuid::Uuid::new_v4()));
+        let fetch = |text: &str, fail_late: bool| {
+            cache_graph_attachments(
+                "page-1",
+                "m:draft",
+                &dir,
+                true,
+                |url| {
+                    let value = match url {
+                        "page-1" => json!({
+                            "value": [{"id":"a", "name":"plan.pdf", "contentBytes": BASE64_STD.encode(text)}],
+                            "@odata.nextLink": "page-2"
+                        }),
+                        "page-2" if fail_late => {
+                            return Err(GraphError {
+                                status: Some(503),
+                                message: "offline".into(),
+                            })
+                        }
+                        "page-2" => json!({
+                            "value": [{"id":"b", "name":"plan.pdf"}],
+                        }),
+                        _ => panic!("unexpected page {url}"),
+                    };
+                    Ok(serde_json::from_value(value).unwrap())
+                },
+                |url| {
+                    assert_eq!(url, "page-1/b/$value");
+                    Ok(b"other".to_vec())
+                },
+            )
+        };
+        let (before, _) = fetch("old", false).unwrap();
+        let (after, _) = fetch("new", false).unwrap();
+        assert_eq!((before.len(), after.len()), (2, 2));
+        assert_ne!(before[0].id, before[1].id);
+        assert!(fetch("changed again", true).is_err());
+        let text =
+            |file: &Attachment| fs::read_to_string(file.local_path.as_ref().unwrap()).unwrap();
+        assert_eq!(text(&before[0]), "old");
+        assert_eq!(text(&after[0]), "new");
+        assert_eq!(text(&after[1]), "other");
+        assert_eq!(after[0].filename, "plan.pdf");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

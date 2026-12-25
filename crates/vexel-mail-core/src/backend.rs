@@ -26,10 +26,16 @@ pub(crate) fn attachment_dir_name(message_id: &str) -> String {
     if name == message_id {
         return name;
     }
+    format!("{name}:{}", attachment_digest(message_id.as_bytes()))
+}
+
+/// Distinguish files with the same name or truncated identifiers in the cache.
+pub(crate) fn attachment_digest(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(message_id.as_bytes());
-    let suffix: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{name}:{suffix}")
+    Sha256::digest(data)[..12]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Keep same-named files apart without changing the name a forward or
