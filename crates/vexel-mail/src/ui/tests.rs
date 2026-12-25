@@ -2051,7 +2051,7 @@ fn bench_frames() {
 #[ignore = "prints timings, asserts nothing"]
 fn bench_layouts() {
     use std::time::Instant;
-    let mut fx = Fixture::mailbox();
+    let fx = Fixture::mailbox();
     let mut stage = Stage::new(1600, 900);
     let sentence = "Sehr geehrte Damen und Herren, anbei erhalten Sie die gewünschten Unterlagen für das nächste Quartal. ";
     let long = sentence.repeat(3);
@@ -2088,9 +2088,9 @@ fn bench_layouts() {
         "compose keystroke, one 3000-char paragraph: {:.1} ms",
         t.elapsed().as_secs_f64() * 200.0
     );
-    stage.compose.open = false;
-    // Keep an equally long case with distinct sentences: repeated prose alone
-    // does not show the cost of wrapping previously unseen text.
+    // Distinguish repeated text, unique sentences and entirely new words.
+    // Warm up the chrome on an unrelated mail in each run, so no case can
+    // reuse words, rows or layouts from a previous one.
     let varied = (0..180)
         .map(|n| sentence.replace("Quartal", &format!("#{n:06}")))
         .collect::<String>();
@@ -2098,13 +2098,19 @@ fn bench_layouts() {
         ("short", long.repeat(10)),
         ("repeated", long.repeat(60)),
         ("numbered", varied),
+        (
+            "unique",
+            (0..1890).map(|n| format!("Wort{n:05} ")).collect(),
+        ),
     ] {
-        let mut sel = fx.selected.clone().unwrap();
+        let mut fx = Fixture::mailbox();
+        let mut stage = Stage::new(1600, 900);
+        stage.render(&fx.input());
+        let sel = fx.selected.as_mut().unwrap();
         sel.id = id.into();
         sel.body_html = None;
         let (size, chars) = (body.len(), body.chars().count());
         sel.body_text = body;
-        fx.selected = Some(sel);
         let t = Instant::now();
         stage.render(&fx.input());
         eprintln!(
@@ -2251,6 +2257,101 @@ fn compose_reuses_unchanged_sections_of_a_long_paragraph() {
     stage.compose.open = false;
     stage.render(&fx.input());
     assert!(stage.renderer.compose_wrap_probes.is_empty());
+}
+
+#[test]
+fn reader_prose_wrap_matches_whole_row_shaping() {
+    let mut text = TextEngine::new();
+    let theme = default_fallback_theme();
+    let style = TextStyle {
+        font_family: Some(theme.typography.ui_font.as_str()),
+        size: 14.72,
+        ..TextStyle::default()
+    };
+    let prose = "Grüße aus Köln, weitere Unterlagen für das nächste Quartal. ".repeat(6);
+    let complex = "Grüße A\u{301}ß مرحبا 中文 👩‍👩‍👧‍👦 Straße ".repeat(5);
+    let long_url = format!(
+        "{}https://example.org/{} Ende",
+        "Vorweg ".repeat(8),
+        "a".repeat(220)
+    );
+    let spaces = "  Eins  zwei drei   vier     fünf. ".repeat(8);
+    let edge = text.measure_width("Grüße aus Köln,", style);
+    // Compare every byte range to the editor's existing whole-row shaping.
+    for (line, width) in [
+        (&prose, 215.0),
+        (&prose, edge),
+        (&prose, edge - 0.1),
+        (&prose, edge + 0.1),
+        (&prose, 720.0),
+        (&complex, 260.0),
+        (&long_url, 175.0),
+        (&spaces, 180.0),
+    ] {
+        let expected =
+            wrap_line_with_probes(&mut text, line, width, style, Some(&mut HashMap::new()));
+        let rows = wrap_line_segments(&mut text, line, width, style);
+        assert_eq!(rows, expected, "width {width}, text {line}");
+    }
+}
+
+#[test]
+fn reader_long_prose_keeps_selection_links_and_image_controls() {
+    let mut fx = Fixture::mailbox();
+    let msg = fx.selected.as_mut().unwrap();
+    let text = "Grüße aus Köln, weitere Unterlagen für das nächste Quartal. ".repeat(32);
+    let url = "https://example.org/detail";
+    let image = "https://example.org/banner.png";
+    msg.body_html = Some(format!(
+        r#"<p>{text}</p><p><a href="{url}">Details</a></p><img src="{image}" alt="Banner"/>"#
+    ));
+    msg.body_text.clear();
+    let mut stage = Stage::new(1200, 820);
+    let mut input = fx.input();
+    stage.render(&input);
+    assert_eq!(stage.renderer.reader_image_urls(), [image]);
+    assert!(stage
+        .renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::LoadRemoteImages));
+    let matches = stage.renderer.reader_find_matches("grüße");
+    assert_eq!(matches.len(), 32);
+    let first = &matches[0];
+    let last = &matches[2];
+    assert!(last.y_off > first.y_off);
+    let selection = ReaderSelection {
+        anchor: ReaderPos {
+            block: first.block,
+            byte: first.start,
+        },
+        focus: ReaderPos {
+            block: last.block,
+            byte: last.end,
+        },
+    };
+    assert_eq!(
+        stage.renderer.reader_selected_text(selection).as_deref(),
+        Some(&text[..last.end])
+    );
+    input.reader_selection = Some(selection);
+    input.reader_scroll = stage.renderer.reader_max_scroll;
+    stage.render(&input);
+    assert!(stage
+        .renderer
+        .hits
+        .iter()
+        .any(|(_, h)| matches!(h, UiHit::OpenUrl(u) if u == url)));
+    input.reader_scroll = 0.0;
+    input.remote_images_allowed = true;
+    input.remote_images_rev += 1;
+    stage.render(&input);
+    assert_eq!(stage.renderer.reader_image_urls(), [image]);
+    assert!(!stage
+        .renderer
+        .hits
+        .iter()
+        .any(|(_, h)| *h == UiHit::LoadRemoteImages));
 }
 
 #[test]
