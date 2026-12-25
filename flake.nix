@@ -96,6 +96,7 @@
               rust-analyzer
               pkg-config
               git
+              util-linux # flock for dev/cargo-local
               sqlite
               xdg-utils
               desktop-file-utils
