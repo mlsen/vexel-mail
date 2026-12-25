@@ -597,7 +597,8 @@ impl ImapBackend {
         summary.updated += updated;
 
         // More may have arrived since the last round than the window shows.
-        let first_new = match store.folder_flag_sync(&folder.id)?.uid_next {
+        let previous = store.folder_flag_sync(&folder.id)?;
+        let first_new = match previous.uid_next {
             Some(next) => Some(next),
             // Not recorded yet: what is newer than the newest cached mail.
             None => existing
@@ -616,12 +617,27 @@ impl ImapBackend {
             );
         }
         missing_uids.sort_unstable_by(|a, b| b.cmp(a));
+        // A first sync or an older cache has no UIDNEXT yet. Save the oldest
+        // gap before writing any newer mail, even if this round stops midway
+        // through a batch or is capped at MAX_NEW_PER_SYNC.
+        if previous.uid_next.is_none() && !missing_uids.is_empty() {
+            store.set_folder_flag_sync(
+                &folder.id,
+                &FolderFlagSync {
+                    uid_next: missing_uids.last().copied(),
+                    ..previous
+                },
+            )?;
+        }
         let round = max_messages.max(MAX_NEW_PER_SYNC);
-        let complete = missing_uids.len() <= round;
+        let requested = missing_uids.len();
         missing_uids.truncate(round);
 
         let stored =
             self.fetch_and_store(session, store, attachments_dir, folder, &missing_uids)?;
+        // A successful FETCH can still omit a body (e.g. expunged after
+        // SEARCH). Check again next round before advancing the cursor.
+        let complete = stored.len() == requested;
         summary.fetched += stored.len();
         if mail_arrives_in(folder.role) {
             let is_new = |uid: &u32| !existing.contains_key(&uid.to_string());
@@ -3429,6 +3445,47 @@ mod tests {
         assert_eq!(
             store.folder_flag_sync(&folder.id).unwrap().uid_next,
             Some(31)
+        );
+    }
+
+    #[test]
+    fn a_partial_download_keeps_the_gap_even_without_a_previous_uidnext() {
+        let (backend, store, folder) = cached_inbox(&[1]);
+        let select = "* 6 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 7] ok\r\n";
+        let flags = |uids: &[u32]| -> String {
+            uids.iter()
+                .map(|u| format!("* {u} FETCH (UID {u} FLAGS ())\r\n"))
+                .collect()
+        };
+        let sync = |old: &[u32], received: &[u32]| {
+            sync_against(
+                &backend,
+                &store,
+                &folder,
+                PLAIN,
+                vec![
+                    select.to_string(),
+                    flags(&[4, 5, 6]),
+                    flags(old),
+                    "* SEARCH 2 3\r\n".into(),
+                    bodies(received),
+                ],
+            )
+        };
+        // The server listed UID 2 but did not return its body. A UIDNEXT
+        // derived from the newest cached body now would skip it forever.
+        assert_eq!(sync(&[1], &[6, 5, 4, 3]).0.fetched, 4);
+        assert_eq!(
+            store.folder_flag_sync(&folder.id).unwrap().uid_next,
+            Some(2)
+        );
+        let (summary, seen) = sync(&[1, 3], &[2]);
+        assert_eq!(seen[3], "UID SEARCH UID 2:3 NOT DELETED");
+        assert_eq!(summary.fetched, 1);
+        assert_eq!(cached_uids(&store, &folder), ["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(
+            store.folder_flag_sync(&folder.id).unwrap().uid_next,
+            Some(7)
         );
     }
 
