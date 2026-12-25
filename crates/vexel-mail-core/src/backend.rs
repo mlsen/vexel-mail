@@ -1,4 +1,7 @@
+use std::path::Path;
+
 use crate::error::Result;
+use crate::mime::sanitize_filename;
 use crate::model::{Folder, FolderRole};
 use crate::store::MailStore;
 
@@ -14,6 +17,50 @@ pub struct SyncSummary {
 /// himself, and neither junk nor what someone has put away.
 pub fn mail_arrives_in(role: FolderRole) -> bool {
     matches!(role, FolderRole::Inbox | FolderRole::Custom)
+}
+
+/// Long IMAP folder names can push the UID beyond the file name limit.
+/// Keep such messages apart even when their shortened names coincide.
+pub(crate) fn attachment_dir_name(message_id: &str) -> String {
+    let name = sanitize_filename(message_id);
+    if name == message_id {
+        return name;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(message_id.as_bytes());
+    let suffix: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{name}:{suffix}")
+}
+
+/// Keep same-named files apart without changing the name a forward or
+/// continued draft takes from the path. Decrypted files use a private runtime
+/// directory instead of the persistent attachment cache.
+pub(crate) fn save_attachment(
+    dir: &Path,
+    idx: usize,
+    filename: &str,
+    data: &[u8],
+) -> Option<String> {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let dir = dir.join(idx.to_string());
+    let target = dir.join(sanitize_filename(filename));
+    let write = || -> std::io::Result<()> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&target)?;
+        file.write_all(data)
+    };
+    write().ok().map(|()| target.to_string_lossy().into_owned())
 }
 
 /// How many of the newest mails of a folder the regular sync keeps current.
@@ -86,6 +133,24 @@ fn home_for_local_mails(gone: &Folder, listed: &[Folder]) -> Folder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachments_keep_their_names_without_overwriting_other_files() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("vexel-files-{}", uuid::Uuid::new_v4()));
+        let folder = "a".repeat(220);
+        let dir = |uid| base.join(attachment_dir_name(&format!("a:a:{folder}:{uid}")));
+        let one = save_attachment(&dir(1), 0, "plan.pdf", b"first").unwrap();
+        let two = save_attachment(&dir(1), 1, "plan.pdf", b"second").unwrap();
+        let three = save_attachment(&dir(2), 0, "../plan.pdf", b"third").unwrap();
+        for (file, expected) in [(one, "first"), (two, "second"), (three, "third")] {
+            assert_eq!(Path::new(&file).file_name().unwrap(), "plan.pdf");
+            assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0);
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn folders_gone_on_the_server_are_dropped_with_their_mails() {

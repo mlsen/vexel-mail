@@ -9,7 +9,10 @@ use serde::Deserialize;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::backend::{mail_arrives_in, prune_vanished_folders, sync_limit_for_role, SyncSummary};
+use crate::backend::{
+    attachment_dir_name, mail_arrives_in, prune_vanished_folders, save_attachment,
+    sync_limit_for_role, SyncSummary,
+};
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
 use crate::graph_auth::ensure_valid_access_token;
@@ -1136,7 +1139,7 @@ impl GraphBackend {
         let resp: AttachmentsResponse = graph_get_json_status(&url, &self.access_token)?;
         let mut out = Vec::new();
         let mut invite: Option<MeetingInvite> = None;
-        let dir = attachments_dir.join(sanitize_filename(local_msg_id));
+        let dir = attachments_dir.join(attachment_dir_name(local_msg_id));
 
         for (idx, ga) in resp.value.into_iter().enumerate() {
             if ga.is_inline.unwrap_or(false) {
@@ -1197,11 +1200,7 @@ impl GraphBackend {
                         invite = parse_ics_invite(ics_str);
                     }
                 }
-                let _ = fs::create_dir_all(&dir);
-                let target = dir.join(format!("{idx}-{filename}"));
-                if fs::write(&target, &bytes).is_ok() {
-                    local_path = Some(target.to_string_lossy().into_owned());
-                }
+                local_path = save_attachment(&dir, idx, &filename, &bytes);
             }
 
             out.push(Attachment {

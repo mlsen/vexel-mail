@@ -17,7 +17,10 @@ use native_tls::{TlsConnector, TlsStream};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::backend::{mail_arrives_in, prune_vanished_folders, sync_limit_for_role, SyncSummary};
+use crate::backend::{
+    attachment_dir_name, mail_arrives_in, prune_vanished_folders, save_attachment,
+    sync_limit_for_role, SyncSummary,
+};
 use crate::config::{AccountConfig, ImapAuthMode, TlsMode};
 use crate::error::{CoreError, Result};
 use crate::i18n::{t, tf, tnf};
@@ -846,17 +849,10 @@ impl ImapBackend {
 
                 let mut saved_attachments = Vec::new();
                 if !parsed.attachments.is_empty() {
-                    let msg_att_dir = attachments_dir.join(sanitize_filename(&msg_id));
-                    let _ = fs::create_dir_all(&msg_att_dir);
+                    let msg_att_dir = attachments_dir.join(attachment_dir_name(&msg_id));
                     for (idx, att) in parsed.attachments.into_iter().enumerate() {
-                        // Prefix the index: two parts named `image.png` must not overwrite
-                        // each other, and an empty name must not resolve to the directory.
-                        let target = msg_att_dir.join(format!("{idx}-{}", att.filename));
-                        let local_path = if fs::write(&target, &att.data).is_ok() {
-                            Some(target.to_string_lossy().into_owned())
-                        } else {
-                            None
-                        };
+                        let local_path =
+                            save_attachment(&msg_att_dir, idx, &att.filename, &att.data);
                         saved_attachments.push(Attachment {
                             id: format!("{msg_id}:att:{idx}"),
                             filename: att.filename,

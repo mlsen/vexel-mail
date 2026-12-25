@@ -8,17 +8,18 @@
 //! - Outgoing mails are signed and/or encrypted when they are built (`wrap_outgoing`).
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 
+use crate::backend::{attachment_dir_name, save_attachment};
 use crate::config::AccountConfig;
 use crate::error::{CoreError, Result};
 use crate::i18n::{t, tf};
-use crate::mime::{parse_rfc822, sanitize_filename};
+use crate::mime::parse_rfc822;
 use crate::model::{Attachment, CryptoInfo, CryptoKind, Message, SignatureCheck, SignatureStatus};
 
 const GPG_TIMEOUT: Duration = Duration::from_secs(20);
@@ -618,7 +619,7 @@ pub fn open_wrapped(msg: &Message) -> Result<OpenedMail> {
     }
 
     let parsed = parse_rfc822(&content);
-    let dir = private_dir(&sanitize_filename(&msg.id))?;
+    let dir = private_dir(&attachment_dir_name(&msg.id))?;
     let mut m = msg.clone();
     m.body_text = parsed.body_text;
     m.body_html = parsed.body_html;
@@ -636,10 +637,7 @@ pub fn open_wrapped(msg: &Message) -> Result<OpenedMail> {
         .into_iter()
         .enumerate()
         .map(|(idx, att)| {
-            let target = dir.join(format!("{idx}-{}", sanitize_filename(&att.filename)));
-            let local_path = write_private(&target, &att.data)
-                .ok()
-                .map(|_| target.to_string_lossy().into_owned());
+            let local_path = save_attachment(&dir, idx, &att.filename, &att.data);
             Attachment {
                 id: format!("{}:dec:{idx}", msg.id),
                 filename: att.filename,
@@ -655,17 +653,6 @@ pub fn open_wrapped(msg: &Message) -> Result<OpenedMail> {
     crypto.wrapped = false;
     m.crypto = Some(crypto.clone());
     Ok(OpenedMail { message: m, crypto })
-}
-
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(data)
 }
 
 fn pgp_decrypt(ciphertext: &[u8]) -> Result<(Vec<u8>, CryptoInfo)> {
@@ -855,6 +842,7 @@ pub fn encrypt(
 pub(crate) mod tests {
     use super::*;
     use crate::imap_backend::{build_mime_message, MimePurpose};
+    use std::path::Path;
 
     #[test]
     fn multipart_parts_keep_exact_bytes() {
