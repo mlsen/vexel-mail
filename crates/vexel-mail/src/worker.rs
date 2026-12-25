@@ -1048,7 +1048,8 @@ fn run_worker_loop(
             }
 
             WorkerCmd::OutboxSendItem { id } => {
-                let _ = store.outbox_due_now(&id);
+                // This explicit action bypasses the schedule only after a
+                // successful claim. A busy mail must keep its old schedule.
                 flush_outbox(
                     &store,
                     &mut accounts,
@@ -1071,7 +1072,11 @@ fn run_worker_loop(
                     .into_iter()
                     .find(|i| i.id == id);
                 match item {
-                    Some(item) if store.outbox_claim(&id, OUTBOX_CLAIM_LEASE).unwrap_or(false) => {
+                    Some(item)
+                        if store
+                            .outbox_claim_current(&item, OUTBOX_CLAIM_LEASE)
+                            .unwrap_or(false) =>
+                    {
                         let error = t("mail.worker.outbox.taken");
                         let _ = store.outbox_hold(&id, &error);
                         let send_at =
@@ -2440,7 +2445,7 @@ fn flush_outbox(
     };
     for item in items.into_iter().filter(|i| pick(i, now)) {
         if !store
-            .outbox_claim(&item.id, OUTBOX_CLAIM_LEASE)
+            .outbox_claim_current(&item, OUTBOX_CLAIM_LEASE)
             .unwrap_or(false)
         {
             continue;

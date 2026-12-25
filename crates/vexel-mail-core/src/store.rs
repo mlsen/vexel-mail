@@ -2349,11 +2349,38 @@ impl MailStore {
     /// claim that has not expired yet (or the mail is gone). The claim lapses after `lease`,
     /// so a process that died mid-send does not block the mail forever.
     pub fn outbox_claim(&self, id: &str, lease: chrono::Duration) -> Result<bool> {
+        self.claim_outbox_row(id, lease, None)
+    }
+
+    /// The GUI and daemon may both have listed the same due mail. Between
+    /// listing and claiming it, the other process could have put it on hold
+    /// for editing or already made an attempt. Do not send a stale snapshot.
+    pub fn outbox_claim_current(&self, item: &OutboxItem, lease: chrono::Duration) -> Result<bool> {
+        self.claim_outbox_row(&item.id, lease, Some(item))
+    }
+
+    fn claim_outbox_row(
+        &self,
+        id: &str,
+        lease: chrono::Duration,
+        item: Option<&OutboxItem>,
+    ) -> Result<bool> {
         let now = Utc::now();
         let n = self.conn.execute(
             "UPDATE outbox SET claimed_until = ?1
-             WHERE id = ?2 AND (claimed_until IS NULL OR claimed_until < ?3)",
-            params![(now + lease).to_rfc3339(), id, now.to_rfc3339()],
+             WHERE id = ?2 AND (claimed_until IS NULL OR claimed_until < ?3)
+               AND (?4 IS NULL OR (kind = ?4 AND attempts = ?5
+                   AND julianday(next_attempt_at) = julianday(?6)
+                   AND julianday(created_at) = julianday(?7)))",
+            params![
+                (now + lease).to_rfc3339(),
+                id,
+                now.to_rfc3339(),
+                item.map(|i| i.kind.as_db_str()),
+                item.map(|i| i.attempts),
+                item.map(|i| i.next_attempt_at.to_rfc3339()),
+                item.map(|i| i.created_at.to_rfc3339()),
+            ],
         )?;
         Ok(n == 1)
     }
@@ -3479,6 +3506,27 @@ pub(crate) mod tests {
         let msg = store.get_message("msg-1").unwrap().unwrap();
         store.set_unread(&msg.id, true).unwrap();
         assert!(store.rules_unchecked_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_outbox_snapshots_cannot_send_mail_held_for_editing_or_rescheduled() {
+        let store = MailStore::open_in_memory().unwrap();
+        let draft = OutgoingDraft::default();
+        let lease = chrono::Duration::minutes(10);
+        store.outbox_schedule("mail", &draft, Utc::now()).unwrap();
+        let old = store.outbox_list().unwrap().remove(0);
+        assert!(store.outbox_claim_current(&old, lease).unwrap());
+        store.outbox_hold("mail", "editing").unwrap();
+        assert!(!store.outbox_claim_current(&old, lease).unwrap());
+        store
+            .outbox_schedule("mail", &draft, Utc::now() + chrono::Duration::hours(2))
+            .unwrap();
+        assert!(!store.outbox_claim_current(&old, lease).unwrap());
+
+        let current = store.outbox_list().unwrap().remove(0);
+        assert!(store.outbox_claim_current(&current, lease).unwrap());
+        store.outbox_failed_again("mail", "offline").unwrap();
+        assert!(!store.outbox_claim_current(&current, lease).unwrap());
     }
 
     #[test]
