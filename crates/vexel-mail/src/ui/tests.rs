@@ -2053,7 +2053,8 @@ fn bench_layouts() {
     use std::time::Instant;
     let mut fx = Fixture::mailbox();
     let mut stage = Stage::new(1600, 900);
-    let long = "Sehr geehrte Damen und Herren, anbei erhalten Sie die gewünschten Unterlagen für das nächste Quartal. ".repeat(3);
+    let sentence = "Sehr geehrte Damen und Herren, anbei erhalten Sie die gewünschten Unterlagen für das nächste Quartal. ";
+    let long = sentence.repeat(3);
     // compose: reply with 500 quoted lines, one keystroke
     stage.compose.open_new(Some(&fx.accounts[0]), None);
     let quote = (0..500)
@@ -2088,17 +2089,26 @@ fn bench_layouts() {
         t.elapsed().as_secs_f64() * 200.0
     );
     stage.compose.open = false;
-    for n in [10usize, 60] {
+    // Keep an equally long case with distinct sentences: repeated prose alone
+    // does not show the cost of wrapping previously unseen text.
+    let varied = (0..180)
+        .map(|n| sentence.replace("Quartal", &format!("#{n:06}")))
+        .collect::<String>();
+    for (id, body) in [
+        ("short", long.repeat(10)),
+        ("repeated", long.repeat(60)),
+        ("numbered", varied),
+    ] {
         let mut sel = fx.selected.clone().unwrap();
-        sel.id = format!("long{n}");
+        sel.id = id.into();
         sel.body_html = None;
-        sel.body_text = long.repeat(n);
+        let (size, chars) = (body.len(), body.chars().count());
+        sel.body_text = body;
         fx.selected = Some(sel);
         let t = Instant::now();
         stage.render(&fx.input());
         eprintln!(
-            "reader open, one {}-char paragraph: {:.1} ms",
-            long.len() * n,
+            "reader open, {id}, {chars} chars ({size} bytes): {:.1} ms",
             t.elapsed().as_secs_f64() * 1000.0
         );
     }
