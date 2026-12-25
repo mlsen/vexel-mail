@@ -125,39 +125,35 @@ pub struct FolderFlagSync {
     pub flags_synced_at: Option<i64>,
 }
 
-/// Deletes the directories in `base` that `unused` picks by their name, unless they changed
-/// within `min_age`. Returns how many went.
-fn remove_old_dirs(
+/// Find stale attachment directories before querying the cache. Most starts
+/// have no outbox copies at all. Never follow links outside the cache.
+fn old_dirs(
     base: &Path,
     min_age: std::time::Duration,
-    unused: impl Fn(&str) -> bool,
-) -> Result<usize> {
+    ours: impl Fn(&str) -> bool,
+) -> Result<HashSet<String>> {
+    let mut candidates = HashSet::new();
     let entries = match fs::read_dir(base) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidates),
         Err(err) => return Err(err.into()),
     };
-    let mut removed = 0;
     for entry in entries.flatten() {
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if !is_dir || !unused(&entry.file_name().to_string_lossy()) {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !ours(&name) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
         let old_enough = entry
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= min_age));
-        if !old_enough {
-            continue;
-        }
-        match fs::remove_dir_all(entry.path()) {
-            Ok(()) => removed += 1,
-            Err(err) => {
-                tracing::warn!(dir = %entry.path().display(), error = %err, "could not remove old attachments")
-            }
+        if old_enough {
+            candidates.insert(name);
         }
     }
-    Ok(removed)
+    Ok(candidates)
 }
 
 /// `id, account_id, remote_id, display_name, email, phone, company, job_title, notes, source`
@@ -1056,32 +1052,24 @@ impl MailStore {
         in_use: &[String],
         min_age: std::time::Duration,
     ) -> Result<usize> {
-        let mut used: HashSet<String> = self
-            .texts("SELECT id FROM messages")?
-            .iter()
-            .map(|id| sanitize_filename(id))
-            .collect();
-        for path in self.attachment_paths()? {
-            if let Some(dir) = Path::new(&path)
-                .strip_prefix(attachments_dir)
-                .ok()
-                .and_then(|rest| rest.components().next())
-            {
-                used.insert(dir.as_os_str().to_string_lossy().into_owned());
+        let prefix = account_id.map(|id| sanitize_filename(&format!("{id}:")));
+        let mut dirs = old_dirs(attachments_dir, min_age, |name| match &prefix {
+            Some(prefix) => name.starts_with(prefix.as_str()),
+            None => name.contains(':'),
+        })?;
+        self.exclude_attachment_dirs(attachments_dir, &mut dirs)?;
+        if dirs.is_empty() {
+            return Ok(0);
+        }
+        // Legacy cache folders can exist without a recorded local path.
+        let mut stmt = self.conn.prepare("SELECT id FROM messages")?;
+        for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            dirs.remove(&sanitize_filename(&id?));
+            if dirs.is_empty() {
+                return Ok(0);
             }
         }
-        let mut drafts = self.draft_texts()?;
-        drafts.extend_from_slice(in_use);
-
-        let prefix = account_id.map(|id| sanitize_filename(&format!("{id}:")));
-        remove_old_dirs(attachments_dir, min_age, |name| {
-            let ours = match &prefix {
-                Some(prefix) => name.starts_with(prefix.as_str()),
-                // Every id has its account in front.
-                None => name.contains(':'),
-            };
-            ours && !used.contains(name) && !drafts.iter().any(|text| text.contains(name))
-        })
+        self.remove_unreferenced_dirs(attachments_dir, dirs, in_use, min_age)
     }
 
     /// Deletes the copies of attachments (`outbox_dir/<outbox id>/`) of mails that are no longer in
@@ -1094,17 +1082,20 @@ impl MailStore {
         in_use: &[String],
         min_age: std::time::Duration,
     ) -> Result<usize> {
-        let mut used = self.texts("SELECT id FROM outbox")?;
-        used.extend(self.draft_texts()?);
-        used.extend(self.attachment_paths()?);
-        used.extend_from_slice(in_use);
-        remove_old_dirs(outbox_dir, min_age, |name| {
+        let mut dirs = old_dirs(outbox_dir, min_age, |name| {
             // Waiting for a connection, for its send time or for the end of the undo window.
-            let ours = ["outbox-", "sched-", "undo-"]
+            ["outbox-", "sched-", "undo-"]
                 .iter()
-                .any(|kind| name.starts_with(kind));
-            ours && !used.iter().any(|text| text.contains(name))
-        })
+                .any(|kind| name.starts_with(kind))
+        })?;
+        if dirs.is_empty() {
+            return Ok(0);
+        }
+        for id in self.texts("SELECT id FROM outbox")? {
+            dirs.remove(&id);
+        }
+        self.exclude_attachment_dirs(outbox_dir, &mut dirs)?;
+        self.remove_unreferenced_dirs(outbox_dir, dirs, in_use, min_age)
     }
 
     fn texts(&self, sql: &str) -> Result<Vec<String>> {
@@ -1113,8 +1104,66 @@ impl MailStore {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    fn attachment_paths(&self) -> Result<Vec<String>> {
-        self.texts("SELECT local_path FROM attachments WHERE local_path IS NOT NULL")
+    /// Stream paths once, instead of holding a copy of every path and
+    /// searching the entire list for every outbox directory.
+    fn exclude_attachment_dirs(&self, base: &Path, dirs: &mut HashSet<String>) -> Result<()> {
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT local_path FROM attachments WHERE local_path IS NOT NULL")?;
+        for path in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let path = path?;
+            if let Some(name) = Path::new(&path)
+                .strip_prefix(base)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .and_then(|dir| dir.as_os_str().to_str())
+            {
+                dirs.remove(name);
+                if dirs.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_unreferenced_dirs(
+        &self,
+        base: &Path,
+        dirs: HashSet<String>,
+        in_use: &[String],
+        min_age: std::time::Duration,
+    ) -> Result<usize> {
+        if dirs.is_empty() {
+            return Ok(0);
+        }
+        let drafts = self.draft_texts()?;
+        let mut removed = 0;
+        for name in dirs {
+            if drafts.iter().chain(in_use).any(|text| text.contains(&name)) {
+                continue;
+            }
+            // The directory may have changed while reading the database.
+            let path = base.join(name);
+            let still_old = path.symlink_metadata().is_ok_and(|m| {
+                m.is_dir()
+                    && m.modified()
+                        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= min_age))
+            });
+            if !still_old {
+                continue;
+            }
+            match fs::remove_dir_all(&path) {
+                Ok(()) => removed += 1,
+                Err(err) => {
+                    tracing::warn!(dir = %path.display(), error = %err, "could not remove old attachments")
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Everything that may name the files of a draft kept here or of a mail in the outbox.
@@ -4224,6 +4273,45 @@ pub(crate) mod tests {
             .query_message_headers(&FolderSelection::UnifiedInbox, ListFilter::All, "50,10")
             .unwrap();
         assert!(hits.iter().all(|(m, _)| m.id != id));
+    }
+
+    #[test]
+    fn cleaning_an_empty_or_fully_referenced_cache_skips_the_messages_table() {
+        // A missing table catches even an attempted scan on the fast path.
+        let store = MailStore {
+            conn: Connection::open_in_memory().unwrap(),
+        };
+        let dir = std::env::temp_dir().join(format!("vexel-no-scan-{}", Uuid::new_v4()));
+        let sweep = || {
+            store
+                .remove_unused_attachments(&dir, None, &[], std::time::Duration::ZERO)
+                .unwrap()
+        };
+        assert_eq!(sweep(), 0);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            store
+                .remove_unused_outbox_files(&dir, &[], std::time::Duration::ZERO)
+                .unwrap(),
+            0
+        );
+        let file = dir.join("a:inbox:1").join("0").join("plan.pdf");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"preserved").unwrap();
+        store
+            .conn
+            .execute_batch("CREATE TABLE attachments (local_path TEXT)")
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO attachments VALUES (?1)",
+                [file.to_string_lossy()],
+            )
+            .unwrap();
+        assert_eq!(sweep(), 0);
+        assert_eq!(fs::read(&file).unwrap(), b"preserved");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
