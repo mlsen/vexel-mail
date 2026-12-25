@@ -533,10 +533,31 @@ impl ImapBackend {
         // Every UID the window lists, those flagged \Deleted included.
         let mut window_uids: Vec<u32> = Vec::new();
 
-        for item in headers.iter() {
-            let Some(uid) = item.uid else {
-                continue;
-            };
+        // A server can interleave unrelated flag updates with the requested
+        // sequence range. Only a complete, unambiguous window proves which
+        // messages have disappeared. Do not advance the cursor on a gap.
+        let mut by_sequence = std::collections::BTreeMap::new();
+        for item in headers
+            .iter()
+            .filter(|item| (start..=exists).contains(&item.message))
+        {
+            let Some(uid) = item.uid else { continue };
+            if by_sequence
+                .insert(item.message, (uid, item))
+                .is_some_and(|(previous, _)| previous != uid)
+            {
+                return Ok((summary, false));
+            }
+        }
+        if by_sequence.len() != (exists - start + 1) as usize
+            || !by_sequence
+                .values()
+                .map(|(uid, _)| *uid)
+                .is_sorted_by(|a, b| a < b)
+        {
+            return Ok((summary, false));
+        }
+        for (uid, item) in by_sequence.into_values() {
             min_uid = min_uid.min(uid);
             window_uids.push(uid);
             if item.flags().iter().any(|f| matches!(f, Flag::Deleted)) {
@@ -860,6 +881,7 @@ impl ImapBackend {
                 .uid_fetch(&uid_set, "(UID FLAGS BODY.PEEK[])")
                 .map_err(|e| CoreError::Backend(format!("IMAP UID FETCH failed: {e}")))?;
 
+            let mut pending: HashSet<_> = chunk.iter().copied().collect();
             for fetch in fetches.iter() {
                 let Some(uid) = fetch.uid else {
                     continue;
@@ -867,6 +889,10 @@ impl ImapBackend {
                 let Some(raw_body) = fetch.body() else {
                     continue;
                 };
+                if !pending.remove(&uid) {
+                    // Neither a repeated nor an unsolicited body fills another UID's gap.
+                    continue;
+                }
                 // BODY.PEEK[] leaves \Seen untouched, so these flags reflect the server state.
                 let (unread, flagged) = parse_imap_flags(fetch.flags());
                 let parsed = parse_rfc822(raw_body);
@@ -3514,6 +3540,60 @@ mod tests {
             .into_iter()
             .map(|(uid, ..)| uid)
             .collect()
+    }
+
+    #[test]
+    fn incomplete_sequence_fetches_do_not_evict_cached_mail_or_advance_uidnext() {
+        let (backend, store, folder) = cached_inbox(&[1, 2, 3]);
+        let select = "* 3 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 4] ok\r\n";
+        // An OK response alone doesn't prove sequence number two is gone.
+        let flags = "* 1 FETCH (UID 1 FLAGS ())\r\n* 3 FETCH (UID 3 FLAGS ())\r\n";
+        let (summary, _) = sync_against(&backend, &store, &folder, PLAIN, vec![select, flags]);
+        assert_eq!(cached_uids(&store, &folder), ["1", "2", "3"]);
+        assert_eq!(summary, SyncSummary::default());
+        assert_eq!(store.folder_flag_sync(&folder.id).unwrap().uid_next, None);
+    }
+
+    #[test]
+    fn unrelated_flag_updates_cannot_expand_the_window_and_evict_other_mail() {
+        let (backend, store, folder) = cached_inbox(&[1, 2, 3, 4, 5]);
+        let select = "* 5 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 6] ok\r\n";
+        let flags = |uids: &[u32]| -> String {
+            uids.iter()
+                .map(|u| format!("* {u} FETCH (UID {u} FLAGS ())\r\n"))
+                .collect()
+        };
+        let (_, seen) = sync_against(
+            &backend,
+            &store,
+            &folder,
+            PLAIN,
+            vec![select.to_string(), flags(&[4, 1, 5, 3]), flags(&[1, 2])],
+        );
+        assert_eq!(seen[1], "FETCH 3:5 (UID FLAGS)");
+        assert_eq!(cached_uids(&store, &folder), ["1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn duplicate_or_unrequested_bodies_cannot_close_a_gap() {
+        for extra in [3, 5] {
+            let (backend, store, folder) = cached_inbox(&[]);
+            let select = "* 3 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 4] ok\r\n";
+            let flags = "* 1 FETCH (UID 1 FLAGS ())\r\n* 2 FETCH (UID 2 FLAGS ())\r\n* 3 FETCH (UID 3 FLAGS ())\r\n";
+            let (summary, _) = sync_against(
+                &backend,
+                &store,
+                &folder,
+                PLAIN,
+                vec![select.to_string(), flags.into(), bodies(&[1, 3, extra])],
+            );
+            assert_eq!(summary.fetched, 2);
+            assert_eq!(cached_uids(&store, &folder), ["1", "3"]);
+            assert_eq!(
+                store.folder_flag_sync(&folder.id).unwrap().uid_next,
+                Some(1)
+            );
+        }
     }
 
     #[test]
