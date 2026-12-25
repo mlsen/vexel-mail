@@ -6,8 +6,8 @@ use vexel_ui::{
 };
 
 use super::{
-    account_color, draw_subtle_button, wrap_line_segments, CachedText, ComposeFormat, FocusTarget,
-    MailRenderInput, MailRenderer, RenderCtx, UiHit,
+    account_color, draw_subtle_button, wrap_line_with_probes, CachedText, ComposeFormat,
+    FocusTarget, MailRenderInput, MailRenderer, RenderCtx, UiHit,
 };
 
 /// Lightweight multi-line editor for the Compose message body with full selection,
@@ -1349,6 +1349,12 @@ impl MailRenderer {
             ..
         } = *ctx;
 
+        if !compose.open && self.compose_wrap_key.is_some() {
+            self.compose_wrap_key = None;
+            self.compose_wrap_probes.clear();
+            self.compose_line_wraps.clear();
+            self.compose_followed = None;
+        }
         if compose.open {
             self.hits
                 .push((UiRect::new(0.0, 0.0, w, h), UiHit::ModalBackdrop));
@@ -2035,13 +2041,14 @@ impl MailRenderer {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 compose.body.lines.hash(&mut h);
                 let mut layout = std::collections::hash_map::DefaultHasher::new();
-                (inner_w as i32, s.to_bits(), ui_font).hash(&mut layout);
+                (inner_w.to_bits(), s.to_bits(), ui_font).hash(&mut layout);
                 (h.finish(), layout.finish())
             };
             if self.compose_wrap_key != Some(wrap_key) {
                 let mut known = std::mem::take(&mut self.compose_line_wraps);
                 if self.compose_wrap_key.map(|k| k.1) != Some(wrap_key.1) {
                     known.clear();
+                    self.compose_wrap_probes.clear();
                 }
                 self.compose_vrows.clear();
                 for (row, line) in compose.body.lines.iter().enumerate() {
@@ -2049,7 +2056,14 @@ impl MailRenderer {
                         Some(segs) => segs.clone(),
                         None => {
                             let segs = known.remove(line.as_str()).unwrap_or_else(|| {
-                                wrap_line_segments(text, line, inner_w, text_style).into()
+                                wrap_line_with_probes(
+                                    text,
+                                    line,
+                                    inner_w,
+                                    text_style,
+                                    Some(&mut self.compose_wrap_probes),
+                                )
+                                .into()
                             });
                             self.compose_line_wraps.insert(line.clone(), segs.clone());
                             segs

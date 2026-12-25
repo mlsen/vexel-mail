@@ -627,6 +627,8 @@ pub struct MailRenderer {
     /// Wrapped rows per line text (for the layout in `compose_wrap_key`), so a keystroke
     /// re-wraps the line it changed instead of the whole body.
     compose_line_wraps: HashMap<String, Rc<[(usize, usize)]>>,
+    /// Byte offsets for unchanged shaping windows within a long line.
+    compose_wrap_probes: HashMap<String, usize>,
 }
 
 impl MailRenderer {
@@ -663,6 +665,7 @@ impl MailRenderer {
             compose_vrows: Vec::new(),
             compose_wrap_key: None,
             compose_line_wraps: HashMap::new(),
+            compose_wrap_probes: HashMap::new(),
         }
     }
 
@@ -1274,6 +1277,18 @@ pub(crate) fn wrap_line_segments(
     max_w: f32,
     style: TextStyle<'_>,
 ) -> Vec<(usize, usize)> {
+    wrap_line_with_probes(text, line, max_w, style, None)
+}
+
+/// Reuse repeated windows of a paragraph. Compose keeps the bounded cache
+/// over successive keystrokes while the width, font and scale stay the same.
+fn wrap_line_with_probes(
+    text: &mut TextEngine,
+    line: &str,
+    max_w: f32,
+    style: TextStyle<'_>,
+    mut probes: Option<&mut HashMap<String, usize>>,
+) -> Vec<(usize, usize)> {
     if line.is_empty() {
         return vec![(0, 0)];
     }
@@ -1297,7 +1312,24 @@ pub(crate) fn wrap_line_segments(
             while !rest.is_char_boundary(end) {
                 end -= 1;
             }
-            let mut fit = text.byte_offset_for_x(&rest[..end], max_w, style).min(end);
+            let probe = &rest[..end];
+            let cache = probes
+                .as_deref_mut()
+                .filter(|_| line.len() >= 512 && probe.len() <= 1024);
+            let mut fit = match cache {
+                Some(cache) => match cache.get(probe) {
+                    Some(&fit) => fit,
+                    None => {
+                        let fit = text.byte_offset_for_x(probe, max_w, style).min(end);
+                        if cache.len() >= 256 {
+                            cache.clear();
+                        }
+                        cache.insert(probe.to_owned(), fit);
+                        fit
+                    }
+                },
+                None => text.byte_offset_for_x(probe, max_w, style).min(end),
+            };
             while fit > 0 && !rest.is_char_boundary(fit) {
                 fit -= 1;
             }

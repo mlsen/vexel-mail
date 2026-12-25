@@ -2171,6 +2171,30 @@ fn compose_rewraps_only_changed_lines() {
 }
 
 #[test]
+fn compose_reuses_unchanged_sections_of_a_long_paragraph() {
+    let fx = Fixture::mailbox();
+    let mut stage = Stage::new(1220, 740);
+    stage.compose.open_new(fx.accounts.first(), None);
+    let paragraph: String = (0..100)
+        .map(|i| format!("Grüße aus Köln Nr. {i}. "))
+        .collect();
+    stage.compose.body.insert_str(&paragraph);
+    stage.render(&fx.input());
+    let count = stage.renderer.compose_wrap_probes.len();
+    assert!(count > 10);
+    stage.compose.body.insert_str("Neu");
+    stage.render(&fx.input());
+    assert!(stage.renderer.compose_wrap_probes.len() <= count + 4);
+    let rows = stage.renderer.compose_vrows.clone();
+    stage.renderer = MailRenderer::new();
+    stage.render(&fx.input());
+    assert_eq!(rows, stage.renderer.compose_vrows);
+    stage.compose.open = false;
+    stage.render(&fx.input());
+    assert!(stage.renderer.compose_wrap_probes.is_empty());
+}
+
+#[test]
 fn reader_draws_rows_longer_than_the_label_cache() {
     let mut fx = Fixture::mailbox();
     let mut msg = fx.selected.clone().unwrap();
