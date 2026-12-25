@@ -1329,7 +1329,7 @@ impl GraphBackend {
             // Graph can't sign/encrypt; it sends a ready-made MIME message as is.
             return self.send_mime(draft, replied.as_deref());
         }
-        let (mut msg_obj, attachments) = draft_payload(draft, false)?;
+        let (msg_obj, attachments) = draft_payload(draft, false)?;
         if let Some(remote_id) = &replied {
             match self.send_as_reply(remote_id, &msg_obj, &attachments) {
                 Ok(()) => {
@@ -1342,19 +1342,18 @@ impl GraphBackend {
                 Err(ReplyError::Failed(err)) => return Err(err),
             }
         }
-        if attachments.iter().map(|a| a.data.len()).sum::<usize>() > GRAPH_DIRECT_BYTES {
+        if let Some(payload) = direct_mail_payload(&msg_obj, &attachments)? {
+            graph_request_bytes(
+                "POST",
+                &format!("{base}/me/sendMail"),
+                &self.access_token,
+                Some(&payload),
+                false,
+            )?;
+        } else {
             // Too much for one request: build the mail as a draft, file by file.
             let id = self.create_draft(&msg_obj, &attachments)?;
             self.send_created(&id)?;
-        } else {
-            if !attachments.is_empty() {
-                msg_obj["attachments"] = attachments.iter().map(GraphUpload::to_json).collect();
-            }
-            let payload = json!({
-                "message": msg_obj,
-                "saveToSentItems": true
-            });
-            graph_post_json(&format!("{base}/me/sendMail"), &self.access_token, &payload)?;
         }
         info!(account = %self.cfg.id, to = ?draft.to, attachments = draft.attachments.len(), "Exchange 365 Graph mail sent");
         Ok(())
@@ -2144,6 +2143,40 @@ const GRAPH_MAX_ATTACHMENT: usize = 150_000_000;
 /// How much one request of an upload session carries (below 4 MB, a multiple of 320 KiB).
 const GRAPH_UPLOAD_PIECE: usize = 10 * 320 * 1024;
 
+/// Skip base64 entirely for large files. Otherwise check the exact wire size:
+/// text, escaped characters and inline image metadata count towards the same
+/// limit. Borrow the message so a fallback draft never includes the files twice.
+fn direct_mail_payload(
+    message: &serde_json::Value,
+    attachments: &[GraphUpload],
+) -> Result<Option<Vec<u8>>> {
+    #[derive(serde::Serialize)]
+    struct Message<'a> {
+        #[serde(flatten)]
+        fields: &'a serde_json::Value,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<serde_json::Value>,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SendMail<'a> {
+        message: Message<'a>,
+        save_to_sent_items: bool,
+    }
+
+    if attachments.iter().map(|a| a.data.len()).sum::<usize>() > GRAPH_DIRECT_BYTES {
+        return Ok(None);
+    }
+    let bytes = graph_json_bytes(&SendMail {
+        message: Message {
+            fields: message,
+            attachments: attachments.iter().map(GraphUpload::to_json).collect(),
+        },
+        save_to_sent_items: true,
+    })?;
+    Ok((bytes.len() <= GRAPH_MAX_REQUEST).then_some(bytes))
+}
+
 /// A file on its way into a mail.
 struct GraphUpload {
     name: String,
@@ -2158,8 +2191,8 @@ impl GraphUpload {
         let mut v = json!({
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": self.name,
-            "contentBytes": BASE64_STD.encode(&self.data)
         });
+        v["contentBytes"] = serde_json::Value::String(BASE64_STD.encode(&self.data));
         if let Some((mime, cid)) = &self.inline {
             v["contentType"] = json!(mime);
             v["isInline"] = json!(true);
@@ -2547,13 +2580,36 @@ enum ReplyError {
     Failed(CoreError),
 }
 
-/// Sends one Graph request, retrying on throttling (429) and transient 503/504 responses with
-/// the server's `Retry-After` (bounded), as Microsoft asks clients to do.
+fn graph_json_bytes(value: &impl serde::Serialize) -> std::result::Result<Vec<u8>, GraphError> {
+    serde_json::to_vec(value).map_err(|e| GraphError {
+        status: None,
+        message: tf("mail.core.graph.json_error", &[("err", &e.to_string())]),
+    })
+}
+
 fn graph_request(
     method: &str,
     url: &str,
     token: &str,
     body: Option<&serde_json::Value>,
+    prefer_utc: bool,
+) -> std::result::Result<http::Response, GraphError> {
+    let body = match body {
+        // Actions without a body (`/send`) still need `Content-Length: 0` or Graph answers 411.
+        Some(serde_json::Value::Null) => Some(Vec::new()),
+        Some(b) => Some(graph_json_bytes(b)?),
+        None => None,
+    };
+    graph_request_bytes(method, url, token, body.as_deref(), prefer_utc)
+}
+
+/// Sends one Graph request, retrying on throttling (429) and transient 503/504 responses with
+/// the server's `Retry-After` (bounded), as Microsoft asks clients to do.
+fn graph_request_bytes(
+    method: &str,
+    url: &str,
+    token: &str,
+    body: Option<&[u8]>,
     prefer_utc: bool,
 ) -> std::result::Result<http::Response, GraphError> {
     let auth = format!("Bearer {token}");
@@ -2564,22 +2620,13 @@ fn graph_request(
     if prefer_utc {
         headers.push(("Prefer", "outlook.timezone=\"UTC\""));
     }
-    let body = match body {
-        // Actions without a body (`/send`) still need `Content-Length: 0` or Graph answers 411.
-        Some(serde_json::Value::Null) => Some(Vec::new()),
-        Some(b) => {
-            headers.push(("Content-Type", "application/json"));
-            Some(serde_json::to_vec(b).map_err(|e| GraphError {
-                status: None,
-                message: tf("mail.core.graph.json_error", &[("err", &e.to_string())]),
-            })?)
-        }
-        None => None,
-    };
+    if body.is_some_and(|b| !b.is_empty()) {
+        headers.push(("Content-Type", "application/json"));
+    }
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match http::send(method, url, &headers, body.as_deref()) {
+        match http::send(method, url, &headers, body) {
             Ok(ok) => return Ok(ok),
             Err(HttpError::Status(code, r)) => {
                 if let Some(wait) = retry_wait(code, &r, attempt) {
@@ -3098,6 +3145,45 @@ mod tests {
             ..Default::default()
         };
         (dir, draft)
+    }
+
+    #[test]
+    fn direct_mail_keeps_message_fields_and_encodes_inline_images_once() {
+        let message = json!({"subject": "Grüße", "bccRecipients": [{"name": "B"}]});
+        let plain = direct_mail_payload(&message, &[]).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&plain).unwrap(),
+            json!({"message": message, "saveToSentItems": true})
+        );
+        let image = GraphUpload {
+            name: "logo.png".into(),
+            data: vec![1, 2],
+            inline: Some(("image/png".into(), "logo".into())),
+        };
+        let bytes = direct_mail_payload(&message, &[image]).unwrap().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["message"]["attachments"][0]["contentBytes"], "AQI=");
+        assert_eq!(body["message"]["attachments"][0]["contentId"], "logo");
+        assert!(message.get("attachments").is_none());
+    }
+
+    #[test]
+    fn direct_mail_counts_the_whole_serialized_request_including_escapes() {
+        let files = [GraphUpload {
+            name: "plan.pdf".into(),
+            data: vec![0; GRAPH_DIRECT_BYTES],
+            inline: None,
+        }];
+        let mut msg = json!({"body": {"content": ""}});
+        let size = direct_mail_payload(&msg, &files).unwrap().unwrap().len();
+        let room = GRAPH_MAX_REQUEST - size;
+        msg["body"]["content"] = json!("x".repeat(room));
+        let exact = direct_mail_payload(&msg, &files).unwrap().unwrap();
+        assert_eq!(exact.len(), GRAPH_MAX_REQUEST);
+        // Same raw length, but the quote takes an extra byte on the wire.
+        msg["body"]["content"] = json!("x".repeat(room - 1) + "\"");
+        assert!(direct_mail_payload(&msg, &files).unwrap().is_none());
+        assert!(msg.get("attachments").is_none());
     }
 
     #[test]
