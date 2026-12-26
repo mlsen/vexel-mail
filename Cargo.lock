@@ -2410,7 +2410,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vexel-i18n"
 version = "0.1.0"
-source = "git+https://github.com/mlsen/vexel-de?rev=7fd0242514fbf46a6192785e004074cfe8e9b3a4#7fd0242514fbf46a6192785e004074cfe8e9b3a4"
+source = "git+https://github.com/mlsen/vexel-de?rev=75ecfc9956a0fbbeebd1c4540c132fa1cb6dbf2c#75ecfc9956a0fbbeebd1c4540c132fa1cb6dbf2c"
 dependencies = [
  "serde",
  "toml 0.8.23",
@@ -2470,7 +2470,7 @@ dependencies = [
 [[package]]
 name = "vexel-protocol"
 version = "0.1.0"
-source = "git+https://github.com/mlsen/vexel-de?rev=7fd0242514fbf46a6192785e004074cfe8e9b3a4#7fd0242514fbf46a6192785e004074cfe8e9b3a4"
+source = "git+https://github.com/mlsen/vexel-de?rev=75ecfc9956a0fbbeebd1c4540c132fa1cb6dbf2c#75ecfc9956a0fbbeebd1c4540c132fa1cb6dbf2c"
 dependencies = [
  "kdl",
  "libc",
@@ -2484,7 +2484,7 @@ dependencies = [
 [[package]]
 name = "vexel-ui"
 version = "0.1.0"
-source = "git+https://github.com/mlsen/vexel-de?rev=7fd0242514fbf46a6192785e004074cfe8e9b3a4#7fd0242514fbf46a6192785e004074cfe8e9b3a4"
+source = "git+https://github.com/mlsen/vexel-de?rev=75ecfc9956a0fbbeebd1c4540c132fa1cb6dbf2c#75ecfc9956a0fbbeebd1c4540c132fa1cb6dbf2c"
 dependencies = [
  "cosmic-text",
  "libc",
